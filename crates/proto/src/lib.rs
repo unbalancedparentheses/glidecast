@@ -1,7 +1,8 @@
-//! What glidecast's client and server share. Today that is the viewport: which part of the
-//! desktop the client shows and how large. It becomes the message the client sends the server
-//! once video replaces VNC (ROADMAP.md, phase 4); the rest of the protocol lands here then.
+//! What glidecast's client and server share: the viewport (which part of the desktop the
+//! client shows and how large; it becomes a message to the server in phase 4) and the wire
+//! protocol (docs/protocol.md).
 
 pub mod viewport;
+pub mod wire;
 
 pub use viewport::{Point, Rect, Size, View, Viewport};

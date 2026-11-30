@@ -1,0 +1,141 @@
+# glidecast protocol, version 1
+
+The client and server talk QUIC (RFC 9000) with TLS 1.3, ALPN `glidecast/1`, by default on
+UDP port 7420. The code is `crates/proto/src/wire.rs` (messages, fragments, reassembly) and
+`crates/net` (QUIC settings, certificates); this document says the same in prose. Integers
+are little-endian. Times are microseconds on the writer's monotonic clock.
+
+Version 1 is the first video version (ROADMAP phase 3): the server streams its whole output,
+the client scales it locally. The parts that later phases add (viewports, an overview stream,
+lossless tiles, FEC) have their numbers reserved below so they slot in without a redesign.
+
+## Security
+
+Both sides have a self-signed certificate, made on first run, in `~/.config/glidecast/`
+(`$XDG_CONFIG_HOME/glidecast`; `%APPDATA%\glidecast` on Windows): `server.cert.der` /
+`server.key.der` on the server, `client.cert.der` / `client.key.der` on the client. Trust
+is by SHA-256 fingerprint of the certificate, as with ssh host keys:
+
+- **The client pins the server.** `--fingerprint HEX` gives it; without the flag the client
+  looks the server up in `known_servers` (`host:port fingerprint` per line), and if it is not
+  there, trusts the first fingerprint it sees and writes it down (trust on first use). A
+  different fingerprint later fails the handshake.
+- **The server admits only known clients.** Every client presents its certificate (mutual
+  TLS); after the handshake the server looks its fingerprint up in `authorized_clients` (one
+  per line, a comment after it). An unknown client gets an `Error` naming its fingerprint and
+  the connection closes; `glidecast-server allow FINGERPRINT` adds it.
+  `glidecast --fingerprint-self` prints a client's own.
+
+TLS 1.3 proves each side holds the private key for the certificate it shows; the pinned
+fingerprints say whose keys those are. There is no CA and no hostname check. The server
+injects input into a desktop session, so client authentication is not optional. Run it on a
+private network (Tailscale) as well; the protocol does not rely on that.
+
+## Connection layout
+
+| What | QUIC channel | Direction | Opened by |
+|---|---|---|---|
+| Control: hello, config, pings, stats | bidirectional stream, kind 1 | both | client, first |
+| Input: pointer, buttons, scroll, keys | unidirectional stream, kind 2 | client → server | client |
+| Cursor: shape, position | unidirectional stream, kind 3 | server → client | server |
+| Video | datagrams, kind 0 | server → client | — |
+
+Each stream begins with one byte, its kind. Reserved kinds: 4 viewport updates (phase 4),
+5 lossless tiles (phase 5), 6 window-manager events (phase 2/7). Reserved datagram kind:
+1 FEC parity (phase 6).
+
+### Session
+
+1. The client opens the control stream and sends `Hello` (protocol version, the codecs it
+   can decode, a name). It opens the input stream.
+2. The server checks the client's fingerprint, then the version (must be equal), and answers
+   `Welcome` (version, the desktop's size, the output's name), then `StreamStart` for stream
+   0 (codec, the picture's size, the desktop region it shows). Capture starts only now and
+   stops when the connection closes: an idle server captures nothing.
+3. Video datagrams flow. The client pings about every 500 ms; it sends `KeyframeRequest`
+   after a loss and `ClientStats` once a second. The server sends `ServerStats` once a second.
+
+One client at a time: a new client replaces the current one.
+
+## Messages on streams
+
+Each message is `u32 length` (of what follows), `u8 type`, then the body. Strings are a
+`u16` byte count and UTF-8. A receiver ignores bytes after the fields it knows (so a minor
+addition can append fields); an unknown type is an error. Messages are at most 1 MiB.
+
+| Type | Name | Body | Direction |
+|---|---|---|---|
+| 1 | Hello | u16 version, u8 codecs (bits: 1 H.264, 2 HEVC, 4 AV1), str name | c → s |
+| 2 | Ping | u64 client_us | c → s |
+| 3 | KeyframeRequest | — | c → s |
+| 4 | Config | u32 bitrate_kbps, u16 max_fps (0 = unchanged) | c → s |
+| 5 | ClientStats | u32 frames, u32 lost, u32 latency_us (median), u32 decode_us | c → s |
+| 6–31 | reserved (6: Viewport, phase 4) | | c → s |
+| 32 | Welcome | u16 version, u32 width, u32 height, str name | s → c |
+| 33 | Pong | u64 client_us (echoed), u64 server_us | s → c |
+| 34 | StreamStart | u16 stream, u8 codec, u32 width, u32 height, u32 source x, y, w, h | s → c |
+| 35 | ServerStats | u32 frames, u32 bytes, u32 capture_us, u32 encode_us, u32 keyframes | s → c |
+| 36 | Error | str message (the connection closes after it) | s → c |
+| 64 | PointerMotion | f32 x, f32 y (desktop pixels) | input |
+| 65 | Button | u32 evdev code (0x110 left, 0x111 right, 0x112 middle), u8 down | input |
+| 66 | Scroll | u8 axis (0 vertical, 1 horizontal), f32 value (≈ pixels, + is down/right), i32 discrete (wheel clicks, 0 for a trackpad) | input |
+| 67 | Key | u32 X keysym, u32 evdev code (0 if unknown), u8 down | input |
+| 96 | CursorShape | u32 serial, u16 hot_x, hot_y, width, height, RGBA premultiplied | cursor |
+| 97 | CursorPosition | f32 x, f32 y, u32 serial (0: hidden) | cursor |
+
+Keys go by keysym, as in VNC: the client sends what was typed and the server finds a key
+producing it on its own keymap, so the two layouts don't have to match. Coordinates are in
+the desktop's pixels whatever the picture's size, so they stay valid when the stream is
+scaled (phase 4).
+
+`StreamStart.source` is the desktop region the stream shows, and width × height its size in
+pixels: in version 1 always the whole desktop at 1:1. Phase 4's viewport makes the server
+crop and scale to what the client asks; the client maps the picture through `source`
+already.
+
+The cursor stream exists for compositors that can capture the cursor on its own (the
+ext-image-copy-capture cursor session). niri 26.04 can't, so today's server sends neither
+shape nor position, captures the picture without the cursor, and the client shows its own
+pointer.
+
+## Video datagrams
+
+An encoded frame (an Annex-B access unit: for HEVC, VPS/SPS/PPS before every keyframe) is cut
+into fragments that each fit one datagram. Every fragment carries the 24-byte header:
+
+| Bytes | Field |
+|---|---|
+| 0 | kind = 0 (video) |
+| 1 | flags: bit 0 keyframe |
+| 2–3 | u16 stream (0: the main picture; others reserved for an overview and single windows) |
+| 4–7 | u32 frame id, +1 per frame per stream, wrapping |
+| 8–9 | u16 fragment index |
+| 10–11 | u16 fragment count |
+| 12–19 | u64 capture_us: when the compositor presented the frame (server clock) |
+| 20–23 | u32 server_us: capture to sent, on the server |
+
+then that fragment's bytes. Fragments are as large as the path allows (QUIC's
+`max_datagram_size`, about 1200 bytes through a Tailscale tunnel).
+
+Loss: fragments are never resent. The client decodes frames strictly in order; when a later
+frame completes while an earlier one is still missing pieces, the earlier one is lost, the
+client drops everything up to the next keyframe and sends `KeyframeRequest`. Phase 6 adds FEC
+parity datagrams (kind 1) and reference-frame invalidation instead.
+
+Frames are damage-driven: the server sends one only when the screen changed, at most
+`max_fps` a second, so a still desktop costs nothing but keep-alives. A keyframe also comes
+every few seconds of activity, so a client that missed a `KeyframeRequest` recovers anyway.
+
+## Clock offset and latency
+
+`Ping` carries the client's send time; `Pong` echoes it with the server's time. With the
+return time, `offset = server_us − (sent + rtt/2)`; the client keeps the last 16 samples and
+uses the one with the smallest round trip (the least queueing). Capture-to-present latency
+is then `present_client_us + offset − capture_us`. Over Tailscale on a LAN the offset is
+good to a fraction of a millisecond, which is below what the overlay shows.
+
+## Versioning
+
+`VERSION` (now 1) goes up on any incompatible change; client and server must match, and the
+server answers a mismatch with `Error`. ALPN carries the major version too, so a v2 server
+can serve both.
