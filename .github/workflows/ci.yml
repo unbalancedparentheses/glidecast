@@ -38,6 +38,22 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
+      # The client decodes video with ffmpeg: a prebuilt shared FFmpeg 9.x (headers, import
+      # libraries, DLLs), the newest in BtbN's latest release; bindgen uses the runner's LLVM.
+      - name: FFmpeg
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $asset = gh api repos/BtbN/FFmpeg-Builds/releases/latest --jq '.assets[].name' |
+            Where-Object { $_ -match '^ffmpeg-n9\.[0-9.]+-latest-win64-lgpl-shared-[0-9.]+\.zip$' } |
+            Select-Object -First 1
+          gh release download latest -R BtbN/FFmpeg-Builds -p $asset -O ffmpeg.zip
+          7z x ffmpeg.zip -offmpeg | Out-Null
+          $dir = (Get-ChildItem ffmpeg -Directory)[0].FullName
+          "FFMPEG_DIR=$dir" >> $env:GITHUB_ENV
+          "LIBCLANG_PATH=C:\Program Files\LLVM\bin" >> $env:GITHUB_ENV
+          "$dir\bin" >> $env:GITHUB_PATH
       - run: cargo build --workspace --locked
       - run: cargo test --workspace --locked
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings

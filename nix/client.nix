@@ -1,9 +1,12 @@
-# glidecast's client: one Rust binary (crates/client). On Linux, winit and wgpu open the
-# windowing and GPU libraries at run time (dlopen), so they go on the binary's rpath.
+# glidecast's client: one Rust binary (crates/client), linked against ffmpeg for video. On
+# Linux, winit and wgpu open the windowing and GPU libraries at run time (dlopen), so they go
+# on the binary's rpath.
 {
   lib,
   stdenv,
   rustPlatform,
+  pkg-config,
+  ffmpeg-headless,
   libGL,
   libxkbcommon,
   vulkan-loader,
@@ -35,6 +38,13 @@ rustPlatform.buildRustPackage {
     ];
   };
   cargoLock.lockFile = ../Cargo.lock;
+
+  # Video decoding: ffmpeg (VideoToolbox on macOS, VAAPI on Linux), bound by bindgen.
+  nativeBuildInputs = [
+    pkg-config
+    rustPlatform.bindgenHook
+  ];
+  buildInputs = [ ffmpeg-headless ];
   # glidecast-net's tests do a QUIC handshake over loopback.
   __darwinAllowLocalNetworking = true;
   cargoBuildFlags = [ "--package=glidecast-client" ];
