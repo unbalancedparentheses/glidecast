@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 use std::process::exit;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -19,7 +19,7 @@ use crate::pace::Pacer;
 
 const USAGE: &str = "usage: glidecast-server [--listen ADDR:PORT] [--output NAME] [--device PATH] \
 [--codec hevc|h264] [--bitrate KBPS] [--qp N] [--fps N] [--gop N] [--rate MBPS] [--max-rate MBPS] \
-[--refine N] [--shm] [--keymap LAYOUT[:VARIANT]] \
+[--refine N] [--reliable none|keyframes|all] [--shm] [--keymap LAYOUT[:VARIANT]] \
 [--view-only]\n       glidecast-server allow FINGERPRINT [COMMENT]\n       glidecast-server fingerprint";
 
 #[derive(Clone)]
@@ -35,6 +35,19 @@ struct Config {
     rate: u64,
     max_rate: u64,
     refine: u32,
+    reliable: Reliable,
+}
+
+/// Which frames go on reliable streams instead of datagrams.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reliable {
+    None,
+    /// A keyframe is hundreds of datagrams: one lost and all of it is wasted, and a client
+    /// that never gets one shows nothing. The default.
+    Keyframes,
+    /// Every frame: for links that lose too much for datagrams (at the cost of a round trip
+    /// whenever something is retransmitted).
+    All,
 }
 
 fn usage() -> ! {
@@ -65,6 +78,7 @@ fn parse() -> Config {
         rate: 10_000_000,
         max_rate: 200_000_000,
         refine: 3,
+        reliable: Reliable::Keyframes,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -88,6 +102,14 @@ fn parse() -> Config {
             "--rate" => c.rate = u64::from(num(val()).max(1)) * 1_000_000,
             "--max-rate" => c.max_rate = u64::from(num(val()).max(1)) * 1_000_000,
             "--refine" => c.refine = num(val()),
+            "--reliable" => {
+                c.reliable = match val().as_str() {
+                    "none" => Reliable::None,
+                    "keyframes" => Reliable::Keyframes,
+                    "all" => Reliable::All,
+                    _ => usage(),
+                }
+            }
             "--shm" => c.shm = true,
             "--keymap" => {
                 let v = val();
@@ -309,9 +331,10 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     let video = {
         let (conn, shared, config) = (conn.clone(), shared.clone(), config.clone());
+        let rt = tokio::runtime::Handle::current();
         thread::Builder::new()
             .name("video".into())
-            .spawn(move || video(conn, shared, config, ready_tx))
+            .spawn(move || video(conn, shared, config, ready_tx, rt))
             .unwrap()
     };
     let (width, height, output) = ready_rx.await.map_err(|_| "capture failed to start")??;
@@ -381,9 +404,11 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                         break Err(e.to_string());
                     }
                 }
-                Ok(Some(Msg::KeyframeRequest)) => {
+                Ok(Some(Msg::KeyframeRequest { loss })) => {
                     shared.keyframe.store(true, Ordering::Relaxed);
-                    shared.loss.store(true, Ordering::Relaxed);
+                    if loss {
+                        shared.loss.store(true, Ordering::Relaxed);
+                    }
                 }
                 Ok(Some(Msg::Config { bitrate_kbps, .. })) => {
                     if bitrate_kbps > 0 {
@@ -425,7 +450,13 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
 type Ready = tokio::sync::oneshot::Sender<Result<(u32, u32, String), String>>;
 
 /// The video thread: capture, encode, send, until the session stops.
-fn video(conn: quinn::Connection, shared: Arc<Shared>, config: Config, ready: Ready) {
+fn video(
+    conn: quinn::Connection,
+    shared: Arc<Shared>,
+    config: Config,
+    ready: Ready,
+    rt: tokio::runtime::Handle,
+) {
     let started = (|| {
         let mut cap = Capturer::new(
             config.output.as_deref(),
@@ -461,12 +492,23 @@ fn video(conn: quinn::Connection, shared: Arc<Shared>, config: Config, ready: Re
     let mut bitrate = config.settings.bitrate_kbps;
     let mut refine = 0;
     let mut max = 1200;
+    let mut key_sent: Option<Instant> = None;
+    // Bytes of reliable frames sent and not yet acknowledged.
+    let unacked = Arc::new(AtomicU64::new(0));
+    const UNACKED_MAX: u64 = 256 << 10;
+    let mut key_settle = Duration::ZERO;
     while !stop() {
         if shared.loss.swap(false, Ordering::Relaxed) {
             pacer.loss();
         }
-        // Don't capture faster than the link drains: what waits in the pacer is latency.
-        while pacer.backlog_time() > interval && !stop() {
+        // Don't capture faster than the link drains: what waits in the pacer, or in a
+        // reliable frame not yet acknowledged, is latency.
+        let held = Instant::now();
+        while (pacer.backlog_time() > interval
+            || (unacked.load(Ordering::Relaxed) > UNACKED_MAX
+                && held.elapsed() < Duration::from_secs(2)))
+            && !stop()
+        {
             thread::sleep(Duration::from_millis(1));
         }
         // At most max_fps: wait out the rest of this frame's slot.
@@ -503,7 +545,13 @@ fn video(conn: quinn::Connection, shared: Arc<Shared>, config: Config, ready: Re
             bitrate = b;
             enc.set_bitrate(b);
         }
-        if shared.keyframe.swap(false, Ordering::Relaxed) {
+        // A keyframe asked for while the last one is still on its way would only queue up
+        // behind it: wait until that one has had time to arrive.
+        let settled = key_sent.is_none_or(|t| {
+            t.elapsed() > key_settle
+                && (unacked.load(Ordering::Relaxed) == 0 || t.elapsed() > Duration::from_secs(2))
+        });
+        if settled && shared.keyframe.swap(false, Ordering::Relaxed) {
             enc.request_keyframe();
         }
         let t0 = now_us();
@@ -526,7 +574,7 @@ fn video(conn: quinn::Connection, shared: Arc<Shared>, config: Config, ready: Re
             if refining {
                 flags |= REFINE;
             }
-            let head = Fragment {
+            let mut head = Fragment {
                 flags,
                 stream: 0,
                 frame: id,
@@ -536,7 +584,36 @@ fn video(conn: quinn::Connection, shared: Arc<Shared>, config: Config, ready: Re
                 server_us: (now_us() - frame.capture_us) as u32,
             };
             id = id.wrapping_add(1);
-            pacer.send(wire::fragments(head, &p.data, max));
+            let reliable = match config.reliable {
+                Reliable::None => false,
+                Reliable::Keyframes => p.keyframe,
+                Reliable::All => true,
+            };
+            if reliable {
+                let mut bytes = vec![StreamKind::Frame as u8];
+                head.count = 1;
+                head.write(&mut bytes);
+                bytes.extend_from_slice(&p.data);
+                let (conn, unacked) = (conn.clone(), unacked.clone());
+                let n = bytes.len() as u64;
+                unacked.fetch_add(n, Ordering::Relaxed);
+                rt.spawn(async move {
+                    if let Ok(mut s) = conn.open_uni().await
+                        && s.write_all(&bytes).await.is_ok()
+                        && s.finish().is_ok()
+                    {
+                        // Resolves once the client has acknowledged all of it.
+                        let _ = s.stopped().await;
+                    }
+                    unacked.fetch_sub(n, Ordering::Relaxed);
+                });
+            } else {
+                pacer.send(wire::fragments(head, &p.data, max));
+            }
+            if p.keyframe {
+                key_sent = Some(Instant::now());
+                key_settle = pacer.backlog_time() + Duration::from_millis(300);
+            }
             let mut s = shared.stats.lock().unwrap();
             s.frames += 1;
             s.bytes += p.data.len() as u32;

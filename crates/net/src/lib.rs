@@ -162,11 +162,12 @@ pub fn transport() -> quinn::TransportConfig {
         .keep_alive_interval(Some(Duration::from_secs(2)))
         .datagram_receive_buffer_size(Some(16 << 20))
         .datagram_send_buffer_size(16 << 20)
-        // Room for a keyframe from the start, rather than slow start's 14 kB: the link is a
-        // LAN or a WireGuard tunnel, and real rate control is phase 6.
+        // Somewhat more than slow start's 14 kB to begin with, so a keyframe isn't held back
+        // for many round trips; not so much that it floods a slow uplink (the server paces
+        // datagrams itself; reliable keyframes go at the congestion controller's pace).
         .congestion_controller_factory(Arc::new({
             let mut c = quinn::congestion::CubicConfig::default();
-            c.initial_window(2 << 20);
+            c.initial_window(256 << 10);
             c
         }))
         .stream_receive_window((4u32 << 20).into())

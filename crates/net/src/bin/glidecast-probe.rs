@@ -1,7 +1,8 @@
 //! A headless glidecast client for testing a server: connects, receives video for a while,
 //! writes the bitstream to a file and prints what arrived and how late.
 //!
-//!   cargo run -p glidecast-net --example probe -- HOST:PORT SECONDS [OUT.hevc]
+//!   glidecast-probe HOST:PORT SECONDS [OUT.hevc]
+//!   glidecast-probe --fingerprint-self
 //!
 //! It sends no input, unless GLIDECAST_PROBE_TYPE=TEXT: then, once the picture is up, it
 //! clicks the middle of the desktop and types TEXT (as keysyms, Shift where needed), for
@@ -17,8 +18,13 @@ use glidecast_proto::wire::{self, Assembled, ClockSync, Msg, Reassembler, Stream
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().map(String::as_str) == Some("--fingerprint-self") {
+        let id = Identity::load_or_create(&net::config_dir(), "client").unwrap();
+        println!("{}", id.fingerprint());
+        return;
+    }
     let (Some(addr), Some(secs)) = (args.first(), args.get(1)) else {
-        eprintln!("usage: probe HOST:PORT SECONDS [OUT]");
+        eprintln!("usage: glidecast-probe HOST:PORT SECONDS [OUT] | --fingerprint-self");
         std::process::exit(2);
     };
     let secs: u64 = secs.parse().unwrap();
@@ -104,9 +110,42 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
     let end = tokio::time::sleep(Duration::from_secs(secs));
     tokio::pin!(end);
     let mut first = None;
+    let (whole_tx, mut whole_rx) = tokio::sync::mpsc::unbounded_channel();
+    let mut tick = tokio::time::interval(Duration::from_millis(20));
     loop {
+        // Everything decodable now.
+        loop {
+            match reasm.poll(now_us(start), 200_000) {
+                Assembled::Frame(f) => {
+                    first.get_or_insert(Instant::now());
+                    frames += 1;
+                    bytes += f.data.len() as u64;
+                    keys += f.head.keyframe() as u64;
+                    if f.head.keyframe() {
+                        eprintln!("probe: keyframe {} bytes", f.data.len());
+                    }
+                    if let Some(off) = clock.offset().filter(|_| !f.head.refine()) {
+                        lat.push(now_us(start) as i64 + off - f.head.capture_us as i64);
+                    }
+                    if let Some(text) = typing.take() {
+                        type_text(&mut input, size, &text).await?;
+                    }
+                    if let Some(file) = &mut file {
+                        file.write_all(&f.data).unwrap();
+                    }
+                }
+                Assembled::Lost => {
+                    lost += 1;
+                    net::write_msg(&mut send, &Msg::KeyframeRequest { loss: true })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                Assembled::Pending => break,
+            }
+        }
         tokio::select! {
             _ = &mut end => break,
+            _ = tick.tick() => {}
             _ = ping.tick() => {
                 let m = Msg::Ping { client_us: now_us(start) };
                 net::write_msg(&mut send, &m).await.map_err(|e| e.to_string())?;
@@ -123,33 +162,25 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
             },
             d = conn.read_datagram() => {
                 let d = d.map_err(|e| e.to_string())?;
-                match reasm.push(&d, now_us(start)).map_err(|e| e.to_string())? {
-                    Assembled::Frame(f) => {
-                        first.get_or_insert(Instant::now());
-                        frames += 1;
-                        bytes += f.data.len() as u64;
-                        keys += f.head.keyframe() as u64;
-                        if f.head.keyframe() {
-                            eprintln!("probe: keyframe {} bytes", f.data.len());
-                        }
-                        if let Some(off) = clock.offset().filter(|_| !f.head.refine()) {
-                            lat.push(now_us(start) as i64 + off - f.head.capture_us as i64);
-                        }
-                        if let Some(text) = typing.take() {
-                            type_text(&mut input, size, &text).await?;
-                        }
-                        if let Some(file) = &mut file {
-                            file.write_all(&f.data).unwrap();
-                        }
+                reasm.push(&d, now_us(start)).map_err(|e| e.to_string())?;
+            }
+            Some(f) = whole_rx.recv() => reasm.push_frame(f, now_us(start)),
+            uni = conn.accept_uni() => {
+                let mut r = uni.map_err(|e| e.to_string())?;
+                let tx = whole_tx.clone();
+                tokio::spawn(async move {
+                    let mut kind = [0];
+                    if r.read_exact(&mut kind).await.is_err()
+                        || StreamKind::from_u8(kind[0]) != Some(StreamKind::Frame)
+                    {
+                        return;
                     }
-                    Assembled::Lost => {
-                        lost += 1;
-                        net::write_msg(&mut send, &Msg::KeyframeRequest)
-                            .await
-                            .map_err(|e| e.to_string())?;
+                    if let Ok(b) = r.read_to_end(64 << 20).await
+                        && let Ok((head, data)) = wire::Fragment::read(&b)
+                    {
+                        let _ = tx.send(wire::Frame { head, data: data.to_vec() });
                     }
-                    Assembled::Pending => {}
-                }
+                });
             }
         }
     }

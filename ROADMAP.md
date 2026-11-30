@@ -20,13 +20,17 @@ Everything is measured against these targets:
       `macos.rs`.
 - [x] Nix flake (packages + dev shell) and CI building and testing the client on macOS and
       Linux (Nix, sandboxed) and Windows (cargo).
-- [ ] CI building the server on Linux (with the server).
+- [x] CI building the server on Linux (with the server).
 
 ## Phase 1: measure
 
-- [ ] Stats overlay: latency, fps, bandwidth, RTT.
-- [ ] A benchmark: scripted scroll and typing on the desktop, timed glass to glass.
-- [ ] Baselines: the VNC client and Moonlight + Sunshine, on a LAN and on a phone hotspot.
+- [x] Stats overlay (⌃⌥S): capture-to-screen latency over a ping-estimated clock offset, fps,
+      bitrate, RTT, decode time, the server's capture and encode times.
+- [x] A benchmark (`scripts/bench.sh`, [docs/benchmark.md](docs/benchmark.md)): typing, and
+      a screen of text scrolling, into a throwaway headless sway, timed key to screen. Not
+      glass to glass: no camera; the displays' own latency is left out on both sides.
+- [ ] Baselines: VNC measured, over a WAN path (Tailscale direct, 7–40 ms RTT). Still to do:
+      the home LAN, a phone hotspot, Moonlight + Sunshine; a camera for glass to glass.
 
 ## Phase 2: window-manager layer
 
@@ -36,17 +40,25 @@ Everything is measured against these targets:
 
 ## Phase 3: video, first version (replaces VNC on a LAN)
 
-- [ ] Server: portal + PipeWire capture (dmabuf), VAAPI HEVC encode, QUIC datagrams.
-- [ ] Input over a reliable QUIC stream (virtual pointer/keyboard on niri).
-- [ ] Cursor as shape + position, drawn by the client.
-- [ ] Client: VideoToolbox → Metal, present on the next refresh, no buffering.
+- [x] Server: wlr-screencopy capture into dmabufs on the compositor's GPU (no portal, no
+      dialog), VAAPI HEVC through ffmpeg with no copies, damage-driven, QUIC datagrams
+      (paced; keyframes on reliable streams), a still picture re-encoded to sharpen it.
+- [x] Input over a reliable QUIC stream (virtual pointer/keyboard; keysyms mapped onto the
+      server's keymap). Tested against a headless sway, not yet on the live niri session.
+- [ ] Cursor as shape + position, drawn by the client. The protocol has it; niri 26.04 has
+      no cursor capture (ext-image-copy-capture), so the client shows its own pointer.
+- [x] Client: hardware decode (ffmpeg: VideoToolbox, VAAPI, D3D11VA), NV12 → RGB on the
+      GPU, drawn the moment it is decoded, Mailbox/Immediate present.
+- [ ] Client: VideoToolbox → Metal with no copies (IOSurface as a texture; today the picture
+      is mapped and uploaded, and VideoToolbox's ~8 ms per frame is most of video's latency).
+- [ ] Replace VNC as the default (after measuring on the home LAN).
 
 ## Phase 4: the viewport
 
 - [ ] Client sends its viewport (region + scale); server crops and scales on the GPU to the
       client's pixel size.
 - [ ] Overview stream of the whole desktop; local zoom/pan instant, refined by the viewport.
-- [ ] Damage-driven: no frame when nothing changed.
+- [x] Damage-driven: no frame when nothing changed (wlr-screencopy `copy_with_damage`).
 
 ## Phase 5: sharp text
 
@@ -54,7 +66,8 @@ Everything is measured against these targets:
 
 ## Phase 6: hostile networks
 
-- [ ] Delay-based rate control (GCC-style).
+- [ ] Delay-based rate control (GCC-style). Today: pacing with loss-driven AIMD, capture
+      held back while the link drains.
 - [ ] FEC on video datagrams; reference-frame invalidation instead of keyframes on loss.
 - [ ] Degrade overview first, then viewport fps, then resolution.
 - [ ] Survive Wi-Fi changes and sleep (QUIC connection migration).

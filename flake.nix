@@ -28,6 +28,9 @@
         }
       );
 
+      # Home Manager: `services.glidecast-server` (nix/hm-module.nix).
+      homeManagerModules.default = import ./nix/hm-module.nix self;
+
       # `nix develop`: the Rust toolchain, and on Linux the libraries a `cargo run` opens.
       devShells = forAll (pkgs: {
         default = pkgs.mkShell {

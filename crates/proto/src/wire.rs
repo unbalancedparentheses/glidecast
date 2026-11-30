@@ -32,6 +32,9 @@ pub enum StreamKind {
     /// Server to client: cursor shape and position.
     Cursor = 3,
     // Reserved: 4 viewport (phase 4), 5 lossless tiles (phase 5), 6 window-manager events.
+    /// Server to client: one whole video frame, sent reliably (keyframes): its
+    /// [`Fragment`] header (index 0, count 1), then the frame. One stream per frame.
+    Frame = 7,
 }
 
 impl StreamKind {
@@ -40,6 +43,7 @@ impl StreamKind {
             1 => StreamKind::Control,
             2 => StreamKind::Input,
             3 => StreamKind::Cursor,
+            7 => StreamKind::Frame,
             _ => return None,
         })
     }
@@ -176,15 +180,17 @@ pub struct Frame {
     pub data: Vec<u8>,
 }
 
-/// What the reassembler made of a datagram.
+/// Complete frames kept waiting for a keyframe at the start.
+const MAX_WAITING: usize = 120;
+
+/// What the reassembler has for the decoder.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Assembled {
-    /// Nothing complete yet.
+    /// Nothing decodable yet.
     Pending,
     /// The next frame to decode.
     Frame(Frame),
-    /// A frame was lost (a later one completed first): drop everything until a keyframe and
-    /// ask for one.
+    /// A frame is lost: everything up to the next keyframe is dropped; ask for one.
     Lost,
 }
 
@@ -196,25 +202,38 @@ struct Partial {
     seen_us: u64,
 }
 
-/// Puts frames back together from fragments, for one stream, and decides what is decodable:
-/// frames in order, or a keyframe after a loss. A frame counts as lost as soon as a later
-/// frame completes before it (datagrams over one path rarely reorder), or when no fragment of
-/// it has come for a while ([`Reassembler::expire`]: a lost tail with nothing after it).
+/// Puts frames back together, for one stream, and hands them out in decodable order: each
+/// frame after the one before it, or a keyframe after a loss.
+///
+/// Frames come as datagram fragments ([`Reassembler::push`]) or whole, off a reliable stream
+/// ([`Reassembler::push_frame`]: keyframes, which a lost fragment would otherwise doom). A
+/// frame that completes before its predecessor waits for it; the predecessor counts as lost
+/// once nothing of it has come for `wait_us` ([`Reassembler::poll`]), so reordering, and a
+/// keyframe still in flight on its stream, cost a short wait rather than a keyframe request.
 #[derive(Default)]
 pub struct Reassembler {
     partial: Vec<Partial>,
-    /// The last frame handed out.
+    /// Complete, waiting for their turn; ordered by id.
+    ready: Vec<(Frame, u64)>,
+    /// The last frame handed out (or given up on).
     last: Option<u32>,
     /// After a loss: only a keyframe is decodable.
     broken: bool,
+    /// When the frame after `last` was last heard of: a fragment, or a later frame completing.
+    gap_since: Option<u64>,
+    /// Frames on their way over reliable streams: they arrive, however long it takes.
+    coming: Vec<u32>,
 }
 
 impl Reassembler {
     /// One datagram, arriving at `now_us`.
-    pub fn push(&mut self, d: &[u8], now_us: u64) -> Result<Assembled, Error> {
+    pub fn push(&mut self, d: &[u8], now_us: u64) -> Result<(), Error> {
         let (head, payload) = Fragment::read(d)?;
         if self.last.is_some_and(|l| !newer(head.frame, l)) {
-            return Ok(Assembled::Pending); // a straggler from a frame already done or dropped
+            return Ok(()); // a straggler from a frame already done or given up on
+        }
+        if self.ready.iter().any(|r| r.0.head.frame == head.frame) {
+            return Ok(()); // already complete (it also came reliably)
         }
         let i = match self.partial.iter().position(|p| p.head.frame == head.frame) {
             Some(i) => i,
@@ -238,63 +257,120 @@ impl Reassembler {
             *slot = Some(payload.to_vec());
             p.have += 1;
         }
-        if p.have < p.parts.len() {
-            return Ok(Assembled::Pending);
+        if p.have == p.parts.len() {
+            let p = self.partial.swap_remove(i);
+            let mut data = Vec::with_capacity(p.parts.iter().flatten().map(Vec::len).sum());
+            for part in p.parts.into_iter().flatten() {
+                data.extend_from_slice(&part);
+            }
+            self.complete(Frame { head: p.head, data }, now_us);
         }
-        let p = self.partial.swap_remove(i);
-        let id = p.head.frame;
-        // Everything older than this one is never going to be decodable now.
-        self.partial.retain(|q| newer(q.head.frame, id));
-        // The very first frame must be a keyframe too: nothing before it was decoded.
-        let in_order = self.last.is_some_and(|l| id == l.wrapping_add(1));
-        let keyframe = p.head.keyframe();
-        let usable = keyframe || (in_order && !self.broken);
-        self.last = Some(id);
-        if !usable {
-            let first = !self.broken;
-            self.broken = true;
-            return Ok(if first {
-                Assembled::Lost
-            } else {
-                Assembled::Pending
-            });
-        }
-        self.broken = false;
-        let mut data = Vec::with_capacity(p.parts.iter().flatten().map(Vec::len).sum());
-        for part in p.parts.into_iter().flatten() {
-            data.extend_from_slice(&part);
-        }
-        Ok(Assembled::Frame(Frame { head: p.head, data }))
+        Ok(())
     }
 
-    /// Give up on frames that got no fragment for `idle_us`: Lost if that breaks the stream
-    /// (the first loss since the last keyframe), else Pending.
-    pub fn expire(&mut self, now_us: u64, idle_us: u64) -> Assembled {
-        let before = self.partial.len();
-        let mut newest = None;
-        self.partial.retain(|p| {
-            let keep = now_us.saturating_sub(p.seen_us) < idle_us;
-            if !keep && newest.is_none_or(|n| newer(p.head.frame, n)) {
-                newest = Some(p.head.frame);
+    /// A frame has started to arrive on a reliable stream: it is not lost while it comes.
+    pub fn coming(&mut self, frame: u32) {
+        if self.last.is_none_or(|l| newer(frame, l)) {
+            self.coming.push(frame);
+        }
+    }
+
+    /// A reliable stream failed before its frame was whole.
+    pub fn not_coming(&mut self, frame: u32) {
+        self.coming.retain(|&f| f != frame);
+    }
+
+    /// A whole frame, from a reliable stream.
+    pub fn push_frame(&mut self, f: Frame, now_us: u64) {
+        self.coming.retain(|&c| c != f.head.frame);
+        if self.last.is_some_and(|l| !newer(f.head.frame, l))
+            || self.ready.iter().any(|r| r.0.head.frame == f.head.frame)
+        {
+            return;
+        }
+        self.partial.retain(|p| p.head.frame != f.head.frame);
+        self.complete(f, now_us);
+    }
+
+    fn complete(&mut self, f: Frame, now_us: u64) {
+        let at = self
+            .ready
+            .iter()
+            .position(|r| newer(r.0.head.frame, f.head.frame))
+            .unwrap_or(self.ready.len());
+        self.ready.insert(at, (f, now_us));
+    }
+
+    /// The next thing for the decoder; call until Pending. `wait_us`: how long a missing
+    /// frame may stay silent, with later ones already here, before it counts as lost.
+    pub fn poll(&mut self, now_us: u64, wait_us: u64) -> Assembled {
+        if let Some(l) = self.last {
+            self.ready.retain(|r| newer(r.0.head.frame, l));
+            self.partial.retain(|p| newer(p.head.frame, l));
+            self.coming.retain(|&c| newer(c, l));
+        }
+        // Waiting for a keyframe (the start, or after a loss): nothing else decodes.
+        if self.broken || self.last.is_none() {
+            if let Some(i) = self.ready.iter().position(|r| r.0.head.keyframe()) {
+                return self.hand_out(i);
             }
-            keep
-        });
-        if self.partial.len() == before {
+            if self.broken {
+                self.ready.clear();
+            } else if self.ready.len() > MAX_WAITING {
+                // At the start, frames are kept for a keyframe still on its way; not forever.
+                self.ready.remove(0);
+            }
             return Assembled::Pending;
         }
-        // Later fragments of what was dropped are stragglers from now on.
-        if let Some(n) = newest
-            && self.last.is_none_or(|l| newer(n, l))
-        {
-            self.last = Some(n);
+        let n = self.last.unwrap().wrapping_add(1);
+        if self.ready.first().is_some_and(|r| r.0.head.frame == n) {
+            return self.hand_out(0);
         }
-        let first = !self.broken;
+        // Frame n is missing. On a reliable stream, it will come.
+        if self.coming.contains(&n) {
+            return Assembled::Pending;
+        }
+        // Otherwise it is still coming while its fragments are; once later frames are here
+        // and it has been silent for `wait_us`, it is lost.
+        let heard = self
+            .partial
+            .iter()
+            .filter(|p| p.head.frame == n)
+            .map(|p| p.seen_us)
+            .max();
+        let later = self.ready.iter().map(|r| r.1).min().or_else(|| {
+            self.partial
+                .iter()
+                .filter(|p| p.head.frame != n)
+                .map(|p| p.seen_us)
+                .min()
+        });
+        let since = match (heard, later) {
+            (Some(h), _) => h,
+            (None, Some(l)) => *self.gap_since.get_or_insert(l),
+            // Nothing after it either: a tail lost with nothing following, or just a still
+            // desktop. Only fragments of n itself (heard) can say which.
+            (None, None) => return Assembled::Pending,
+        };
+        if now_us.saturating_sub(since) < wait_us {
+            return Assembled::Pending;
+        }
+        self.last = Some(n);
         self.broken = true;
-        if first {
-            Assembled::Lost
-        } else {
-            Assembled::Pending
-        }
+        self.gap_since = None;
+        Assembled::Lost
+    }
+
+    fn hand_out(&mut self, i: usize) -> Assembled {
+        let (f, _) = self.ready.remove(i);
+        let id = f.head.frame;
+        // Whatever is older can never be decoded now.
+        self.ready.drain(..i);
+        self.partial.retain(|p| newer(p.head.frame, id));
+        self.last = Some(id);
+        self.broken = false;
+        self.gap_since = None;
+        Assembled::Frame(f)
     }
 
     /// Waiting for a keyframe.
@@ -302,9 +378,9 @@ impl Reassembler {
         self.broken || self.last.is_none()
     }
 
-    /// Frames being assembled (for stats).
+    /// Frames being assembled or waiting their turn (for stats).
     pub fn in_flight(&self) -> usize {
-        self.partial.len()
+        self.partial.len() + self.ready.len()
     }
 }
 
@@ -362,8 +438,11 @@ pub enum Msg {
     Ping {
         client_us: u64,
     },
-    /// The next frame should be a keyframe (after a loss, or a decoder reset).
-    KeyframeRequest,
+    /// The next frame should be a keyframe. `loss`: because something was lost (the server
+    /// slows down), not just because the client has nothing to decode yet.
+    KeyframeRequest {
+        loss: bool,
+    },
     /// Change the encoding: 0 leaves a field as it is.
     Config {
         bitrate_kbps: u32,
@@ -449,7 +528,7 @@ impl Msg {
         match self {
             Msg::Hello { .. } => 1,
             Msg::Ping { .. } => 2,
-            Msg::KeyframeRequest => 3,
+            Msg::KeyframeRequest { .. } => 3,
             Msg::Config { .. } => 4,
             Msg::ClientStats(_) => 5,
             // 6..=31 reserved for control from the client (6: Viewport, phase 4).
@@ -481,7 +560,7 @@ impl Msg {
                 put_str(&mut w, name);
             }
             Msg::Ping { client_us } => put64(&mut w, *client_us),
-            Msg::KeyframeRequest => {}
+            Msg::KeyframeRequest { loss } => w.push(*loss as u8),
             Msg::Config {
                 bitrate_kbps,
                 max_fps,
@@ -614,7 +693,7 @@ impl Msg {
             2 => Msg::Ping {
                 client_us: r.u64()?,
             },
-            3 => Msg::KeyframeRequest,
+            3 => Msg::KeyframeRequest { loss: r.u8()? != 0 },
             4 => Msg::Config {
                 bitrate_kbps: r.u32()?,
                 max_fps: r.u16()?,
@@ -787,7 +866,7 @@ mod tests {
             name: "mac".into(),
         });
         roundtrip(Msg::Ping { client_us: 1 << 40 });
-        roundtrip(Msg::KeyframeRequest);
+        roundtrip(Msg::KeyframeRequest { loss: true });
         roundtrip(Msg::Config {
             bitrate_kbps: 20_000,
             max_fps: 60,
@@ -877,6 +956,35 @@ mod tests {
         )
     }
 
+    /// Push datagrams, then poll everything out.
+    fn feed(r: &mut Reassembler, parts: &[Vec<u8>], now: u64) -> Vec<Assembled> {
+        for p in parts {
+            r.push(p, now).unwrap();
+        }
+        drain(r, now)
+    }
+
+    fn drain(r: &mut Reassembler, now: u64) -> Vec<Assembled> {
+        let mut out = vec![];
+        loop {
+            match r.poll(now, WAIT) {
+                Assembled::Pending => return out,
+                a => out.push(a),
+            }
+        }
+    }
+
+    const WAIT: u64 = 100_000;
+
+    fn ids(a: &[Assembled]) -> Vec<Option<u32>> {
+        a.iter()
+            .map(|a| match a {
+                Assembled::Frame(f) => Some(f.head.frame),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn fragments_reassemble_out_of_order() {
         let (head, data) = frame(0, true, 5000);
@@ -886,11 +994,9 @@ mod tests {
         parts.reverse();
         let mut r = Reassembler::default();
         let last = parts.pop().unwrap();
-        for p in &parts {
-            assert_eq!(r.push(p, 0).unwrap(), Assembled::Pending);
-        }
-        match r.push(&last, 0).unwrap() {
-            Assembled::Frame(f) => {
+        assert!(feed(&mut r, &parts, 0).is_empty());
+        match feed(&mut r, std::slice::from_ref(&last), 0).pop() {
+            Some(Assembled::Frame(f)) => {
                 assert_eq!(f.data, data);
                 assert!(f.head.keyframe());
                 assert_eq!(f.head.capture_us, 1000);
@@ -898,7 +1004,7 @@ mod tests {
             other => panic!("{other:?}"),
         }
         // A duplicate of a delivered frame's fragment is ignored.
-        assert_eq!(r.push(&last, 0).unwrap(), Assembled::Pending);
+        assert!(feed(&mut r, &[last], 0).is_empty());
     }
 
     #[test]
@@ -907,59 +1013,84 @@ mod tests {
         let parts = fragments(head, &[], 1200);
         assert_eq!(parts.len(), 1);
         let mut r = Reassembler::default();
-        assert!(matches!(r.push(&parts[0], 0).unwrap(), Assembled::Frame(f) if f.data.is_empty()));
+        assert!(matches!(&feed(&mut r, &parts, 0)[..], [Assembled::Frame(f)] if f.data.is_empty()));
+    }
+
+    fn parts(id: u32, key: bool) -> Vec<Vec<u8>> {
+        let (head, data) = frame(id, key, 3000);
+        fragments(head, &data, 1000)
     }
 
     #[test]
-    fn loss_waits_for_a_keyframe() {
+    fn nothing_before_the_first_keyframe() {
         let mut r = Reassembler::default();
-        let send = |r: &mut Reassembler, id, key, skip_last: bool| {
-            let (head, data) = frame(id, key, 3000);
-            let parts = fragments(head, &data, 1000);
-            let n = parts.len() - skip_last as usize;
-            let mut out = Assembled::Pending;
-            for p in &parts[..n] {
-                out = r.push(p, 0).unwrap();
-            }
-            out
-        };
-        // A first frame that is not a keyframe can't be decoded.
-        assert_eq!(send(&mut r, 7, false, false), Assembled::Lost);
+        assert!(feed(&mut r, &parts(7, false), 0).is_empty());
+        assert_eq!(ids(&feed(&mut r, &parts(8, true), 0)), [Some(8)]);
+        assert_eq!(ids(&feed(&mut r, &parts(9, false), 0)), [Some(9)]);
+    }
+
+    #[test]
+    fn a_later_frame_waits_for_an_earlier_one() {
         let mut r = Reassembler::default();
-        assert!(matches!(send(&mut r, 0, true, false), Assembled::Frame(_)));
-        assert!(matches!(send(&mut r, 1, false, false), Assembled::Frame(_)));
-        assert_eq!(send(&mut r, 2, false, true), Assembled::Pending); // its last part lost
-        assert_eq!(send(&mut r, 3, false, false), Assembled::Lost);
-        assert_eq!(send(&mut r, 4, false, false), Assembled::Pending);
-        assert!(matches!(send(&mut r, 5, true, false), Assembled::Frame(_)));
-        assert!(matches!(send(&mut r, 6, false, false), Assembled::Frame(_)));
+        assert_eq!(ids(&feed(&mut r, &parts(0, true), 0)), [Some(0)]);
+        let one = parts(1, false);
+        assert!(feed(&mut r, &one[..2], 10).is_empty()); // 1 incomplete
+        assert!(feed(&mut r, &parts(2, false), 20).is_empty()); // 2 waits
+        assert_eq!(ids(&feed(&mut r, &one[2..], 30)), [Some(1), Some(2)]);
+    }
+
+    #[test]
+    fn a_silent_gap_is_a_loss_until_a_keyframe() {
+        let mut r = Reassembler::default();
+        assert_eq!(ids(&feed(&mut r, &parts(0, true), 0)), [Some(0)]);
+        let one = parts(1, false);
+        assert!(feed(&mut r, &one[..1], 0).is_empty()); // its tail lost
+        assert!(feed(&mut r, &parts(2, false), 1000).is_empty());
+        assert!(drain(&mut r, 50_000).is_empty()); // not yet
+        assert_eq!(drain(&mut r, 200_000), [Assembled::Lost]);
+        assert!(r.broken());
+        // Late fragments of 1 and further P-frames are dropped; the keyframe decodes.
+        assert!(feed(&mut r, &one[1..], 210_000).is_empty());
+        assert!(feed(&mut r, &parts(3, false), 220_000).is_empty());
+        let got = feed(&mut r, &parts(4, true), 230_000);
+        assert_eq!(ids(&got), [Some(4)], "{got:?}");
+        assert!(!r.broken());
+        assert_eq!(ids(&feed(&mut r, &parts(5, false), 240_000)), [Some(5)]);
         assert_eq!(r.in_flight(), 0);
     }
 
     #[test]
-    fn a_lost_tail_expires() {
+    fn a_lost_tail_with_nothing_after_it() {
         let mut r = Reassembler::default();
-        let (head, data) = frame(0, true, 3000);
-        let parts = fragments(head, &data, 1000);
-        assert!(matches!(
-            parts.iter().map(|p| r.push(p, 0).unwrap()).last(),
-            Some(Assembled::Frame(_))
-        ));
-        let (head, data) = frame(1, false, 3000);
-        let parts = fragments(head, &data, 1000);
-        assert_eq!(r.push(&parts[0], 1000).unwrap(), Assembled::Pending);
-        assert_eq!(r.expire(50_000, 100_000), Assembled::Pending); // still coming
-        assert_eq!(r.expire(200_000, 100_000), Assembled::Lost);
-        assert!(r.broken());
-        // Its other fragments, late, are ignored; the next keyframe decodes.
-        assert_eq!(r.push(&parts[1], 210_000).unwrap(), Assembled::Pending);
-        let (head, data) = frame(2, true, 10);
-        let p = fragments(head, &data, 1000);
-        assert!(matches!(
-            r.push(&p[0], 220_000).unwrap(),
-            Assembled::Frame(_)
-        ));
-        assert!(!r.broken());
+        assert_eq!(ids(&feed(&mut r, &parts(0, true), 0)), [Some(0)]);
+        assert!(feed(&mut r, &parts(1, false)[..1], 1000).is_empty());
+        assert!(drain(&mut r, 50_000).is_empty());
+        assert_eq!(drain(&mut r, 200_000), [Assembled::Lost]);
+    }
+
+    #[test]
+    fn a_reliable_keyframe_overtaken_by_datagrams() {
+        let mut r = Reassembler::default();
+        // Keyframe 0 still on its stream while P-frames 1 and 2 arrive.
+        assert!(feed(&mut r, &parts(1, false), 0).is_empty());
+        assert!(feed(&mut r, &parts(2, false), 10).is_empty());
+        let (head, data) = frame(0, true, 50_000);
+        r.push_frame(Frame { head, data }, 40_000);
+        assert_eq!(ids(&drain(&mut r, 40_000)), [Some(0), Some(1), Some(2)]);
+        // A datagram copy of a frame already delivered is ignored.
+        assert!(feed(&mut r, &parts(2, false), 50_000).is_empty());
+    }
+
+    #[test]
+    fn a_reliable_frame_is_never_given_up_on() {
+        let mut r = Reassembler::default();
+        assert_eq!(ids(&feed(&mut r, &parts(0, true), 0)), [Some(0)]);
+        r.coming(1); // a big frame, slow on its stream
+        assert!(feed(&mut r, &parts(2, false), 1000).is_empty());
+        assert!(drain(&mut r, 10_000_000).is_empty()); // ten seconds later: still waiting
+        let (head, data) = frame(1, false, 10);
+        r.push_frame(Frame { head, data }, 10_000_000);
+        assert_eq!(ids(&drain(&mut r, 10_000_000)), [Some(1), Some(2)]);
     }
 
     #[test]
@@ -970,10 +1101,7 @@ mod tests {
         for id in [u32::MAX - 1, u32::MAX, 0, 1] {
             let (head, data) = frame(id, id == u32::MAX - 1, 10);
             let p = fragments(head, &data, 1200);
-            assert!(
-                matches!(r.push(&p[0], 0).unwrap(), Assembled::Frame(_)),
-                "{id}"
-            );
+            assert_eq!(ids(&feed(&mut r, &p, 0)), [Some(id)], "{id}");
         }
     }
 

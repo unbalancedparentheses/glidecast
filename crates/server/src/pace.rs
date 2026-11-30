@@ -2,8 +2,10 @@
 //! keyframe of the whole desktop is hundreds of kilobytes; blasted at once into a link of a
 //! few tens of Mbit/s (a home upload, a phone), most of it is dropped at the first queue.
 //!
-//! The rate adapts the simple way (AIMD): down by 30% when the client reports a loss, up a
-//! little each second the link is busy and nothing was lost. It is a stopgap for real
+//! The rate adapts the simple way (AIMD): down by 30% when the client reports a loss while we
+//! had a backlog (congestion we caused; a loss with nothing queued is the network's noise and
+//! changes nothing), up 10% each loss-free second the link is busy, and back towards the
+//! starting rate when it is not. It is a stopgap for real
 //! delay-based rate control (ROADMAP phase 6), enough that a keyframe arrives whole.
 //!
 //! The backlog also gates capture: while more than a frame's worth is waiting, the video
@@ -28,6 +30,7 @@ pub struct Pacer {
     rate: AtomicU64,
     min: u64,
     max: u64,
+    start: u64,
     stop: AtomicBool,
     /// Rate control's bookkeeping: the last cut, and bytes sent this second.
     control: Mutex<Control>,
@@ -35,6 +38,8 @@ pub struct Pacer {
 
 struct Control {
     last_cut: Instant,
+    /// The last time more than a burst was waiting.
+    last_busy: Option<Instant>,
     since: Instant,
     sent: u64,
     busy: bool,
@@ -50,9 +55,11 @@ impl Pacer {
             rate: AtomicU64::new(start.min(max)),
             min: 1_000_000,
             max,
+            start: start.min(max),
             stop: AtomicBool::new(false),
             control: Mutex::new(Control {
                 last_cut: Instant::now(),
+                last_busy: None,
                 since: Instant::now(),
                 sent: 0,
                 busy: false,
@@ -88,10 +95,13 @@ impl Pacer {
         self.rate.load(Ordering::Relaxed)
     }
 
-    /// The client lost something: slow down, once per 300 ms at most.
+    /// The client lost something: slow down (once per 300 ms at most), if we were pushing.
     pub fn loss(&self) {
         let mut c = self.control.lock().unwrap();
-        if c.last_cut.elapsed() < Duration::from_millis(300) {
+        let pushing = c
+            .last_busy
+            .is_some_and(|t| t.elapsed() < Duration::from_secs(1));
+        if !pushing || c.last_cut.elapsed() < Duration::from_millis(300) {
             return;
         }
         c.last_cut = Instant::now();
@@ -115,14 +125,15 @@ impl Pacer {
         c.sent += sent as u64;
         if self.backlog() > BURST as usize {
             c.busy = true;
+            c.last_busy = Some(Instant::now());
         }
         if c.since.elapsed() < Duration::from_secs(1) {
             return;
         }
         let r = self.rate.load(Ordering::Relaxed);
-        if c.busy && c.last_cut.elapsed() > Duration::from_secs(1) {
-            let up = (r + (r / 10).max(500_000)).min(self.max);
-            self.rate.store(up, Ordering::Relaxed);
+        if c.last_cut.elapsed() > Duration::from_secs(1) && (c.busy || r < self.start) {
+            let up = (r + (r / 10).max(500_000)).min(if c.busy { self.max } else { self.start });
+            self.rate.store(up.max(r), Ordering::Relaxed);
         }
         c.since = Instant::now();
         c.sent = 0;

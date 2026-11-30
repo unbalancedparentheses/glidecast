@@ -101,13 +101,15 @@ impl Remote {
     }
 }
 
-/// `--bench N`: type a key N times (x, then BackSpace, by turns) and time each from sending it
-/// to the first new picture on screen. Only against a desktop where typing is harmless.
+/// `--bench N`: type a key N times (x, then BackSpace, by turns; or the keysyms in
+/// GLIDECAST_BENCH_KEYS, hex, comma-separated) and time each from sending it to the first new
+/// picture on screen. Only against a desktop where typing is harmless.
 pub struct Bench {
     left: u32,
     sent: Option<Instant>,
     next: Instant,
-    erase: bool,
+    keys: Vec<u32>,
+    turn: usize,
     samples: Vec<f64>,
     missed: u32,
 }
@@ -118,7 +120,18 @@ impl Bench {
             left: n,
             sent: None,
             next: Instant::now() + Duration::from_secs(3),
-            erase: false,
+            keys: std::env::var("GLIDECAST_BENCH_KEYS")
+                .ok()
+                .map(|v| {
+                    v.split(',')
+                        .filter_map(|k| {
+                            u32::from_str_radix(k.trim().trim_start_matches("0x"), 16).ok()
+                        })
+                        .collect()
+                })
+                .filter(|k: &Vec<u32>| !k.is_empty())
+                .unwrap_or_else(|| vec![0x78, 0xFF08]), // x, BackSpace
+            turn: 0,
             samples: vec![],
             missed: 0,
         }
@@ -668,8 +681,8 @@ impl App {
             return false;
         }
         b.left -= 1;
-        let sym = if b.erase { 0xFF08 } else { 0x78 }; // BackSpace, x
-        b.erase = !b.erase;
+        let sym = b.keys[b.turn % b.keys.len()];
+        b.turn += 1;
         b.sent = Some(now);
         self.remote.key(sym, true);
         self.remote.key(sym, false);

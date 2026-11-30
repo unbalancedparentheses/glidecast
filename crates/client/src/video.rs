@@ -324,31 +324,53 @@ impl Net {
         }
 
         let mut reasm = Reassembler::default();
+        // Frames sent reliably come on streams of their own, read by tasks of their own.
+        let (whole_tx, mut whole_rx) = unbounded_channel::<Reliable>();
         // Keyframe requests: at once on a loss, then again each second while still waiting.
         let mut asked = Some(Instant::now()); // the first frame is a keyframe anyway
         let mut expire = tokio::time::interval(Duration::from_millis(50));
         let mut ping = tokio::time::interval(Duration::from_millis(500));
         let mut report = tokio::time::interval(Duration::from_secs(1));
         loop {
+            // Whatever is decodable now goes to the decoder; a loss asks for a keyframe.
+            let wait = self.clock.lock().unwrap().rtt_us().unwrap_or(50_000) * 2 + 60_000;
+            loop {
+                match reasm.poll(now_us(), wait) {
+                    Assembled::Frame(f) => {
+                        self.stats.lock().unwrap().frame_in();
+                        if frames_tx.send(f).is_err() {
+                            return Err("the decoder stopped".into());
+                        }
+                    }
+                    Assembled::Lost => {
+                        self.stats.lock().unwrap().lost();
+                        asked = Some(Instant::now());
+                        let m = Msg::KeyframeRequest { loss: true };
+                        net::write_msg(&mut send, &m).await.map_err(s)?;
+                    }
+                    Assembled::Pending => break,
+                }
+            }
             tokio::select! {
                 d = conn.read_datagram() => {
                     let d = d.map_err(|e| closed_why(&e))?;
                     self.stats.lock().unwrap().received(d.len());
-                    match reasm.push(&d, now_us()) {
-                        Ok(Assembled::Frame(f)) => {
-                            self.stats.lock().unwrap().frame_in();
-                            if frames_tx.send(f).is_err() {
-                                return Err("the decoder stopped".into());
-                            }
-                        }
-                        Ok(Assembled::Lost) => {
-                            self.stats.lock().unwrap().lost();
-                            asked = Some(Instant::now());
-                            net::write_msg(&mut send, &Msg::KeyframeRequest).await.map_err(s)?;
-                        }
-                        Ok(Assembled::Pending) => {}
-                        Err(e) => eprintln!("glidecast: bad datagram: {e}"),
+                    if let Err(e) = reasm.push(&d, now_us()) {
+                        eprintln!("glidecast: bad datagram: {e}");
                     }
+                }
+                Some(r) = whole_rx.recv() => match r {
+                    Reliable::Coming(id) => reasm.coming(id),
+                    Reliable::Failed(id) => reasm.not_coming(id),
+                    Reliable::Frame(f) => {
+                        self.stats.lock().unwrap().received(f.data.len());
+                        reasm.push_frame(f, now_us());
+                    }
+                },
+                uni = conn.accept_uni() => {
+                    let r = uni.map_err(|e| closed_why(&e))?;
+                    let tx = whole_tx.clone();
+                    tokio::spawn(read_frame(r, tx));
                 }
                 m = net::read_msg(&mut recv) => match m.map_err(s)? {
                     Some(Msg::Pong { client_us, server_us }) => {
@@ -366,18 +388,20 @@ impl Net {
                 }
                 Some(()) = key_rx.recv() => {
                     asked = Some(Instant::now());
-                    net::write_msg(&mut send, &Msg::KeyframeRequest).await.map_err(s)?;
+                    let m = Msg::KeyframeRequest { loss: false };
+                    net::write_msg(&mut send, &m).await.map_err(s)?;
                 }
                 _ = expire.tick() => {
-                    // A frame with fragments missing and nothing after it (a still desktop
-                    // sends nothing more) is lost once its fragments stop coming.
-                    let idle = self.clock.lock().unwrap().rtt_us().unwrap_or(50_000) * 2 + 150_000;
-                    if reasm.expire(now_us(), idle) == Assembled::Lost {
-                        self.stats.lock().unwrap().lost();
-                    }
-                    if reasm.broken() && asked.is_none_or(|t| t.elapsed() > Duration::from_secs(1)) {
+                    // (The poll above decides losses by time, so it runs on this tick too.)
+                    // Still nothing decodable (a keyframe lost whole, or slow to come): ask
+                    // again now and then, without calling it a loss.
+                    if reasm.broken()
+                        && reasm.in_flight() == 0
+                        && asked.is_none_or(|t| t.elapsed() > Duration::from_secs(2))
+                    {
                         asked = Some(Instant::now());
-                        net::write_msg(&mut send, &Msg::KeyframeRequest).await.map_err(s)?;
+                        let m = Msg::KeyframeRequest { loss: false };
+                        net::write_msg(&mut send, &m).await.map_err(s)?;
                     }
                 }
                 _ = ping.tick() => {
@@ -400,6 +424,31 @@ impl Net {
                 }
             }
         }
+    }
+}
+
+/// A reliable frame stream's news, for the reassembler.
+enum Reliable {
+    Coming(u32),
+    Failed(u32),
+    Frame(wire::Frame),
+}
+
+/// One reliable frame stream: its header (so the frame counts as coming), then the frame.
+async fn read_frame(mut r: quinn::RecvStream, tx: UnboundedSender<Reliable>) {
+    let mut start = [0; 1 + wire::Fragment::LEN];
+    if r.read_exact(&mut start).await.is_err()
+        || StreamKind::from_u8(start[0]) != Some(StreamKind::Frame)
+    {
+        return;
+    }
+    let Ok((head, _)) = wire::Fragment::read(&start[1..]) else {
+        return;
+    };
+    let _ = tx.send(Reliable::Coming(head.frame));
+    match r.read_to_end(64 << 20).await {
+        Ok(data) => drop(tx.send(Reliable::Frame(wire::Frame { head, data }))),
+        Err(_) => drop(tx.send(Reliable::Failed(head.frame))),
     }
 }
 

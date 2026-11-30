@@ -18,6 +18,7 @@
 //!   --rate MBPS          pacing to start at (default 10; it adapts to losses)
 //!   --max-rate MBPS      the most it paces up to (default 200)
 //!   --refine N           re-encode a still picture N times to sharpen it (default 3)
+//!   --reliable WHICH     frames sent on reliable streams: none, keyframes (default), all
 //!   --shm                capture to shared memory instead of dmabufs
 //!   --keymap LAYOUT[:VARIANT]  the virtual keyboard's layout (default us)
 //!   --view-only          inject no input

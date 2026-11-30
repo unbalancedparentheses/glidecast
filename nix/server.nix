@@ -23,7 +23,11 @@ rustPlatform.buildRustPackage {
     ];
   };
   cargoLock.lockFile = ../Cargo.lock;
-  cargoBuildFlags = [ "--package=glidecast-server" ];
+  # With glidecast-probe, a headless client for testing (scripts/bench.sh).
+  cargoBuildFlags = [
+    "--package=glidecast-server"
+    "--package=glidecast-net"
+  ];
   cargoTestFlags = [
     "--package=glidecast-server"
     "--package=glidecast-proto"

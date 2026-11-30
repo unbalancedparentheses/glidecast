@@ -39,6 +39,7 @@ private network (Tailscale) as well; the protocol does not rely on that.
 | Input: pointer, buttons, scroll, keys | unidirectional stream, kind 2 | client → server | client |
 | Cursor: shape, position | unidirectional stream, kind 3 | server → client | server |
 | Video | datagrams, kind 0 | server → client | — |
+| Video, reliably (keyframes) | one unidirectional stream per frame, kind 7 | server → client | server |
 
 Each stream begins with one byte, its kind. Reserved kinds: 4 viewport updates (phase 4),
 5 lossless tiles (phase 5), 6 window-manager events (phase 2/7). Reserved datagram kind:
@@ -67,7 +68,7 @@ addition can append fields); an unknown type is an error. Messages are at most 1
 |---|---|---|---|
 | 1 | Hello | u16 version, u8 codecs (bits: 1 H.264, 2 HEVC, 4 AV1), str name | c → s |
 | 2 | Ping | u64 client_us | c → s |
-| 3 | KeyframeRequest | — | c → s |
+| 3 | KeyframeRequest | u8 loss (1: something was lost, so slow down; 0: nothing decodable yet) | c → s |
 | 4 | Config | u32 bitrate_kbps, u16 max_fps (0 = unchanged) | c → s |
 | 5 | ClientStats | u32 frames, u32 lost, u32 latency_us (median), u32 decode_us | c → s |
 | 6–31 | reserved (6: Viewport, phase 4) | | c → s |

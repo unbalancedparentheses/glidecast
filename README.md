@@ -29,16 +29,49 @@ Each idea exists somewhere; nothing puts them together, built around the viewpor
 
 ## Status
 
-Early. What runs today is the client (`crates/client`, Rust: winit + wgpu): a VNC viewer for
-niri, fitted and zoomable, with a live bar of niri's workspaces and windows. It is the
-baseline the video path has to beat. See [ROADMAP.md](ROADMAP.md).
+Early, and working end to end. The client (`crates/client`, Rust: winit + wgpu) shows the
+desktop fitted and zoomable, with a live bar of niri's workspaces and windows, from one of two
+sources:
+
+- **Video** (`--video HOST`): `glidecast-server` (`crates/server`, Linux) captures the output
+  with wlr-screencopy into dmabufs on the compositor's GPU, encodes HEVC with VAAPI (no
+  copies), and sends it over QUIC; the client decodes in hardware (VideoToolbox on the Mac)
+  and draws each picture the moment it is decoded. Input goes back as keysyms and pointer
+  events, injected through the virtual keyboard and pointer protocols. The protocol is in
+  [docs/protocol.md](docs/protocol.md).
+- **VNC** (the default, for now): wayvnc on the desktop, through an ssh tunnel. It is the
+  baseline the video path is measured against ([docs/benchmark.md](docs/benchmark.md)):
+  slightly quicker for a key typed into a still screen, hopeless once a whole screen changes.
 
 The client runs on macOS (the primary target: trackpad pinch and double tap), Linux and
 Windows (scrolling and keyboard shortcuts; no pinch, which winit has only on the Mac). The
-server is Linux first; macOS and Windows servers are possible later behind the same
-interfaces.
+server is Linux only, for compositors with wlr-screencopy and the virtual input protocols
+(niri, sway, Hyprland, …).
 
-### Trying it
+### Trying it: video
+
+On the desktop, in the graphical session (`WAYLAND_DISPLAY` set), the server; from the client,
+its fingerprint (the server must know a client before letting it in, see docs/protocol.md):
+
+```sh
+# client
+glidecast --fingerprint-self
+# desktop
+glidecast-server allow FINGERPRINT-FROM-ABOVE
+glidecast-server --listen 100.x.y.z:7420       # its Tailscale address; UDP 7420
+# client
+glidecast --video desktop                      # port 7420 unless given
+```
+
+The first connection trusts the server's fingerprint and remembers it (`known_servers`);
+`--fingerprint` pins it instead. As a service: the flake's `homeManagerModules.default`
+(`services.glidecast-server`), a systemd user unit in the graphical session.
+
+Server options worth knowing: `--bitrate KBPS` (default 10000, variable), `--fps` (60),
+`--reliable keyframes|all|none` (which frames go on reliable QUIC streams; `all` for lossy
+links), `--view-only`. `glidecast-probe HOST:PORT SECONDS` is a headless client for testing.
+
+### Trying it: VNC
 
 On the desktop, wayvnc listening on localhost:5900; then, from the client machine:
 
@@ -46,6 +79,8 @@ On the desktop, wayvnc listening on localhost:5900; then, from the client machin
 ssh -f -N -o ExitOnForwardFailure=yes -L 5901:localhost:5900 desktop
 nix run github:unbalancedparentheses/glidecast -- --port 5901 --host desktop
 ```
+
+### Using it
 
 `--host` is the ssh name of the desktop, for niri's event stream and actions (over its own
 shared ssh connection). `GLIDECAST_DRY=1` only watches: no input reaches the desktop and no
@@ -57,23 +92,26 @@ niri actions run.
 | two-finger scroll | pans while zoomed in (⌥/Alt sends it to the desktop instead); fitted, it scrolls the desktop |
 | two-finger double tap | zoom onto the window under the pointer; again, back to the whole desktop |
 | ⌃⌥ (Ctrl+Alt) 0 / 1 / = / - | fit, one desktop pixel per point, zoom in, out |
-| ⌃⌥F · ⌃⌥B · ⌃⌥Q | follow niri's focus while zoomed on a window · the bar · quit |
+| ⌃⌥F · ⌃⌥B · ⌃⌥S · ⌃⌥Q | follow niri's focus while zoomed on a window · the bar · stats · quit |
 | the bar | a workspace: go there, fitted; a window: focus it, centre its column, zoom onto it |
 
-Every other key goes to the desktop, ⌘ as Super (niri's Mod).
+Every other key goes to the desktop, ⌘ as Super (niri's Mod). The stats overlay (⌃⌥S, or
+`GLIDECAST_STATS=1`) shows capture-to-screen latency (video), frame rate, bitrate, round
+trip, decode time and the server's capture and encode times.
 
 ## Design, in brief
 
-- **Server (Linux, Rust):** PipeWire capture through the screencast portal (an output, a
-  region or a single window, zero-copy dmabuf), GPU crop/scale and encode (VAAPI, NVENC;
-  x264/OpenH264 when there is no GPU), input through libei or the wlroots virtual
-  pointer/keyboard, and a window-manager adapter (niri first).
+- **Server (Linux, Rust):** capture of an output (wlr-screencopy today; the portal and
+  PipeWire for single windows and other compositors later), zero-copy dmabuf, GPU
+  crop/scale and encode (VAAPI today; NVENC, and x264/OpenH264 when there is no GPU, later),
+  input through the wlroots virtual pointer/keyboard (libei later), and a window-manager
+  adapter (niri first).
 - **Client (Rust; macOS first, Linux and Windows too):** hardware decode (VideoToolbox to
   Metal on the Mac) behind a small per-OS interface, presented on the next
   refresh with no buffering; the cursor drawn locally; trackpad zoom and pan.
-- **Transport:** QUIC. Video in unreliable datagrams with forward error correction; input,
-  viewport, window-manager events and lossless tiles on independent reliable streams;
-  delay-based rate control (after WebRTC's GCC). It runs over any network; Tailscale or
+- **Transport:** QUIC. Video in unreliable datagrams (paced), keyframes on reliable streams,
+  forward error correction later; input, viewport, window-manager events and lossless tiles
+  on independent reliable streams; delay-based rate control (after WebRTC's GCC) later. It runs over any network; Tailscale or
   another WireGuard tunnel is the intended setup.
 
 ## License
