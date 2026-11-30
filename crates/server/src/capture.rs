@@ -10,7 +10,7 @@
 
 use std::fs::File;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use gbm::{BufferObject, BufferObjectFlags};
 use rustix::event::{PollFd, PollFlags, poll};
@@ -142,6 +142,16 @@ pub struct Capturer {
     /// fills the other.
     buffers: Vec<Buffer>,
     next: usize,
+    /// The copy requested and not yet ready, and its buffer.
+    in_flight: Option<(ZwlrScreencopyFrameV1, usize)>,
+    /// The last frame captured: its buffer, capture and ready times.
+    last: Option<(usize, u64, u64)>,
+}
+
+pub enum Next<'a> {
+    Frame(Frame<'a>),
+    Idle,
+    Stopped,
 }
 
 impl Capturer {
@@ -212,6 +222,8 @@ impl Capturer {
             render_node,
             buffers: vec![],
             next: 0,
+            in_flight: None,
+            last: None,
         })
     }
 
@@ -279,8 +291,45 @@ impl Capturer {
         }
     }
 
-    /// The next frame with something new on it, or None if `stop` became true first.
-    pub fn next(&mut self, stop: &dyn Fn() -> bool) -> Result<Option<Frame<'_>>> {
+    /// The next frame with something new on it. `Idle` if nothing changed by `until` (the
+    /// copy stays requested: the next call picks it up), `Stopped` if `stop` said so.
+    pub fn next(&mut self, stop: &dyn Fn() -> bool, until: Option<Instant>) -> Result<Next<'_>> {
+        if self.in_flight.is_none() {
+            match self.request(stop)? {
+                true => {}
+                false => return Ok(Next::Stopped),
+            }
+        }
+        let timeout = until.map(|t| t.saturating_duration_since(Instant::now()));
+        let done = self.wait(|p| p.ready.is_some() || p.failed, stop, timeout)?;
+        if !done {
+            return Ok(if stop() { Next::Stopped } else { Next::Idle });
+        }
+        let (frame, i) = self.in_flight.take().unwrap();
+        frame.destroy();
+        if self.state.frame.failed {
+            return Err("copy failed".into());
+        }
+        let ready_us = clock::now_us();
+        // The presentation time should be on our monotonic clock; if it is not (a compositor
+        // using another), the time we got it is the next best thing.
+        let presented = self.state.frame.ready.unwrap();
+        let capture_us = if presented <= ready_us && ready_us - presented < 1_000_000 {
+            presented
+        } else {
+            ready_us
+        };
+        self.last = Some((i, capture_us, ready_us));
+        Ok(Next::Frame(self.frame(i, capture_us, ready_us)))
+    }
+
+    /// The last frame captured, again (its buffer is not written until the copy after next).
+    pub fn last(&self) -> Option<Frame<'_>> {
+        self.last.map(|(i, c, r)| self.frame(i, c, r))
+    }
+
+    /// Ask for a copy of the next damaged frame into the next buffer. False if stopped.
+    fn request(&mut self, stop: &dyn Fn() -> bool) -> Result<bool> {
         self.state.frame = Pending::default();
         let frame =
             self.state
@@ -292,7 +341,7 @@ impl Capturer {
         if !ok? {
             frame.destroy();
             return if stop() {
-                Ok(None)
+                Ok(false)
             } else {
                 Err("the compositor never described the frame's buffer".into())
             };
@@ -320,25 +369,16 @@ impl Capturer {
             } else {
                 self.buffers.push(b);
             }
+            if self.last.is_some_and(|l| l.0 == i) {
+                self.last = None;
+            }
         }
         frame.copy_with_damage(&self.buffers[i].wl);
-        let done = self.wait(|p| p.ready.is_some() || p.failed, stop, None)?;
-        frame.destroy();
-        if !done {
-            return Ok(None);
-        }
-        if self.state.frame.failed {
-            return Err("copy failed".into());
-        }
-        let ready_us = clock::now_us();
-        // The presentation time should be on our monotonic clock; if it is not (a compositor
-        // using another), the time we got it is the next best thing.
-        let presented = self.state.frame.ready.unwrap();
-        let capture_us = if presented <= ready_us && ready_us - presented < 1_000_000 {
-            presented
-        } else {
-            ready_us
-        };
+        self.in_flight = Some((frame, i));
+        Ok(true)
+    }
+
+    fn frame(&self, i: usize, capture_us: u64, ready_us: u64) -> Frame<'_> {
         let b = &self.buffers[i];
         let (width, height, pixels) = match (&b.kind, b.wanted) {
             (
@@ -382,13 +422,13 @@ impl Capturer {
             ),
             _ => unreachable!(),
         };
-        Ok(Some(Frame {
+        Frame {
             width,
             height,
             pixels,
             capture_us,
             ready_us,
-        }))
+        }
     }
 
     fn allocate(&mut self, wanted: Wanted) -> Result<Buffer> {

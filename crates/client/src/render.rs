@@ -45,6 +45,59 @@ struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 }
 ";
 
+/// Video pictures: NV12 (a luma texture, a half-size chroma one) to RGB, drawn into the
+/// desktop texture, which the quad above then shows like any other.
+const YUV_SHADER: &str = r"
+struct C { r: vec4<f32>, g: vec4<f32>, b: vec4<f32> };
+@group(0) @binding(0) var<uniform> c: C;
+@group(0) @binding(1) var ty: texture_2d<f32>;
+@group(0) @binding(2) var tuv: texture_2d<f32>;
+@group(0) @binding(3) var s: sampler;
+
+struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
+
+@vertex fn vmain(@builtin(vertex_index) vid: u32) -> V {
+    // One triangle covering the target.
+    let p = vec2<f32>(f32((vid << 1u) & 2u), f32(vid & 2u));
+    var o: V;
+    o.pos = vec4<f32>(p.x * 2.0 - 1.0, 1.0 - p.y * 2.0, 0.0, 1.0);
+    o.uv = p;
+    return o;
+}
+
+@fragment fn fmain(i: V) -> @location(0) vec4<f32> {
+    let y = textureLoad(ty, vec2<i32>(i.pos.xy), 0).r;
+    let uv = textureSampleLevel(tuv, s, i.uv, 0.0).rg;
+    let v = vec4<f32>(y, uv.x, uv.y, 1.0);
+    return vec4<f32>(dot(c.r, v), dot(c.g, v), dot(c.b, v), 1.0);
+}
+";
+
+/// Rows of the YUV → RGB matrix: rgb = M · (y, u, v, 1), texture values in 0..=1.
+pub fn yuv_matrix(full_range: bool, bt601: bool) -> [[f32; 4]; 3] {
+    let (kr_v, kg_u, kg_v, kb_u) = if bt601 {
+        (1.402, -0.344136, -0.714136, 1.772)
+    } else {
+        (1.5748, -0.187324, -0.468124, 1.8556)
+    };
+    // Y' = ys·y + yo; C = cs·c + co.
+    let (ys, yo, cs) = if full_range {
+        (1.0, 0.0, 1.0)
+    } else {
+        (255.0 / 219.0, -16.0 / 219.0, 255.0 / 224.0)
+    };
+    let co = -cs * 128.0 / 255.0;
+    let row = |ku: f64, kv: f64| {
+        [
+            ys as f32,
+            (ku * cs) as f32,
+            (kv * cs) as f32,
+            (yo + ku * co + kv * co) as f32,
+        ]
+    };
+    [row(0.0, kr_v), row(kg_u, kg_v), row(kb_u, 0.0)]
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 struct Uniforms {
@@ -85,13 +138,33 @@ pub struct Renderer {
     bar_uniforms: wgpu::Buffer,
     desk: Option<Quad>,
     bar: Option<Quad>,
+    overlay: Option<Quad>,
+    overlay_uniforms: wgpu::Buffer,
+    yuv: Yuv,
+}
+
+/// The video path's pipeline, and its textures once a picture has come.
+struct Yuv {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    uniforms: wgpu::Buffer,
+    planes: Option<Planes>,
+}
+
+struct Planes {
+    size: (u32, u32),
+    y: wgpu::Texture,
+    uv: wgpu::Texture,
+    group: wgpu::BindGroup,
 }
 
 /// The texture format of both the desktop's pixels (as VNC sends them) and the bar's.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
 impl Renderer {
-    pub fn new(event_loop: &ActiveEventLoop, window: Arc<Window>) -> Self {
+    /// `low_latency`: present as soon as a frame is drawn (Mailbox, else Immediate) rather
+    /// than queue it for the next refresh; for video, where every millisecond is measured.
+    pub fn new(event_loop: &ActiveEventLoop, window: Arc<Window>, low_latency: bool) -> Self {
         let display = Box::new(event_loop.owned_display_handle());
         let instance = wgpu::Instance::new(
             wgpu::InstanceDescriptor::new_with_display_handle_from_env(display),
@@ -130,6 +203,10 @@ impl Renderer {
         } else {
             wgpu::SurfaceColorSpace::Auto
         };
+        let present_mode = [wgpu::PresentMode::Mailbox, wgpu::PresentMode::Immediate]
+            .into_iter()
+            .find(|m| low_latency && caps.present_modes.contains(m))
+            .unwrap_or(wgpu::PresentMode::AutoVsync);
         let size = window.inner_size();
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -137,7 +214,7 @@ impl Renderer {
             color_space,
             width: size.width.max(1),
             height: size.height.max(1),
-            present_mode: wgpu::PresentMode::AutoVsync,
+            present_mode,
             desired_maximum_frame_latency: 1,
             alpha_mode: wgpu::CompositeAlphaMode::Auto,
             view_formats: vec![],
@@ -223,7 +300,11 @@ impl Renderer {
                 mapped_at_creation: false,
             })
         };
+        let yuv = Yuv::new(&device);
         Renderer {
+            overlay: None,
+            overlay_uniforms: uniforms(),
+            yuv,
             linear: sampler(wgpu::FilterMode::Linear),
             nearest: sampler(wgpu::FilterMode::Nearest),
             desk_uniforms: uniforms(),
@@ -259,7 +340,9 @@ impl Renderer {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: FORMAT,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
         let view = texture.create_view(&Default::default());
@@ -343,7 +426,90 @@ impl Renderer {
         self.write(&self.bar.as_ref().unwrap().texture, a, data);
     }
 
-    pub fn render(&mut self, desk: Draw, bar: Option<Draw>) {
+    /// A decoded video picture becomes the desktop texture: its planes uploaded, converted to
+    /// RGB on the GPU.
+    pub fn picture(&mut self, p: &crate::decode::Picture) {
+        let size = (p.width, p.height);
+        if self.desk.as_ref().is_none_or(|q| q.size != size) {
+            self.set_desk_size(p.width as usize, p.height as usize);
+        }
+        if self.yuv.planes.as_ref().is_none_or(|pl| pl.size != size) {
+            self.yuv.planes = Some(self.yuv.planes(&self.device, size, &self.linear));
+        }
+        let pl = self.yuv.planes.as_ref().unwrap();
+        let plane = |tex: &wgpu::Texture, (data, stride): (&[u8], usize), w: u32, h: u32| {
+            self.queue.write_texture(
+                tex.as_image_copy(),
+                data,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(stride as u32),
+                    rows_per_image: Some(h),
+                },
+                wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+            );
+        };
+        plane(&pl.y, p.y(), p.width, p.height);
+        plane(&pl.uv, p.uv(), p.width.div_ceil(2), p.height.div_ceil(2));
+        let m = yuv_matrix(p.full_range, p.bt601);
+        self.queue
+            .write_buffer(&self.yuv.uniforms, 0, bytemuck::cast_slice(&m));
+        let target = self
+            .desk
+            .as_ref()
+            .unwrap()
+            .texture
+            .create_view(&Default::default());
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("yuv"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.yuv.pipeline);
+            pass.set_bind_group(0, &pl.group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit([enc.finish()]);
+    }
+
+    /// The stats overlay's image, or None to hide it.
+    pub fn set_overlay(&mut self, img: Option<(&[u8], (u32, u32))>) {
+        let Some((data, size)) = img else {
+            self.overlay = None;
+            return;
+        };
+        if self.overlay.as_ref().is_none_or(|q| q.size != size) {
+            self.overlay = Some(self.quad(size, &self.overlay_uniforms));
+        }
+        let a = Area {
+            x: 0,
+            y: 0,
+            w: size.0 as usize,
+            h: size.1 as usize,
+        };
+        self.write(&self.overlay.as_ref().unwrap().texture, a, data);
+    }
+
+    /// The overlay's size in device pixels, if shown.
+    pub fn overlay_size(&self) -> Option<(u32, u32)> {
+        self.overlay.as_ref().map(|q| q.size)
+    }
+
+    pub fn render(&mut self, desk: Draw, bar: Option<Draw>, overlay: Option<Draw>) {
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f)
             | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
@@ -373,6 +539,7 @@ impl Renderer {
             for (draw, quad, buf) in [
                 (Some(desk), &self.desk, &self.desk_uniforms),
                 (bar, &self.bar, &self.bar_uniforms),
+                (overlay, &self.overlay, &self.overlay_uniforms),
             ] {
                 let (Some(d), Some(q)) = (draw, quad) else {
                     continue;
@@ -390,5 +557,172 @@ impl Renderer {
         }
         self.queue.submit([enc.finish()]);
         self.queue.present(frame);
+    }
+}
+
+impl Yuv {
+    fn new(device: &wgpu::Device) -> Yuv {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("yuv"),
+            source: wgpu::ShaderSource::Wgsl(YUV_SHADER.into()),
+        });
+        let tex = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("yuv"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                tex(1),
+                tex(2),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&layout)],
+            ..Default::default()
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("yuv"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vmain"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fmain"),
+                compilation_options: Default::default(),
+                targets: &[Some(FORMAT.into())],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("yuv"),
+            size: 48,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Yuv {
+            pipeline,
+            layout,
+            uniforms,
+            planes: None,
+        }
+    }
+
+    fn planes(&self, device: &wgpu::Device, size: (u32, u32), sampler: &wgpu::Sampler) -> Planes {
+        let tex = |w: u32, h: u32, format| {
+            device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d {
+                    width: w.max(1),
+                    height: h.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            })
+        };
+        let y = tex(size.0, size.1, wgpu::TextureFormat::R8Unorm);
+        let uv = tex(
+            size.0.div_ceil(2),
+            size.1.div_ceil(2),
+            wgpu::TextureFormat::Rg8Unorm,
+        );
+        let (yv, uvv) = (
+            y.create_view(&Default::default()),
+            uv.create_view(&Default::default()),
+        );
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("yuv"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniforms.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&yv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&uvv),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        Planes { size, y, uv, group }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rgb(m: [[f32; 4]; 3], y: f32, u: f32, v: f32) -> [f32; 3] {
+        let x = [y, u, v, 1.0];
+        m.map(|r| r.iter().zip(x).map(|(a, b)| a * b).sum())
+    }
+
+    fn close(a: [f32; 3], b: [f32; 3]) -> bool {
+        a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01)
+    }
+
+    #[test]
+    fn yuv_to_rgb() {
+        let full = yuv_matrix(true, false);
+        let c = 128.0 / 255.0;
+        assert!(close(rgb(full, 0.0, c, c), [0.0; 3]));
+        assert!(close(rgb(full, 1.0, c, c), [1.0; 3]));
+        // BT.709 red: Y 0.2126, Cb -0.1146, Cr 0.5.
+        assert!(close(
+            rgb(full, 0.2126, c - 0.1146, c + 0.5),
+            [1.0, 0.0, 0.0]
+        ));
+        let limited = yuv_matrix(false, false);
+        assert!(close(rgb(limited, 16.0 / 255.0, c, c), [0.0; 3]));
+        assert!(close(rgb(limited, 235.0 / 255.0, c, c), [1.0; 3]));
+        let bt601 = yuv_matrix(true, true);
+        assert!(close(
+            rgb(bt601, 0.299, c - 0.168736, c + 0.5),
+            [1.0, 0.0, 0.0]
+        ));
     }
 }

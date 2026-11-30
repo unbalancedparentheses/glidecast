@@ -11,10 +11,13 @@
 //!   --output NAME        which output (default: the first)
 //!   --device PATH        render node to capture and encode on (default: the compositor's)
 //!   --codec hevc|h264    (default hevc; H.264 on AMD stops at 4096 pixels wide)
-//!   --bitrate KBPS       variable bitrate (default 30000); 0 for constant quality
+//!   --bitrate KBPS       variable bitrate (default 10000); 0 for constant quality
 //!   --qp N               the quality with --bitrate 0 (default 24)
 //!   --fps N              at most N frames a second (default 60)
 //!   --gop N              frames between unrequested keyframes (default 600)
+//!   --rate MBPS          pacing to start at (default 10; it adapts to losses)
+//!   --max-rate MBPS      the most it paces up to (default 200)
+//!   --refine N           re-encode a still picture N times to sharpen it (default 3)
 //!   --shm                capture to shared memory instead of dmabufs
 //!   --keymap LAYOUT[:VARIANT]  the virtual keyboard's layout (default us)
 //!   --view-only          inject no input
@@ -27,6 +30,8 @@ mod clock;
 mod encode;
 #[cfg(target_os = "linux")]
 mod input;
+#[cfg(target_os = "linux")]
+mod pace;
 #[cfg(target_os = "linux")]
 mod session;
 

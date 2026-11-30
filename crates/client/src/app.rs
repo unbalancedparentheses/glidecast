@@ -9,13 +9,19 @@
 //!   Ctrl+Alt (⌃⌥) 0 fit · 1 one desktop pixel per point · = / - zoom · F follow focus on/off
 //!                 B the bar · Q quit
 //!
+//!                 S stats (latency, fps, bitrate, RTT)
+//!
 //! Pinch and double tap are the Mac trackpad's (winit has them only there); the shortcuts and
 //! scrolling work everywhere.
+//!
+//! The picture comes from VNC (wayvnc) or from a glidecast server as video; the window works
+//! the same over either.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use glidecast_proto::wire::ClockSync;
 use glidecast_proto::{Point, Rect, Size, View, Viewport, viewport::ease_out};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
@@ -29,12 +35,16 @@ use crate::bar::{self, Bar, Target};
 use crate::keys::{self, Shortcut};
 use crate::niri::{self, Niri};
 use crate::render::{Draw, Renderer};
-use crate::rfb::{Connection, Pending, Sender, Update};
+use crate::rfb::{self, Pending, Update};
+use crate::stats::{Stats, now_us};
+use crate::video;
 
 pub enum UserEvent {
     /// The VNC reader has updates pending.
     Frame,
-    /// The VNC connection ended, and why.
+    /// A video picture is waiting: drawn at once, not on the next redraw.
+    Picture,
+    /// The connection ended, and why.
     Closed(String),
     Niri(niri::Event),
 }
@@ -60,11 +70,87 @@ struct Animation {
     start: Instant,
 }
 
+/// Where the picture comes from and input goes.
+pub enum Remote {
+    Vnc {
+        sender: Arc<rfb::Sender>,
+        pending: Pending,
+        /// Until the window exists and its reader starts.
+        connection: Option<rfb::Connection>,
+    },
+    Video {
+        sender: Arc<video::Sender>,
+        slot: video::Slot,
+        clock: Arc<Mutex<ClockSync>>,
+    },
+}
+
+impl Remote {
+    fn pointer(&self, x: f64, y: f64, buttons: u8) {
+        match self {
+            Remote::Vnc { sender, .. } => sender.pointer(x, y, buttons),
+            Remote::Video { sender, .. } => sender.pointer(x, y, buttons),
+        }
+    }
+
+    fn key(&self, keysym: u32, down: bool) {
+        match self {
+            Remote::Vnc { sender, .. } => sender.key(keysym, down),
+            Remote::Video { sender, .. } => sender.key(keysym, down),
+        }
+    }
+}
+
+/// `--bench N`: type a key N times (x, then BackSpace, by turns) and time each from sending it
+/// to the first new picture on screen. Only against a desktop where typing is harmless.
+pub struct Bench {
+    left: u32,
+    sent: Option<Instant>,
+    next: Instant,
+    erase: bool,
+    samples: Vec<f64>,
+    missed: u32,
+}
+
+impl Bench {
+    pub fn new(n: u32) -> Bench {
+        Bench {
+            left: n,
+            sent: None,
+            next: Instant::now() + Duration::from_secs(3),
+            erase: false,
+            samples: vec![],
+            missed: 0,
+        }
+    }
+
+    fn report(&mut self, backend: &str) {
+        let v = &mut self.samples;
+        v.sort_by(f64::total_cmp);
+        let p = |q: f64| {
+            v.get(((v.len().max(1) - 1) as f64 * q).round() as usize)
+                .copied()
+                .unwrap_or(f64::NAN)
+        };
+        println!(
+            "bench {backend}: key to screen, {} samples ({} missed): p50 {:.1} ms, p95 {:.1} ms, min {:.1}, max {:.1}",
+            v.len(),
+            self.missed,
+            p(0.5),
+            p(0.95),
+            p(0.0),
+            p(1.0)
+        );
+    }
+}
+
 pub struct App {
     proxy: EventLoopProxy<UserEvent>,
-    rfb: Arc<Sender>,
-    pending: Pending,
-    connection: Option<Connection>,
+    remote: Remote,
+    stats: Arc<Mutex<Stats>>,
+    stats_shown: bool,
+    stats_painted: Option<Instant>,
+    bench: Option<Bench>,
     niri: Niri,
     state: niri::State,
     bar: Bar,
@@ -93,18 +179,25 @@ pub struct App {
 }
 
 impl App {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         proxy: EventLoopProxy<UserEvent>,
-        connection: Connection,
+        remote: Remote,
+        stats: Arc<Mutex<Stats>>,
+        desk: (usize, usize),
         host: String,
         dry: bool,
+        bench: Option<Bench>,
     ) -> Self {
-        let desk = Size::new(connection.width as f64, connection.height as f64);
+        let desk = Size::new(desk.0 as f64, desk.1 as f64);
         App {
             proxy,
-            rfb: connection.sender.clone(),
-            pending: Pending::default(),
-            connection: Some(connection),
+            remote,
+            stats,
+            // GLIDECAST_STATS=1: the overlay from the start.
+            stats_shown: std::env::var_os("GLIDECAST_STATS").is_some_and(|v| v != "0"),
+            stats_painted: None,
+            bench,
             niri: Niri::new(host, dry),
             state: niri::State::default(),
             bar: Bar::new(),
@@ -239,6 +332,11 @@ impl App {
                 self.bar_shown = !self.bar_shown;
                 self.relayout();
             }
+            Shortcut::Stats => {
+                self.stats_shown = !self.stats_shown;
+                self.stats_painted = None;
+                self.redraw();
+            }
             Shortcut::Quit => event_loop.exit(),
         }
     }
@@ -297,12 +395,12 @@ impl App {
 
     fn pointer(&self) {
         let p = self.vp.to_desk(self.cursor);
-        self.rfb.pointer(p.x, p.y, self.buttons);
+        self.remote.pointer(p.x, p.y, self.buttons);
     }
 
     fn click(&self, mask: u8, at: Point) {
-        self.rfb.pointer(at.x, at.y, self.buttons | mask);
-        self.rfb.pointer(at.x, at.y, self.buttons);
+        self.remote.pointer(at.x, at.y, self.buttons | mask);
+        self.remote.pointer(at.x, at.y, self.buttons);
     }
 
     fn scroll(&mut self, delta: MouseScrollDelta) {
@@ -370,11 +468,11 @@ impl App {
                 if let Some(c) = code {
                     self.keys_down.insert(c, sym);
                 }
-                self.rfb.key(sym, true);
+                self.remote.key(sym, true);
             }
             ElementState::Released => {
                 if let Some(sym) = code.and_then(|c| self.keys_down.remove(&c)) {
-                    self.rfb.key(sym, false);
+                    self.remote.key(sym, false);
                 }
             }
         }
@@ -383,7 +481,7 @@ impl App {
     /// Let go of everything held, so leaving the window doesn't leave Super stuck down there.
     fn release_all(&mut self) {
         for (_, sym) in self.keys_down.drain() {
-            self.rfb.key(sym, false);
+            self.remote.key(sym, false);
         }
         if self.buttons != 0 {
             self.buttons = 0;
@@ -394,19 +492,42 @@ impl App {
     // Drawing.
 
     fn draw(&mut self) {
-        let updates = std::mem::take(&mut *self.pending.lock().unwrap());
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
         let mut resized = false;
-        for u in updates {
-            match u {
-                Update::Resize { width, height } => {
-                    renderer.set_desk_size(width, height);
-                    self.vp.desk = Size::new(width as f64, height as f64);
-                    resized = true;
+        // New pixels this time, and for video the picture's capture time.
+        let mut fresh = false;
+        let mut captured = None;
+        match &self.remote {
+            Remote::Vnc { pending, .. } => {
+                let updates = std::mem::take(&mut *pending.lock().unwrap());
+                for u in updates {
+                    match u {
+                        Update::Resize { width, height } => {
+                            renderer.set_desk_size(width, height);
+                            self.vp.desk = Size::new(width as f64, height as f64);
+                            resized = true;
+                        }
+                        Update::Pixels { area, data } => {
+                            renderer.upload(area, &data);
+                            fresh = true;
+                        }
+                    }
                 }
-                Update::Pixels { area, data } => renderer.upload(area, &data),
+            }
+            Remote::Video { slot, .. } => {
+                let picture = slot.lock().unwrap().take();
+                if let Some((p, capture_us)) = picture {
+                    let size = Size::new(f64::from(p.width), f64::from(p.height));
+                    renderer.picture(&p);
+                    if size != self.vp.desk {
+                        self.vp.desk = size;
+                        resized = true;
+                    }
+                    fresh = true;
+                    captured = capture_us;
+                }
             }
         }
         if resized {
@@ -457,7 +578,92 @@ impl App {
             taps: 1,
             nearest: true,
         });
-        self.renderer.as_mut().unwrap().render(desk, bar);
+        // The stats overlay, top left, repainted twice a second.
+        if self.stats_shown {
+            let due = self
+                .stats_painted
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
+            if due {
+                let lines = {
+                    let mut st = self.stats.lock().unwrap();
+                    st.tick();
+                    st.lines()
+                };
+                let (img, size) = self.bar.panel(&lines, s);
+                self.renderer
+                    .as_mut()
+                    .unwrap()
+                    .set_overlay(Some((&img, size)));
+                self.stats_painted = Some(Instant::now());
+            }
+        } else {
+            self.renderer.as_mut().unwrap().set_overlay(None);
+        }
+        let overlay = self
+            .renderer
+            .as_ref()
+            .unwrap()
+            .overlay_size()
+            .map(|(ow, oh)| {
+                let m = (10.0 * s).round();
+                Draw {
+                    rect: ndc(m, m, m + f64::from(ow), m + f64::from(oh)),
+                    step: [0.0; 2],
+                    taps: 1,
+                    nearest: true,
+                }
+            });
+        self.renderer.as_mut().unwrap().render(desk, bar, overlay);
+
+        if fresh {
+            let latency = captured.and_then(|c| {
+                let Remote::Video { clock, .. } = &self.remote else {
+                    return None;
+                };
+                let off = clock.lock().unwrap().offset()?;
+                Some(now_us() as i64 + off - c as i64)
+            });
+            self.stats.lock().unwrap().presented(latency);
+            if let Some(b) = &mut self.bench
+                && let Some(t) = b.sent.take()
+            {
+                b.samples.push(t.elapsed().as_secs_f64() * 1000.0);
+                b.next = Instant::now() + Duration::from_millis(400);
+            }
+        }
+    }
+
+    /// `--bench`: the next key, when it is time; false when done.
+    fn bench_step(&mut self) -> bool {
+        let backend = match self.remote {
+            Remote::Vnc { .. } => "vnc",
+            Remote::Video { .. } => "video",
+        };
+        let Some(b) = &mut self.bench else {
+            return true;
+        };
+        let now = Instant::now();
+        if let Some(t) = b.sent
+            && now - t > Duration::from_secs(2)
+        {
+            b.missed += 1;
+            b.sent = None;
+            b.next = now;
+        }
+        if b.sent.is_some() || now < b.next {
+            return true;
+        }
+        if b.left == 0 {
+            b.report(backend);
+            return false;
+        }
+        b.left -= 1;
+        let sym = if b.erase { 0xFF08 } else { 0x78 }; // BackSpace, x
+        b.erase = !b.erase;
+        b.sent = Some(now);
+        self.remote.key(sym, true);
+        self.remote.key(sym, false);
+        true
     }
 
     fn create_window(&mut self, event_loop: &ActiveEventLoop) {
@@ -470,20 +676,29 @@ impl App {
             .with_inner_size(LogicalSize::new(w, h))
             .with_position(LogicalPosition::new(area.x + 20.0, area.y + 20.0));
         let window = Arc::new(event_loop.create_window(attrs).expect("a window"));
-        let mut renderer = Renderer::new(event_loop, window.clone());
+        let video = matches!(self.remote, Remote::Video { .. });
+        let mut renderer = Renderer::new(event_loop, window.clone(), video);
         renderer.set_desk_size(self.vp.desk.w as usize, self.vp.desk.h as usize);
         self.renderer = Some(renderer);
         self.window = Some(window);
         self.vp.view = self.picture_size();
         self.fit(false);
 
-        let connection = self.connection.take().expect("started once");
-        let (wake, closed) = (self.proxy.clone(), self.proxy.clone());
-        connection.start(
-            self.pending.clone(),
-            move || drop(wake.send_event(UserEvent::Frame)),
-            move |why| drop(closed.send_event(UserEvent::Closed(why))),
-        );
+        if let Remote::Vnc {
+            pending,
+            connection,
+            ..
+        } = &mut self.remote
+        {
+            let connection = connection.take().expect("started once");
+            let (wake, closed) = (self.proxy.clone(), self.proxy.clone());
+            connection.start(
+                pending.clone(),
+                self.stats.clone(),
+                move || drop(wake.send_event(UserEvent::Frame)),
+                move |why| drop(closed.send_event(UserEvent::Closed(why))),
+            );
+        }
         let proxy = self.proxy.clone();
         self.niri
             .start(move |ev| drop(proxy.send_event(UserEvent::Niri(ev))));
@@ -521,6 +736,7 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Frame => self.redraw(),
+            UserEvent::Picture => self.draw(),
             UserEvent::Closed(why) => {
                 eprintln!("glidecast: {why}");
                 event_loop.exit();
@@ -594,6 +810,13 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.bench.is_some() {
+            if !self.bench_step() {
+                return event_loop.exit();
+            }
+            let at = Instant::now() + Duration::from_millis(20);
+            return event_loop.set_control_flow(ControlFlow::WaitUntil(at));
+        }
         match self.zoom_after_click {
             Some(t) if Instant::now() >= t => {
                 self.zoom_after_click = None;
@@ -604,6 +827,17 @@ impl ApplicationHandler<UserEvent> for App {
             }
             Some(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
+        }
+        if self.stats_shown {
+            // Keep the overlay's numbers fresh even when nothing else is drawn.
+            let at = self
+                .stats_painted
+                .map_or_else(Instant::now, |t| t + Duration::from_millis(500));
+            if Instant::now() >= at {
+                self.redraw();
+            } else if !matches!(event_loop.control_flow(), ControlFlow::WaitUntil(t) if t < at) {
+                event_loop.set_control_flow(ControlFlow::WaitUntil(at));
+            }
         }
     }
 

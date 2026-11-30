@@ -1,0 +1,174 @@
+//! Pacing: video datagrams leave at a steady rate instead of in one burst per frame. A
+//! keyframe of the whole desktop is hundreds of kilobytes; blasted at once into a link of a
+//! few tens of Mbit/s (a home upload, a phone), most of it is dropped at the first queue.
+//!
+//! The rate adapts the simple way (AIMD): down by 30% when the client reports a loss, up a
+//! little each second the link is busy and nothing was lost. It is a stopgap for real
+//! delay-based rate control (ROADMAP phase 6), enough that a keyframe arrives whole.
+//!
+//! The backlog also gates capture: while more than a frame's worth is waiting, the video
+//! thread doesn't capture the next frame, so latency stays bounded and the frame rate drops
+//! to what the link carries.
+
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use glidecast_net::quinn;
+
+/// What may go out at once, unpaced: a small frame never waits.
+const BURST: f64 = 32_000.0;
+
+pub struct Pacer {
+    queue: Mutex<VecDeque<Vec<u8>>>,
+    wake: Condvar,
+    queued: AtomicUsize,
+    rate: AtomicU64,
+    min: u64,
+    max: u64,
+    stop: AtomicBool,
+    /// Rate control's bookkeeping: the last cut, and bytes sent this second.
+    control: Mutex<Control>,
+}
+
+struct Control {
+    last_cut: Instant,
+    since: Instant,
+    sent: u64,
+    busy: bool,
+}
+
+impl Pacer {
+    /// Start at `start` bit/s, never above `max`.
+    pub fn new(conn: quinn::Connection, start: u64, max: u64) -> Arc<Pacer> {
+        let p = Arc::new(Pacer {
+            queue: Mutex::default(),
+            wake: Condvar::new(),
+            queued: AtomicUsize::new(0),
+            rate: AtomicU64::new(start.min(max)),
+            min: 1_000_000,
+            max,
+            stop: AtomicBool::new(false),
+            control: Mutex::new(Control {
+                last_cut: Instant::now(),
+                since: Instant::now(),
+                sent: 0,
+                busy: false,
+            }),
+        });
+        let q = p.clone();
+        thread::Builder::new()
+            .name("pacer".into())
+            .spawn(move || q.run(conn))
+            .unwrap();
+        p
+    }
+
+    pub fn send(&self, datagrams: Vec<Vec<u8>>) {
+        let n: usize = datagrams.iter().map(Vec::len).sum();
+        self.queued.fetch_add(n, Ordering::Relaxed);
+        self.queue.lock().unwrap().extend(datagrams);
+        self.wake.notify_one();
+    }
+
+    /// Bytes waiting to go.
+    pub fn backlog(&self) -> usize {
+        self.queued.load(Ordering::Relaxed)
+    }
+
+    /// How long the backlog takes to drain at the current rate.
+    pub fn backlog_time(&self) -> Duration {
+        let r = self.rate.load(Ordering::Relaxed).max(1);
+        Duration::from_secs_f64(self.backlog() as f64 * 8.0 / r as f64)
+    }
+
+    pub fn rate(&self) -> u64 {
+        self.rate.load(Ordering::Relaxed)
+    }
+
+    /// The client lost something: slow down, once per 300 ms at most.
+    pub fn loss(&self) {
+        let mut c = self.control.lock().unwrap();
+        if c.last_cut.elapsed() < Duration::from_millis(300) {
+            return;
+        }
+        c.last_cut = Instant::now();
+        let r = self.rate.load(Ordering::Relaxed);
+        let cut = (r as f64 * 0.7) as u64;
+        self.rate.store(cut.max(self.min), Ordering::Relaxed);
+        eprintln!(
+            "glidecast-server: loss; pacing at {:.1} Mbit/s",
+            cut.max(self.min) as f64 / 1e6
+        );
+    }
+
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::Relaxed);
+        self.wake.notify_one();
+    }
+
+    /// Once a second: speed up if the link was kept busy without loss.
+    fn adapt(&self, sent: usize) {
+        let mut c = self.control.lock().unwrap();
+        c.sent += sent as u64;
+        if self.backlog() > BURST as usize {
+            c.busy = true;
+        }
+        if c.since.elapsed() < Duration::from_secs(1) {
+            return;
+        }
+        let r = self.rate.load(Ordering::Relaxed);
+        if c.busy && c.last_cut.elapsed() > Duration::from_secs(1) {
+            let up = (r + (r / 10).max(500_000)).min(self.max);
+            self.rate.store(up, Ordering::Relaxed);
+        }
+        c.since = Instant::now();
+        c.sent = 0;
+        c.busy = false;
+    }
+
+    fn run(&self, conn: quinn::Connection) {
+        let mut tokens = BURST;
+        let mut at = Instant::now();
+        loop {
+            let d = {
+                let mut q = self.queue.lock().unwrap();
+                loop {
+                    if self.stop.load(Ordering::Relaxed) {
+                        return;
+                    }
+                    if let Some(d) = q.pop_front() {
+                        break d;
+                    }
+                    q = self
+                        .wake
+                        .wait_timeout(q, Duration::from_millis(200))
+                        .unwrap()
+                        .0;
+                }
+            };
+            let rate = self.rate.load(Ordering::Relaxed) as f64 / 8.0; // bytes/s
+            let now = Instant::now();
+            tokens = (tokens + now.duration_since(at).as_secs_f64() * rate).min(BURST);
+            at = now;
+            let need = d.len() as f64;
+            if tokens < need {
+                thread::sleep(Duration::from_secs_f64((need - tokens) / rate));
+                let now = Instant::now();
+                tokens += now.duration_since(at).as_secs_f64() * rate;
+                at = now;
+            }
+            tokens -= need;
+            let n = d.len();
+            self.queued.fetch_sub(n, Ordering::Relaxed);
+            // A full send buffer drops the oldest datagram; the client notices and asks for a
+            // keyframe. A closed connection ends the session elsewhere.
+            if conn.send_datagram(d.into()).is_err() && conn.close_reason().is_some() {
+                return;
+            }
+            self.adapt(n);
+        }
+    }
+}

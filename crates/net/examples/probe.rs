@@ -113,12 +113,15 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
             },
             d = conn.read_datagram() => {
                 let d = d.map_err(|e| e.to_string())?;
-                match reasm.push(&d).map_err(|e| e.to_string())? {
+                match reasm.push(&d, now_us(start)).map_err(|e| e.to_string())? {
                     Assembled::Frame(f) => {
                         first.get_or_insert(Instant::now());
                         frames += 1;
                         bytes += f.data.len() as u64;
                         keys += f.head.keyframe() as u64;
+                        if f.head.keyframe() {
+                            eprintln!("probe: keyframe {} bytes", f.data.len());
+                        }
                         if let Some(off) = clock.offset() {
                             lat.push(now_us(start) as i64 + off - f.head.capture_us as i64);
                         }

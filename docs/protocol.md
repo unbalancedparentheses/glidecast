@@ -74,7 +74,7 @@ addition can append fields); an unknown type is an error. Messages are at most 1
 | 32 | Welcome | u16 version, u32 width, u32 height, str name | s → c |
 | 33 | Pong | u64 client_us (echoed), u64 server_us | s → c |
 | 34 | StreamStart | u16 stream, u8 codec, u32 width, u32 height, u32 source x, y, w, h | s → c |
-| 35 | ServerStats | u32 frames, u32 bytes, u32 capture_us, u32 encode_us, u32 keyframes | s → c |
+| 35 | ServerStats | u32 frames, u32 bytes, u32 capture_us, u32 encode_us, u32 keyframes, u32 rate_kbps (pacing) | s → c |
 | 36 | Error | str message (the connection closes after it) | s → c |
 | 64 | PointerMotion | f32 x, f32 y (desktop pixels) | input |
 | 65 | Button | u32 evdev code (0x110 left, 0x111 right, 0x112 middle), u8 down | input |
@@ -106,7 +106,7 @@ into fragments that each fit one datagram. Every fragment carries the 24-byte he
 | Bytes | Field |
 |---|---|
 | 0 | kind = 0 (video) |
-| 1 | flags: bit 0 keyframe |
+| 1 | flags: bit 0 keyframe, bit 1 refinement (the previous picture encoded again to sharpen it; not a new capture) |
 | 2–3 | u16 stream (0: the main picture; others reserved for an overview and single windows) |
 | 4–7 | u32 frame id, +1 per frame per stream, wrapping |
 | 8–9 | u16 fragment index |

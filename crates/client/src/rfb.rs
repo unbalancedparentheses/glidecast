@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
+use crate::stats::Stats;
 use crate::zrle::{Area, Framebuffer, Zrle};
 
 #[derive(Debug)]
@@ -186,6 +187,7 @@ impl Connection {
     pub fn start(
         self,
         pending: Pending,
+        stats: Arc<Mutex<Stats>>,
         wake: impl Fn() + Send + 'static,
         closed: impl FnOnce(String) + Send + 'static,
     ) {
@@ -194,6 +196,7 @@ impl Connection {
             zrle: Zrle::default(),
             sender: self.sender,
             input: self.input,
+            stats,
         };
         thread::spawn(move || {
             session.sender.request_update(false);
@@ -231,6 +234,7 @@ struct Session {
     zrle: Zrle,
     sender: Arc<Sender>,
     input: BufReader<TcpStream>,
+    stats: Arc<Mutex<Stats>>,
 }
 
 impl Session {
@@ -267,6 +271,8 @@ impl Session {
         u8(r)?;
         let rects = u16(r)?;
         let mut out = Vec::with_capacity(rects as usize);
+        // What came over the wire, for the stats: headers and encoded pixels.
+        let mut bytes = 4 + 12 * rects as usize;
         for _ in 0..rects {
             let r = &mut self.input;
             let a = Area {
@@ -278,7 +284,8 @@ impl Session {
             match u32(r)? as i32 {
                 0 => {
                     self.fb.check(a)?;
-                    let data = bytes(r, a.w * a.h * 4)?;
+                    let data = read(r, a.w * a.h * 4)?;
+                    bytes += data.len();
                     self.fb.put_raw(a, &data);
                 }
                 1 => {
@@ -289,7 +296,8 @@ impl Session {
                 }
                 16 => {
                     let n = u32(r)? as usize;
-                    let data = bytes(r, n)?;
+                    let data = read(r, n)?;
+                    bytes += n;
                     self.zrle.decode(&data, a, &mut self.fb)?;
                 }
                 -223 => {
@@ -310,8 +318,16 @@ impl Session {
                 });
             }
         }
+        let mut st = self.stats.lock().unwrap();
+        st.received(bytes);
+        st.frame_in();
+        drop(st);
         Ok(out)
     }
+}
+
+fn read(r: &mut impl Read, n: usize) -> Result<Vec<u8>> {
+    bytes(r, n)
 }
 
 // Big-endian reads off the socket.

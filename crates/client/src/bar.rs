@@ -17,6 +17,7 @@ const GAP: f64 = 4.0; // between items
 const EDGE: f64 = 8.0; // before the first item
 const FONT: f32 = 11.0;
 const OUTPUT_FONT: f32 = 10.0;
+const PANEL_FONT: f32 = 12.0;
 const MAX_CHARS: usize = 28;
 const MIN_BUTTON: f64 = 44.0;
 
@@ -300,6 +301,79 @@ impl Bar {
         }
         self.items = items;
         img.px
+    }
+
+    /// Lines of text on a dark translucent panel (the stats overlay), at `scale` device
+    /// pixels per point: BGRA pixels and their size.
+    pub fn panel(&mut self, lines: &[String], scale: f64) -> (Vec<u8>, (u32, u32)) {
+        let saved = self.scale;
+        self.scale = scale;
+        let pad = 8.0;
+        let line = (f64::from(PANEL_FONT) * 1.35).round();
+        let wide = lines
+            .iter()
+            .map(|l| self.measure(l, PANEL_FONT))
+            .fold(0.0, f64::max);
+        let w = ((wide + 2.0 * pad) * scale).ceil().max(1.0) as u32;
+        let h = ((line * lines.len() as f64 + 2.0 * pad) * scale)
+            .ceil()
+            .max(1.0) as u32;
+        let mut img = Canvas {
+            px: vec![0; (w * h * 4) as usize],
+            w,
+            h,
+        };
+        img.fill(
+            0.0,
+            0.0,
+            f64::from(w),
+            f64::from(h),
+            6.0 * scale,
+            [0, 0, 0, 190],
+        );
+        for (i, l) in lines.iter().enumerate() {
+            let top = (pad + line * i as f64) * scale;
+            self.text_at(
+                &mut img,
+                l,
+                PANEL_FONT,
+                pad * scale,
+                top,
+                [235, 235, 235, 255],
+            );
+        }
+        self.scale = saved;
+        (img.px, (w, h))
+    }
+
+    /// `text` with its top-left at device pixel (`x`, `top`).
+    fn text_at(
+        &mut self,
+        img: &mut Canvas,
+        text: &str,
+        size: f32,
+        x: f64,
+        top: f64,
+        rgba: [u8; 4],
+    ) {
+        if !self.has_fonts {
+            return;
+        }
+        let mut b = self.shape(text, size);
+        let (left, top) = (x.round() as i32, top.round() as i32);
+        let color = Color::rgba(rgba[0], rgba[1], rgba[2], rgba[3]);
+        b.draw(
+            &mut self.fonts,
+            &mut self.glyphs,
+            color,
+            |gx, gy, gw, gh, c| {
+                for yy in 0..gh as i32 {
+                    for xx in 0..gw as i32 {
+                        img.blend(left + gx + xx, top + gy + yy, [c.r(), c.g(), c.b(), c.a()]);
+                    }
+                }
+            },
+        );
     }
 
     /// `text` with its left edge at device pixel `x`, centred vertically.

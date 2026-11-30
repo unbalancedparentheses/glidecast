@@ -9,15 +9,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use glidecast_net::{self as net, AuthorizedClients, Identity, quinn};
-use glidecast_proto::wire::{self, Fragment, KEYFRAME, Msg, ServerStats, StreamKind};
+use glidecast_proto::wire::{self, Fragment, KEYFRAME, Msg, REFINE, ServerStats, StreamKind};
 
-use crate::capture::Capturer;
+use crate::capture::{Capturer, Next};
 use crate::clock::now_us;
 use crate::encode::{Codec, Encoder, Settings};
 use crate::input::{Injector, Keymap};
+use crate::pace::Pacer;
 
 const USAGE: &str = "usage: glidecast-server [--listen ADDR:PORT] [--output NAME] [--device PATH] \
-[--codec hevc|h264] [--bitrate KBPS] [--qp N] [--fps N] [--gop N] [--shm] [--keymap LAYOUT[:VARIANT]] \
+[--codec hevc|h264] [--bitrate KBPS] [--qp N] [--fps N] [--gop N] [--rate MBPS] [--max-rate MBPS] \
+[--refine N] [--shm] [--keymap LAYOUT[:VARIANT]] \
 [--view-only]\n       glidecast-server allow FINGERPRINT [COMMENT]\n       glidecast-server fingerprint";
 
 #[derive(Clone)]
@@ -29,6 +31,10 @@ struct Config {
     shm: bool,
     keymap: (String, String),
     view_only: bool,
+    /// Pacing, bit/s: where it starts, how high it may go.
+    rate: u64,
+    max_rate: u64,
+    refine: u32,
 }
 
 fn usage() -> ! {
@@ -48,7 +54,7 @@ fn parse() -> Config {
         device: None,
         settings: Settings {
             codec: Codec::Hevc,
-            bitrate_kbps: 30_000,
+            bitrate_kbps: 10_000,
             qp: 24,
             max_fps: 60,
             gop: 600,
@@ -56,6 +62,9 @@ fn parse() -> Config {
         shm: false,
         keymap: ("us".into(), String::new()),
         view_only: false,
+        rate: 10_000_000,
+        max_rate: 200_000_000,
+        refine: 3,
     };
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
@@ -76,6 +85,9 @@ fn parse() -> Config {
             "--qp" => c.settings.qp = num(val()),
             "--fps" => c.settings.max_fps = num(val()).max(1),
             "--gop" => c.settings.gop = num(val()).max(1),
+            "--rate" => c.rate = u64::from(num(val()).max(1)) * 1_000_000,
+            "--max-rate" => c.max_rate = u64::from(num(val()).max(1)) * 1_000_000,
+            "--refine" => c.refine = num(val()),
             "--shm" => c.shm = true,
             "--keymap" => {
                 let v = val();
@@ -189,6 +201,8 @@ type Current = Arc<Mutex<Option<(quinn::Connection, Arc<Shared>)>>>;
 #[derive(Default)]
 struct Shared {
     stop: AtomicBool,
+    /// The client reported a loss (pacing slows down).
+    loss: AtomicBool,
     keyframe: AtomicBool,
     bitrate: AtomicU32,
     stats: Mutex<Accum>,
@@ -201,11 +215,19 @@ struct Accum {
     keyframes: u32,
     capture_us: u64,
     encode_us: u64,
+    rate: u64,
 }
 
 impl Accum {
     fn take(&mut self) -> ServerStats {
-        let a = std::mem::take(self);
+        let rate = self.rate;
+        let a = std::mem::replace(
+            self,
+            Accum {
+                rate,
+                ..Default::default()
+            },
+        );
         let n = u64::from(a.frames.max(1));
         ServerStats {
             frames: a.frames,
@@ -213,6 +235,7 @@ impl Accum {
             capture_us: (a.capture_us / n) as u32,
             encode_us: (a.encode_us / n) as u32,
             keyframes: a.keyframes,
+            rate_kbps: (a.rate / 1000) as u32,
         }
     }
 }
@@ -358,13 +381,19 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                         break Err(e.to_string());
                     }
                 }
-                Ok(Some(Msg::KeyframeRequest)) => shared.keyframe.store(true, Ordering::Relaxed),
+                Ok(Some(Msg::KeyframeRequest)) => {
+                    shared.keyframe.store(true, Ordering::Relaxed);
+                    shared.loss.store(true, Ordering::Relaxed);
+                }
                 Ok(Some(Msg::Config { bitrate_kbps, .. })) => {
                     if bitrate_kbps > 0 {
                         shared.bitrate.store(bitrate_kbps, Ordering::Relaxed);
                     }
                 }
                 Ok(Some(Msg::ClientStats(s))) => {
+                    if s.lost > 0 {
+                        shared.loss.store(true, Ordering::Relaxed);
+                    }
                     if std::env::var_os("GLIDECAST_VERBOSE").is_some() {
                         eprintln!("glidecast-server: client {s:?}");
                     }
@@ -423,26 +452,52 @@ fn video(conn: quinn::Connection, shared: Arc<Shared>, config: Config, ready: Re
     let _ = ready.send(Ok((w, h, cap.output_name.clone())));
 
     let stop = || shared.stop.load(Ordering::Relaxed);
+    let pacer = Pacer::new(conn.clone(), config.rate, config.max_rate);
     let interval = Duration::from_secs(1) / config.settings.max_fps;
+    // A refinement waits this long for the screen to stay still.
+    let still = Duration::from_millis(120);
     let mut last = Instant::now() - interval;
     let mut id: u32 = 0;
     let mut bitrate = config.settings.bitrate_kbps;
+    let mut refine = 0;
+    let mut max = 1200;
     while !stop() {
+        if shared.loss.swap(false, Ordering::Relaxed) {
+            pacer.loss();
+        }
+        // Don't capture faster than the link drains: what waits in the pacer is latency.
+        while pacer.backlog_time() > interval && !stop() {
+            thread::sleep(Duration::from_millis(1));
+        }
         // At most max_fps: wait out the rest of this frame's slot.
         let wait = interval.saturating_sub(last.elapsed());
         if !wait.is_zero() {
             thread::sleep(wait);
         }
-        let frame = match cap.next(&stop) {
-            Ok(Some(f)) => f,
-            Ok(None) => break,
+        let until = (refine > 0).then(|| last + still);
+        let (frame, refining) = match cap.next(&stop, until) {
+            Ok(Next::Frame(f)) => {
+                refine = config.refine;
+                (f, false)
+            }
+            Ok(Next::Idle) => {
+                refine -= 1;
+                last = Instant::now();
+                match cap.last() {
+                    Some(f) => (f, true),
+                    None => continue,
+                }
+            }
+            Ok(Next::Stopped) => break,
             Err(e) => {
                 eprintln!("glidecast-server: capture: {e}");
                 conn.close(2u32.into(), format!("capture: {e}").as_bytes());
                 break;
             }
         };
-        last = Instant::now();
+        if !refining {
+            last = Instant::now();
+        }
         let b = shared.bitrate.load(Ordering::Relaxed);
         if b != bitrate {
             bitrate = b;
@@ -461,13 +516,18 @@ fn video(conn: quinn::Connection, shared: Arc<Shared>, config: Config, ready: Re
             }
         };
         let encoded = now_us();
-        let Some(max) = conn.max_datagram_size() else {
-            conn.close(2u32.into(), b"the client takes no datagrams");
-            break;
-        };
+        match conn.max_datagram_size() {
+            Some(m) => max = m,
+            None if conn.close_reason().is_some() => break,
+            None => {}
+        }
         for p in packets {
+            let mut flags = if p.keyframe { KEYFRAME } else { 0 };
+            if refining {
+                flags |= REFINE;
+            }
             let head = Fragment {
-                flags: if p.keyframe { KEYFRAME } else { 0 },
+                flags,
                 stream: 0,
                 frame: id,
                 index: 0,
@@ -476,19 +536,17 @@ fn video(conn: quinn::Connection, shared: Arc<Shared>, config: Config, ready: Re
                 server_us: (now_us() - frame.capture_us) as u32,
             };
             id = id.wrapping_add(1);
-            for d in wire::fragments(head, &p.data, max) {
-                // Full send buffer: quinn drops the oldest datagram; the client notices the
-                // hole and asks for a keyframe.
-                if conn.send_datagram(d.into()).is_err() {
-                    break;
-                }
-            }
+            pacer.send(wire::fragments(head, &p.data, max));
             let mut s = shared.stats.lock().unwrap();
             s.frames += 1;
             s.bytes += p.data.len() as u32;
             s.keyframes += p.keyframe as u32;
-            s.capture_us += frame.ready_us - frame.capture_us;
+            if !refining {
+                s.capture_us += frame.ready_us - frame.capture_us;
+            }
             s.encode_us += encoded - t0;
+            s.rate = pacer.rate();
         }
     }
+    pacer.stop();
 }

@@ -416,7 +416,8 @@ impl Encoder {
     unsafe fn fill(&self, p: &Pipeline, f: &mut ff::AVFrame, frame: &Frame) -> Result<()> {
         f.width = frame.width as i32;
         f.height = frame.height as i32;
-        f.pts = frame.capture_us as i64;
+        // Encode time, not capture time: a refinement encodes the same capture again.
+        f.pts = crate::clock::now_us() as i64;
         match frame.pixels {
             Pixels::Dmabuf {
                 fd,

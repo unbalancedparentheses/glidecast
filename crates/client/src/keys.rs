@@ -102,6 +102,7 @@ pub enum Shortcut {
     ZoomOut,
     Follow,
     Bar,
+    Stats,
     Quit,
 }
 
@@ -120,6 +121,7 @@ pub fn shortcut(plain: &Key, mods: ModifiersState) -> Option<Shortcut> {
         "-" => Shortcut::ZoomOut,
         "f" => Shortcut::Follow,
         "b" => Shortcut::Bar,
+        "s" => Shortcut::Stats,
         "q" => Shortcut::Quit,
         _ => return None,
     })
