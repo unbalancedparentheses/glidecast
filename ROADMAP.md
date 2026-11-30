@@ -13,11 +13,14 @@ Everything is measured against these targets:
 ## Phase 0: the repository
 
 - [x] Swift client history imported (`client-swift/`), licenses, README.
-- [ ] Rust workspace: `proto`, `server` (Linux), `client` (macOS).
-- [ ] Port the client to Rust at parity with `client-swift/` (VNC backend, fit/zoom/pan,
-      niri bar), then retire `client-swift/`.
-- [ ] Nix flake (packages + dev shell) and CI building the client on macOS and the server on
-      Linux.
+- [x] Rust workspace: `proto` (the viewport, for now) and `client`; `server` (Linux) comes
+      with phase 3.
+- [x] Port the client to Rust at parity with `client-swift/` (VNC backend, fit/zoom/pan,
+      niri bar), then retire `client-swift/`. Portable: winit + wgpu, the Mac's own bits in
+      `macos.rs`.
+- [x] Nix flake (packages + dev shell) and CI building and testing the client on macOS and
+      Linux (Nix, sandboxed) and Windows (cargo).
+- [ ] CI building the server on Linux (with the server).
 
 ## Phase 1: measure
 

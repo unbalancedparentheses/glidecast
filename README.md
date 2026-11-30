@@ -29,10 +29,38 @@ Each idea exists somewhere; nothing puts them together, built around the viewpor
 
 ## Status
 
-Early. What runs today is the first client (`client-swift/`, from the author's dotfiles): a
-native macOS VNC viewer for niri, fitted and zoomable, with a live bar of niri's workspaces
-and windows. It is the reference for the Rust client and the baseline the video path has to
-beat. See [ROADMAP.md](ROADMAP.md).
+Early. What runs today is the client (`crates/client`, Rust: winit + wgpu): a VNC viewer for
+niri, fitted and zoomable, with a live bar of niri's workspaces and windows. It is the
+baseline the video path has to beat. See [ROADMAP.md](ROADMAP.md).
+
+The client runs on macOS (the primary target: trackpad pinch and double tap), Linux and
+Windows (scrolling and keyboard shortcuts; no pinch, which winit has only on the Mac). The
+server is Linux first; macOS and Windows servers are possible later behind the same
+interfaces.
+
+### Trying it
+
+On the desktop, wayvnc listening on localhost:5900; then, from the client machine:
+
+```sh
+ssh -f -N -o ExitOnForwardFailure=yes -L 5901:localhost:5900 desktop
+nix run github:unbalancedparentheses/glidecast -- --port 5901 --host desktop
+```
+
+`--host` is the ssh name of the desktop, for niri's event stream and actions (over its own
+shared ssh connection). `GLIDECAST_DRY=1` only watches: no input reaches the desktop and no
+niri actions run.
+
+| | |
+|---|---|
+| pinch | zoom around the pointer |
+| two-finger scroll | pans while zoomed in (⌥/Alt sends it to the desktop instead); fitted, it scrolls the desktop |
+| two-finger double tap | zoom onto the window under the pointer; again, back to the whole desktop |
+| ⌃⌥ (Ctrl+Alt) 0 / 1 / = / - | fit, one desktop pixel per point, zoom in, out |
+| ⌃⌥F · ⌃⌥B · ⌃⌥Q | follow niri's focus while zoomed on a window · the bar · quit |
+| the bar | a workspace: go there, fitted; a window: focus it, centre its column, zoom onto it |
+
+Every other key goes to the desktop, ⌘ as Super (niri's Mod).
 
 ## Design, in brief
 
@@ -40,7 +68,8 @@ beat. See [ROADMAP.md](ROADMAP.md).
   region or a single window, zero-copy dmabuf), GPU crop/scale and encode (VAAPI, NVENC;
   x264/OpenH264 when there is no GPU), input through libei or the wlroots virtual
   pointer/keyboard, and a window-manager adapter (niri first).
-- **Client (macOS, Rust):** VideoToolbox hardware decode to Metal, presented on the next
+- **Client (Rust; macOS first, Linux and Windows too):** hardware decode (VideoToolbox to
+  Metal on the Mac) behind a small per-OS interface, presented on the next
   refresh with no buffering; the cursor drawn locally; trackpad zoom and pan.
 - **Transport:** QUIC. Video in unreliable datagrams with forward error correction; input,
   viewport, window-manager events and lossless tiles on independent reliable streams;
