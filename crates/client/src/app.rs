@@ -624,11 +624,21 @@ impl App {
                 Some(now_us() as i64 + off - c as i64)
             });
             self.stats.lock().unwrap().presented(latency);
+            // A refinement (video: the same picture sharpened) is no answer to the key.
+            let refinement = matches!(self.remote, Remote::Video { .. }) && captured.is_none();
             if let Some(b) = &mut self.bench
+                && !refinement
                 && let Some(t) = b.sent.take()
             {
-                b.samples.push(t.elapsed().as_secs_f64() * 1000.0);
-                b.next = Instant::now() + Duration::from_millis(400);
+                let ms = t.elapsed().as_secs_f64() * 1000.0;
+                if std::env::var_os("GLIDECAST_VERBOSE").is_some() {
+                    eprintln!(
+                        "bench: {ms:.1} ms (capture to screen {:?} ms)",
+                        latency.map(|l| l / 1000)
+                    );
+                }
+                b.samples.push(ms);
+                b.next = Instant::now() + Duration::from_millis(700);
             }
         }
     }

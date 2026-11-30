@@ -208,6 +208,7 @@ impl Decoder {
             if e < 0 && e != ff::AVERROR(ff::EAGAIN) {
                 return Err(averr("decode", e));
             }
+            let sent = std::time::Instant::now();
             let mut last = None;
             loop {
                 let mut frame = ff::av_frame_alloc();
@@ -219,8 +220,19 @@ impl Decoder {
                     }
                     return Err(averr("decoded frame", e));
                 }
+                let got = sent.elapsed();
                 // Only the newest picture matters.
                 last = Some(self.picture(frame)?);
+                if std::env::var_os("GLIDECAST_DECODE_DEBUG").is_some() {
+                    eprintln!(
+                        "decode: frame after {:.2} ms, mapped after {:.2} ms",
+                        got.as_secs_f64() * 1000.0,
+                        sent.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
+            }
+            if last.is_none() && std::env::var_os("GLIDECAST_DECODE_DEBUG").is_some() {
+                eprintln!("decode: packet gave no frame");
             }
             Ok(last)
         }

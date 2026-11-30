@@ -3,7 +3,9 @@
 //!
 //!   cargo run -p glidecast-net --example probe -- HOST:PORT SECONDS [OUT.hevc]
 //!
-//! It never sends input. Its identity is the client's (`client.cert.der`), so a server that
+//! It sends no input, unless GLIDECAST_PROBE_TYPE=TEXT: then, once the picture is up, it
+//! clicks the middle of the desktop and types TEXT (as keysyms, Shift where needed), for
+//! testing input against a throwaway compositor. Its identity is the client's (`client.cert.der`), so a server that
 //! admits the GUI client admits it too.
 
 use std::io::Write as _;
@@ -86,6 +88,13 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
     net::write_msg(&mut send, &hello)
         .await
         .map_err(|e| e.to_string())?;
+    let mut input = conn.open_uni().await.map_err(|e| e.to_string())?;
+    input
+        .write_all(&[StreamKind::Input as u8])
+        .await
+        .map_err(|e| e.to_string())?;
+    let mut typing = std::env::var("GLIDECAST_PROBE_TYPE").ok();
+    let mut size = (0u32, 0u32);
     let mut file = out.map(|p| std::fs::File::create(p).unwrap());
     let mut clock = ClockSync::default();
     let mut reasm = Reassembler::default();
@@ -107,6 +116,7 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                     clock.sample(client_us, server_us, now_us(start));
                 }
                 Some(Msg::ServerStats(s)) => eprintln!("probe: server {s:?}"),
+                Some(Msg::Welcome { width, height, .. }) => size = (width, height),
                 Some(Msg::Error { message }) => return Err(message),
                 Some(m) => eprintln!("probe: {m:?}"),
                 None => return Err("the server closed control".into()),
@@ -122,8 +132,11 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                         if f.head.keyframe() {
                             eprintln!("probe: keyframe {} bytes", f.data.len());
                         }
-                        if let Some(off) = clock.offset() {
+                        if let Some(off) = clock.offset().filter(|_| !f.head.refine()) {
                             lat.push(now_us(start) as i64 + off - f.head.capture_us as i64);
+                        }
+                        if let Some(text) = typing.take() {
+                            type_text(&mut input, size, &text).await?;
                         }
                         if let Some(file) = &mut file {
                             file.write_all(&f.data).unwrap();
@@ -155,5 +168,61 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         pct(0.95),
         lat.last(),
     );
+    Ok(())
+}
+
+/// Click the middle of the desktop, then type `text`.
+async fn type_text(s: &mut quinn::SendStream, size: (u32, u32), text: &str) -> Result<(), String> {
+    use glidecast_proto::wire::button;
+    let (x, y) = (size.0 as f32 / 2.0, size.1 as f32 / 2.0);
+    let mut msgs = vec![
+        Msg::PointerMotion { x, y },
+        Msg::Button {
+            code: button::LEFT,
+            down: true,
+        },
+        Msg::Button {
+            code: button::LEFT,
+            down: false,
+        },
+    ];
+    let shift = 0xFFE1;
+    for c in text.chars() {
+        let sym = match c {
+            '\n' => 0xFF0D,
+            c if (c as u32) < 0x100 => c as u32,
+            c => 0x0100_0000 | c as u32,
+        };
+        // As a client does: Shift held for capitals and shifted symbols.
+        let shifted = c.is_ascii_uppercase() || "!@#$%^&*()_+{}|:\"<>?~".contains(c);
+        if shifted {
+            msgs.push(Msg::Key {
+                keysym: shift,
+                evdev: 0,
+                down: true,
+            });
+        }
+        msgs.push(Msg::Key {
+            keysym: sym,
+            evdev: 0,
+            down: true,
+        });
+        msgs.push(Msg::Key {
+            keysym: sym,
+            evdev: 0,
+            down: false,
+        });
+        if shifted {
+            msgs.push(Msg::Key {
+                keysym: shift,
+                evdev: 0,
+                down: false,
+            });
+        }
+    }
+    for m in msgs {
+        net::write_msg(s, &m).await.map_err(|e| e.to_string())?;
+    }
+    eprintln!("probe: typed {text:?}");
     Ok(())
 }
