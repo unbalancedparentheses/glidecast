@@ -21,6 +21,9 @@ jobs:
           extra_nix_config: sandbox = true
       - name: Build and test
         run: nix build .#client -L
+      - name: Build and test the server
+        if: runner.os == 'Linux'
+        run: nix build .#server -L
       - name: Clippy
         run: nix develop -c cargo clippy --workspace --all-targets -- -D warnings
       - name: Format

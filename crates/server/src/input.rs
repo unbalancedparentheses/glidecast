@@ -1,0 +1,357 @@
+//! Input: the client's pointer and keys into the compositor, through the wlroots virtual
+//! pointer and the virtual keyboard protocols (what wayvnc uses on niri too).
+//!
+//! Keys arrive as X keysyms (what the client's user typed). The virtual keyboard has its own
+//! keymap, ours (`Keymap`); each keysym is pressed as the key that makes it there, with Shift
+//! added for the moment if it is on the shifted level and Shift isn't down. So the client's
+//! and the desktop's layouts don't need to match. Modifier state is ours to report too: an
+//! xkb state follows every key and its modifiers go out after each.
+
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::os::fd::AsFd;
+use std::sync::mpsc::Receiver;
+use std::time::Instant;
+
+use glidecast_proto::wire::Msg;
+use wayland_client::protocol::{wl_output, wl_pointer, wl_registry, wl_seat};
+use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
+use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
+    zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
+    zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
+};
+use wayland_protocols_wlr::virtual_pointer::v1::client::{
+    zwlr_virtual_pointer_manager_v1::ZwlrVirtualPointerManagerV1,
+    zwlr_virtual_pointer_v1::ZwlrVirtualPointerV1,
+};
+use xkbcommon::xkb;
+
+/// The virtual keyboard's keymap, and where each keysym is on it.
+pub struct Keymap {
+    pub keymap: xkb::Keymap,
+    /// keysym → (evdev keycode, needs Shift)
+    keys: HashMap<u32, (u32, bool)>,
+}
+
+impl Keymap {
+    /// An xkb keymap from RMLVO names (empty strings take the defaults: us).
+    pub fn new(layout: &str, variant: &str) -> Result<Keymap, String> {
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_names(
+            &ctx,
+            "",
+            "",
+            layout,
+            variant,
+            None,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )
+        .ok_or_else(|| format!("no xkb keymap for layout {layout:?} {variant:?}"))?;
+        let shift = 1 << keymap.mod_get_index(xkb::MOD_NAME_SHIFT);
+        let mut keys = HashMap::new();
+        let (min, max) = (keymap.min_keycode().raw(), keymap.max_keycode().raw());
+        // Lowest keycode and level first: the plain key wins over a keypad one.
+        for level in 0..2 {
+            for code in min..=max {
+                let key = xkb::Keycode::new(code);
+                if level >= keymap.num_levels_for_key(key, 0) {
+                    continue;
+                }
+                let mut masks = [0u32; 4];
+                let n = keymap.key_get_mods_for_level(key, 0, level, &mut masks);
+                // Only levels reached with nothing or Shift alone.
+                let Some(&mask) = masks[..n].iter().find(|&&m| m == 0 || m == shift) else {
+                    continue;
+                };
+                for sym in keymap.key_get_syms_by_level(key, 0, level) {
+                    keys.entry(sym.raw())
+                        .or_insert((code.saturating_sub(8), mask == shift));
+                }
+            }
+        }
+        Ok(Keymap { keymap, keys })
+    }
+
+    /// The evdev code making `keysym`, and whether it needs Shift.
+    pub fn find(&self, keysym: u32) -> Option<(u32, bool)> {
+        self.keys.get(&keysym).copied()
+    }
+
+    pub fn text(&self) -> String {
+        self.keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
+    }
+}
+
+struct Globals {
+    seat: Option<wl_seat::WlSeat>,
+    output: Vec<(wl_output::WlOutput, String)>,
+    pointer: Option<ZwlrVirtualPointerManagerV1>,
+    keyboard: Option<ZwpVirtualKeyboardManagerV1>,
+}
+
+/// A virtual pointer and keyboard on the compositor.
+pub struct Injector {
+    conn: Connection,
+    pointer: ZwlrVirtualPointerV1,
+    keyboard: ZwpVirtualKeyboardV1,
+    keymap: Keymap,
+    state: xkb::State,
+    shift: xkb::ModMask,
+    /// The desktop's size: absolute motion is relative to it.
+    size: (u32, u32),
+    /// keysym → evdev code it was pressed as, so its release lifts the same key.
+    down: HashMap<u32, u32>,
+    buttons: Vec<u32>,
+    start: Instant,
+}
+
+impl Injector {
+    pub fn new(output: &str, size: (u32, u32), keymap: Keymap) -> Result<Injector, String> {
+        let conn = Connection::connect_to_env().map_err(|e| format!("wayland: {e}"))?;
+        let mut queue = conn.new_event_queue();
+        let qh = queue.handle();
+        conn.display().get_registry(&qh, ());
+        let mut g = Globals {
+            seat: None,
+            output: vec![],
+            pointer: None,
+            keyboard: None,
+        };
+        queue.roundtrip(&mut g).map_err(|e| e.to_string())?;
+        queue.roundtrip(&mut g).map_err(|e| e.to_string())?;
+        let seat = g.seat.ok_or("no seat")?;
+        let pm = g.pointer.ok_or("the compositor has no virtual pointer")?;
+        let km = g.keyboard.ok_or("the compositor has no virtual keyboard")?;
+        let out = g.output.iter().find(|o| o.1 == output).map(|o| &o.0);
+        let pointer = if pm.version() >= 2 {
+            pm.create_virtual_pointer_with_output(Some(&seat), out, &qh, ())
+        } else {
+            pm.create_virtual_pointer(Some(&seat), &qh, ())
+        };
+        let keyboard = km.create_virtual_keyboard(&seat, &qh, ());
+
+        // The keymap goes over as a file.
+        let text = keymap.text();
+        let fd = rustix::fs::memfd_create("glidecast-keymap", rustix::fs::MemfdFlags::CLOEXEC)
+            .map_err(|e| e.to_string())?;
+        let mut f = std::fs::File::from(fd);
+        f.write_all(text.as_bytes())
+            .and_then(|()| f.write_all(&[0]))
+            .map_err(|e| e.to_string())?;
+        keyboard.keymap(1, f.as_fd(), text.len() as u32 + 1); // 1: XKB_V1
+        let state = xkb::State::new(&keymap.keymap);
+        let shift = 1 << keymap.keymap.mod_get_index(xkb::MOD_NAME_SHIFT);
+        conn.flush().map_err(|e| e.to_string())?;
+        Ok(Injector {
+            conn,
+            pointer,
+            keyboard,
+            keymap,
+            state,
+            shift,
+            size,
+            down: HashMap::new(),
+            buttons: vec![],
+            start: Instant::now(),
+        })
+    }
+
+    fn time(&self) -> u32 {
+        self.start.elapsed().as_millis() as u32
+    }
+
+    fn modifiers(&self, extra: xkb::ModMask) {
+        self.keyboard.modifiers(
+            self.state.serialize_mods(xkb::STATE_MODS_DEPRESSED) | extra,
+            self.state.serialize_mods(xkb::STATE_MODS_LATCHED),
+            self.state.serialize_mods(xkb::STATE_MODS_LOCKED),
+            self.state.serialize_layout(xkb::STATE_LAYOUT_EFFECTIVE),
+        );
+    }
+
+    fn key(&mut self, keysym: u32, evdev: u32, down: bool) {
+        let t = self.time();
+        if down {
+            let (code, needs_shift) = match self.keymap.find(keysym) {
+                Some(k) => k,
+                None if evdev != 0 => (evdev, false),
+                None => return eprintln!("glidecast-server: no key for keysym {keysym:#x}"),
+            };
+            let shift_down = self.state.serialize_mods(xkb::STATE_MODS_DEPRESSED) & self.shift != 0;
+            let add_shift = needs_shift && !shift_down;
+            if add_shift {
+                self.modifiers(self.shift);
+            }
+            self.keyboard.key(t, code, 1);
+            self.state
+                .update_key(xkb::Keycode::new(code + 8), xkb::KeyDirection::Down);
+            self.modifiers(0);
+            self.down.insert(keysym, code);
+        } else if let Some(code) = self.down.remove(&keysym) {
+            self.keyboard.key(t, code, 0);
+            self.state
+                .update_key(xkb::Keycode::new(code + 8), xkb::KeyDirection::Up);
+            self.modifiers(0);
+        }
+    }
+
+    pub fn handle(&mut self, m: &Msg) {
+        let t = self.time();
+        match *m {
+            Msg::PointerMotion { x, y } => {
+                let (w, h) = self.size;
+                let x = x.clamp(0.0, w.saturating_sub(1) as f32) as u32;
+                let y = y.clamp(0.0, h.saturating_sub(1) as f32) as u32;
+                self.pointer.motion_absolute(t, x, y, w, h);
+                self.pointer.frame();
+            }
+            Msg::Button { code, down } => {
+                if down {
+                    self.buttons.push(code);
+                } else {
+                    self.buttons.retain(|&b| b != code);
+                }
+                let s = if down {
+                    wl_pointer::ButtonState::Pressed
+                } else {
+                    wl_pointer::ButtonState::Released
+                };
+                self.pointer.button(t, code, s);
+                self.pointer.frame();
+            }
+            Msg::Scroll {
+                axis,
+                value,
+                discrete,
+            } => {
+                let a = if axis == 0 {
+                    wl_pointer::Axis::VerticalScroll
+                } else {
+                    wl_pointer::Axis::HorizontalScroll
+                };
+                if discrete != 0 {
+                    self.pointer.axis_source(wl_pointer::AxisSource::Wheel);
+                    self.pointer.axis_discrete(t, a, value.into(), discrete);
+                } else {
+                    self.pointer.axis_source(wl_pointer::AxisSource::Finger);
+                    self.pointer.axis(t, a, value.into());
+                }
+                self.pointer.frame();
+            }
+            Msg::Key {
+                keysym,
+                evdev,
+                down,
+            } => self.key(keysym, evdev, down),
+            _ => {}
+        }
+    }
+
+    /// Let go of everything still held (the client went away mid-press).
+    pub fn release_all(&mut self) {
+        for sym in self.down.keys().copied().collect::<Vec<_>>() {
+            self.key(sym, 0, false);
+        }
+        for b in std::mem::take(&mut self.buttons) {
+            self.pointer
+                .button(self.time(), b, wl_pointer::ButtonState::Released);
+            self.pointer.frame();
+        }
+        let _ = self.conn.flush();
+    }
+
+    /// Inject everything from `rx` until it closes.
+    pub fn run(mut self, rx: Receiver<Msg>) {
+        while let Ok(m) = rx.recv() {
+            self.handle(&m);
+            while let Ok(m) = rx.try_recv() {
+                self.handle(&m);
+            }
+            if let Err(e) = self.conn.flush() {
+                eprintln!("glidecast-server: input: {e}");
+                break;
+            }
+        }
+        self.release_all();
+        self.pointer.destroy();
+        self.keyboard.destroy();
+        let _ = self.conn.flush();
+    }
+}
+
+impl Dispatch<wl_registry::WlRegistry, ()> for Globals {
+    fn event(
+        g: &mut Self,
+        registry: &wl_registry::WlRegistry,
+        event: wl_registry::Event,
+        _: &(),
+        _: &Connection,
+        qh: &QueueHandle<Self>,
+    ) {
+        let wl_registry::Event::Global {
+            name,
+            interface,
+            version,
+        } = event
+        else {
+            return;
+        };
+        match interface.as_str() {
+            "wl_seat" if g.seat.is_none() => g.seat = Some(registry.bind(name, 1, qh, ())),
+            "wl_output" => {
+                let o = registry.bind(name, version.min(4), qh, ());
+                g.output.push((o, String::new()));
+            }
+            "zwlr_virtual_pointer_manager_v1" => {
+                g.pointer = Some(registry.bind(name, version.min(2), qh, ()));
+            }
+            "zwp_virtual_keyboard_manager_v1" => {
+                g.keyboard = Some(registry.bind(name, 1, qh, ()));
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Dispatch<wl_output::WlOutput, ()> for Globals {
+    fn event(
+        g: &mut Self,
+        output: &wl_output::WlOutput,
+        event: wl_output::Event,
+        _: &(),
+        _: &Connection,
+        _: &QueueHandle<Self>,
+    ) {
+        if let wl_output::Event::Name { name } = event
+            && let Some(o) = g.output.iter_mut().find(|o| o.0 == *output)
+        {
+            o.1 = name;
+        }
+    }
+}
+
+delegate_noop!(Globals: ignore wl_seat::WlSeat);
+delegate_noop!(Globals: ignore ZwlrVirtualPointerManagerV1);
+delegate_noop!(Globals: ignore ZwlrVirtualPointerV1);
+delegate_noop!(Globals: ignore ZwpVirtualKeyboardManagerV1);
+delegate_noop!(Globals: ignore ZwpVirtualKeyboardV1);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keysyms_to_keys() {
+        let k = Keymap::new("us", "").unwrap();
+        // evdev codes: KEY_A 30, KEY_1 2, KEY_ENTER 28, KEY_LEFTSHIFT 42, KEY_LEFTMETA 125.
+        assert_eq!(k.find(0x61), Some((30, false))); // a
+        assert_eq!(k.find(0x41), Some((30, true))); // A
+        assert_eq!(k.find(0x31), Some((2, false))); // 1
+        assert_eq!(k.find(0x21), Some((2, true))); // !
+        assert_eq!(k.find(0xFF0D), Some((28, false))); // Return
+        assert_eq!(k.find(0xFFE1), Some((42, false))); // Shift_L
+        assert_eq!(k.find(0xFFEB), Some((125, false))); // Super_L
+        assert_eq!(k.find(0xFF51), Some((105, false))); // Left
+        assert_eq!(k.find(0x0100_20AC), None); // € is not on us
+    }
+}

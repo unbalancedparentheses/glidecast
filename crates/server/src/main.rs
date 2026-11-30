@@ -1,0 +1,42 @@
+//! glidecast's server: streams a Wayland output (niri; any compositor with wlr-screencopy)
+//! to a glidecast client as GPU-encoded video over QUIC, and injects the client's input.
+//! Linux only. See docs/protocol.md.
+//!
+//!   glidecast-server [options]          serve (one client at a time)
+//!   glidecast-server allow FINGERPRINT  let a client in (its `glidecast --fingerprint-self`)
+//!   glidecast-server fingerprint        this server's fingerprint, for clients to pin
+//!
+//! Options:
+//!   --listen ADDR:PORT   where to listen (default [::]:7420; better the Tailscale address)
+//!   --output NAME        which output (default: the first)
+//!   --device PATH        render node to capture and encode on (default: the compositor's)
+//!   --codec hevc|h264    (default hevc; H.264 on AMD stops at 4096 pixels wide)
+//!   --bitrate KBPS       variable bitrate (default 30000); 0 for constant quality
+//!   --qp N               the quality with --bitrate 0 (default 24)
+//!   --fps N              at most N frames a second (default 60)
+//!   --gop N              frames between unrequested keyframes (default 600)
+//!   --shm                capture to shared memory instead of dmabufs
+//!   --keymap LAYOUT[:VARIANT]  the virtual keyboard's layout (default us)
+//!   --view-only          inject no input
+
+#[cfg(target_os = "linux")]
+mod capture;
+#[cfg(target_os = "linux")]
+mod clock;
+#[cfg(target_os = "linux")]
+mod encode;
+#[cfg(target_os = "linux")]
+mod input;
+#[cfg(target_os = "linux")]
+mod session;
+
+#[cfg(target_os = "linux")]
+fn main() {
+    session::main();
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("glidecast-server runs on Linux only");
+    std::process::exit(1);
+}

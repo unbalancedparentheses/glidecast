@@ -16,10 +16,17 @@
     in
     {
       # `nix build` / `nix run`: the client (macOS and Linux).
-      packages = forAll (pkgs: rec {
-        client = pkgs.callPackage ./nix/client.nix { };
-        default = client;
-      });
+      # `nix build .#server` (Linux): the server.
+      packages = forAll (
+        pkgs:
+        rec {
+          client = pkgs.callPackage ./nix/client.nix { };
+          default = client;
+        }
+        // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          server = pkgs.callPackage ./nix/server.nix { };
+        }
+      );
 
       # `nix develop`: the Rust toolchain, and on Linux the libraries a `cargo run` opens.
       devShells = forAll (pkgs: {
@@ -31,6 +38,15 @@
             rustfmt
             rust-analyzer
             pkg-config
+            ffmpeg-headless.dev
+            # ffmpeg-sys-next runs bindgen: libclang, and the C library's headers.
+            rustPlatform.bindgenHook
+          ]
+          ++ pkgs.lib.optionals pkgs.stdenv.hostPlatform.isLinux [
+            libgbm
+            libva
+            libxkbcommon
+            wayland
           ];
           LD_LIBRARY_PATH = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux (
             pkgs.lib.makeLibraryPath (

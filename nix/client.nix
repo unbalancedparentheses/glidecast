@@ -36,7 +36,11 @@ rustPlatform.buildRustPackage {
   };
   cargoLock.lockFile = ../Cargo.lock;
   cargoBuildFlags = [ "--package=glidecast-client" ];
-  cargoTestFlags = [ "--workspace" ];
+  # The server is its own package (nix/server.nix), with its own libraries.
+  cargoTestFlags = [
+    "--workspace"
+    "--exclude=glidecast-server"
+  ];
 
   postFixup = lib.optionalString stdenv.hostPlatform.isLinux ''
     patchelf --add-rpath ${lib.makeLibraryPath runtimeLibs} $out/bin/glidecast

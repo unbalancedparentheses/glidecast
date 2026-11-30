@@ -1,0 +1,26 @@
+[package]
+name = "glidecast-server"
+description = "glidecast's server: captures a niri (wlroots-protocol) output, encodes it on the GPU, streams it over QUIC"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "glidecast-server"
+path = "src/main.rs"
+
+# Linux only: everything it needs is behind this, so the workspace still builds elsewhere.
+[target.'cfg(target_os = "linux")'.dependencies]
+glidecast-proto = { path = "../proto" }
+glidecast-net = { path = "../net" }
+ffmpeg-sys-next = { version = "9.1", default-features = false, features = ["avcodec", "avfilter", "avformat"] }
+gbm = { version = "0.18", default-features = false }
+rustix = { version = "1", features = ["time", "fs", "mm", "shm"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "time", "sync", "macros", "signal"] }
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+xkbcommon = { version = "0.9", default-features = false }

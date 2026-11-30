@@ -1,0 +1,494 @@
+//! Arguments, the QUIC endpoint, and one client's session: its control and input streams,
+//! and the thread that captures, encodes and sends its video.
+
+use std::net::SocketAddr;
+use std::process::exit;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use glidecast_net::{self as net, AuthorizedClients, Identity, quinn};
+use glidecast_proto::wire::{self, Fragment, KEYFRAME, Msg, ServerStats, StreamKind};
+
+use crate::capture::Capturer;
+use crate::clock::now_us;
+use crate::encode::{Codec, Encoder, Settings};
+use crate::input::{Injector, Keymap};
+
+const USAGE: &str = "usage: glidecast-server [--listen ADDR:PORT] [--output NAME] [--device PATH] \
+[--codec hevc|h264] [--bitrate KBPS] [--qp N] [--fps N] [--gop N] [--shm] [--keymap LAYOUT[:VARIANT]] \
+[--view-only]\n       glidecast-server allow FINGERPRINT [COMMENT]\n       glidecast-server fingerprint";
+
+#[derive(Clone)]
+struct Config {
+    listen: SocketAddr,
+    output: Option<String>,
+    device: Option<String>,
+    settings: Settings,
+    shm: bool,
+    keymap: (String, String),
+    view_only: bool,
+}
+
+fn usage() -> ! {
+    eprintln!("{USAGE}");
+    exit(2);
+}
+
+fn die(msg: impl std::fmt::Display) -> ! {
+    eprintln!("glidecast-server: {msg}");
+    exit(1);
+}
+
+fn parse() -> Config {
+    let mut c = Config {
+        listen: SocketAddr::from(([0u16; 8], wire::DEFAULT_PORT)),
+        output: None,
+        device: None,
+        settings: Settings {
+            codec: Codec::Hevc,
+            bitrate_kbps: 30_000,
+            qp: 24,
+            max_fps: 60,
+            gop: 600,
+        },
+        shm: false,
+        keymap: ("us".into(), String::new()),
+        view_only: false,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(a) = args.next() {
+        let mut val = || args.next().unwrap_or_else(|| usage());
+        let num = |v: String| v.parse::<u32>().unwrap_or_else(|_| usage());
+        match a.as_str() {
+            "--listen" => c.listen = val().parse().unwrap_or_else(|_| usage()),
+            "--output" => c.output = Some(val()),
+            "--device" => c.device = Some(val()),
+            "--codec" => {
+                c.settings.codec = match val().as_str() {
+                    "hevc" | "h265" => Codec::Hevc,
+                    "h264" | "avc" => Codec::H264,
+                    _ => usage(),
+                }
+            }
+            "--bitrate" => c.settings.bitrate_kbps = num(val()),
+            "--qp" => c.settings.qp = num(val()),
+            "--fps" => c.settings.max_fps = num(val()).max(1),
+            "--gop" => c.settings.gop = num(val()).max(1),
+            "--shm" => c.shm = true,
+            "--keymap" => {
+                let v = val();
+                let (l, v) = v.split_once(':').unwrap_or((&v, ""));
+                c.keymap = (l.into(), v.into());
+            }
+            "--view-only" => c.view_only = true,
+            _ => usage(),
+        }
+    }
+    c
+}
+
+pub fn main() {
+    let dir = net::config_dir();
+    let mut args = std::env::args().skip(1).peekable();
+    match args.peek().map(String::as_str) {
+        Some("allow") => {
+            args.next();
+            let fp = args.next().unwrap_or_else(|| usage());
+            let comment = args.collect::<Vec<_>>().join(" ");
+            let fp = net::normalize(&fp);
+            if fp.len() != 64 {
+                die("a fingerprint is 64 hex digits");
+            }
+            let auth = AuthorizedClients(dir.join("authorized_clients"));
+            if !auth.contains(&fp) {
+                auth.add(&fp, &comment).unwrap_or_else(|e| die(e));
+            }
+            println!("allowed {fp}");
+            return;
+        }
+        Some("fingerprint") => {
+            let id = Identity::load_or_create(&dir, "server").unwrap_or_else(|e| die(e));
+            println!("{}", id.fingerprint());
+            return;
+        }
+        _ => {}
+    }
+    let config = parse();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(serve(config, dir));
+}
+
+async fn serve(config: Config, dir: std::path::PathBuf) {
+    let id = Identity::load_or_create(&dir, "server").unwrap_or_else(|e| die(e));
+    eprintln!("glidecast-server: fingerprint {}", id.fingerprint());
+    let socket = net::udp_socket(config.listen).unwrap_or_else(|e| die(e));
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(net::server_config(id).unwrap_or_else(|e| die(e))),
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .unwrap_or_else(|e| die(e));
+    eprintln!("glidecast-server: listening on {}", config.listen);
+    let auth = Arc::new(AuthorizedClients(dir.join("authorized_clients")));
+    let current: Current = Arc::default();
+
+    let mut stop = std::pin::pin!(tokio::signal::ctrl_c());
+    let mut term =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).unwrap();
+    loop {
+        let incoming = tokio::select! {
+            i = endpoint.accept() => match i { Some(i) => i, None => break },
+            _ = &mut stop => break,
+            _ = term.recv() => break,
+        };
+        let (config, auth, current) = (config.clone(), auth.clone(), current.clone());
+        tokio::spawn(async move {
+            let remote = incoming.remote_address();
+            let conn = match incoming.await {
+                Ok(c) => c,
+                Err(e) => return eprintln!("glidecast-server: {remote}: handshake: {e}"),
+            };
+            let fp = net::peer_fingerprint(&conn).unwrap_or_default();
+            if !auth.contains(&fp) {
+                eprintln!(
+                    "glidecast-server: {remote}: refused client {fp}; to let it in: \
+                     glidecast-server allow {fp}"
+                );
+                conn.close(1u32.into(), format!("not authorized: {fp}").as_bytes());
+                return;
+            }
+            eprintln!("glidecast-server: {remote}: client {fp}");
+            if let Err(e) = session(conn.clone(), config, current).await {
+                eprintln!("glidecast-server: {remote}: {e}");
+                conn.close(2u32.into(), e.as_bytes());
+            } else {
+                eprintln!("glidecast-server: {remote}: gone");
+            }
+        });
+    }
+    // Stop whoever is connected, and let their threads finish.
+    if let Some((conn, shared)) = current.lock().unwrap().take() {
+        shared.stop.store(true, Ordering::Relaxed);
+        conn.close(0u32.into(), b"server stopping");
+    }
+    endpoint.wait_idle().await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+/// The connected client, if any, and its session's state.
+type Current = Arc<Mutex<Option<(quinn::Connection, Arc<Shared>)>>>;
+
+/// What the session's tasks and its video thread share.
+#[derive(Default)]
+struct Shared {
+    stop: AtomicBool,
+    keyframe: AtomicBool,
+    bitrate: AtomicU32,
+    stats: Mutex<Accum>,
+}
+
+#[derive(Default)]
+struct Accum {
+    frames: u32,
+    bytes: u32,
+    keyframes: u32,
+    capture_us: u64,
+    encode_us: u64,
+}
+
+impl Accum {
+    fn take(&mut self) -> ServerStats {
+        let a = std::mem::take(self);
+        let n = u64::from(a.frames.max(1));
+        ServerStats {
+            frames: a.frames,
+            bytes: a.bytes,
+            capture_us: (a.capture_us / n) as u32,
+            encode_us: (a.encode_us / n) as u32,
+            keyframes: a.keyframes,
+        }
+    }
+}
+
+async fn session(conn: quinn::Connection, config: Config, current: Current) -> Result<(), String> {
+    let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi())
+        .await
+        .map_err(|_| "no control stream")?
+        .map_err(|e| e.to_string())?;
+    let mut kind = [0];
+    recv.read_exact(&mut kind)
+        .await
+        .map_err(|e| e.to_string())?;
+    if StreamKind::from_u8(kind[0]) != Some(StreamKind::Control) {
+        return Err("the first stream is not control".into());
+    }
+    let hello = net::read_msg(&mut recv).await.map_err(|e| e.to_string())?;
+    let Some(Msg::Hello {
+        version,
+        codecs,
+        name,
+    }) = hello
+    else {
+        return Err("expected Hello".into());
+    };
+    if version != wire::VERSION {
+        let message = format!(
+            "protocol version {version}; this server speaks {}",
+            wire::VERSION
+        );
+        let _ = net::write_msg(
+            &mut send,
+            &Msg::Error {
+                message: message.clone(),
+            },
+        )
+        .await;
+        return Err(message);
+    }
+    if codecs & config.settings.codec.wire() == 0 {
+        let message = format!(
+            "the client can't decode {}",
+            wire::codec::name(config.settings.codec.wire())
+        );
+        let _ = net::write_msg(
+            &mut send,
+            &Msg::Error {
+                message: message.clone(),
+            },
+        )
+        .await;
+        return Err(message);
+    }
+    eprintln!("glidecast-server: client says it is {name:?}");
+
+    // A new client replaces the old one.
+    let shared = Arc::new(Shared::default());
+    shared
+        .bitrate
+        .store(config.settings.bitrate_kbps, Ordering::Relaxed);
+    if let Some((old, s)) = current
+        .lock()
+        .unwrap()
+        .replace((conn.clone(), shared.clone()))
+    {
+        s.stop.store(true, Ordering::Relaxed);
+        old.close(3u32.into(), b"another client connected");
+    }
+
+    // The capture side starts here: the output's size answers the Hello.
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    let video = {
+        let (conn, shared, config) = (conn.clone(), shared.clone(), config.clone());
+        thread::Builder::new()
+            .name("video".into())
+            .spawn(move || video(conn, shared, config, ready_tx))
+            .unwrap()
+    };
+    let (width, height, output) = ready_rx.await.map_err(|_| "capture failed to start")??;
+    let welcome = Msg::Welcome {
+        version: wire::VERSION,
+        width,
+        height,
+        name: output.clone(),
+    };
+    net::write_msg(&mut send, &welcome)
+        .await
+        .map_err(|e| e.to_string())?;
+    let start = Msg::StreamStart {
+        stream: 0,
+        codec: config.settings.codec.wire(),
+        width,
+        height,
+        source: [0, 0, width, height],
+    };
+    net::write_msg(&mut send, &start)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    // Input: its own stream, injected on a thread of its own.
+    let input = {
+        let conn = conn.clone();
+        let view_only = config.view_only;
+        let keymap = config.keymap.clone();
+        tokio::spawn(async move {
+            let Ok(mut r) = conn.accept_uni().await else {
+                return;
+            };
+            let mut kind = [0];
+            if r.read_exact(&mut kind).await.is_err()
+                || StreamKind::from_u8(kind[0]) != Some(StreamKind::Input)
+            {
+                return;
+            }
+            let (tx, rx) = mpsc::channel();
+            if !view_only {
+                // xkb's state isn't Send: everything input is made on its own thread.
+                thread::spawn(move || {
+                    let inj = Keymap::new(&keymap.0, &keymap.1)
+                        .and_then(|km| Injector::new(&output, (width, height), km));
+                    match inj {
+                        Ok(inj) => inj.run(rx),
+                        Err(e) => eprintln!("glidecast-server: input: {e}"),
+                    }
+                });
+            }
+            while let Ok(Some(m)) = net::read_msg(&mut r).await {
+                if !view_only && tx.send(m).is_err() {
+                    break;
+                }
+            }
+        })
+    };
+
+    // Control: pings, keyframe requests, config, stats both ways.
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let result = loop {
+        tokio::select! {
+            m = net::read_msg(&mut recv) => match m {
+                Ok(Some(Msg::Ping { client_us })) => {
+                    let pong = Msg::Pong { client_us, server_us: now_us() };
+                    if let Err(e) = net::write_msg(&mut send, &pong).await {
+                        break Err(e.to_string());
+                    }
+                }
+                Ok(Some(Msg::KeyframeRequest)) => shared.keyframe.store(true, Ordering::Relaxed),
+                Ok(Some(Msg::Config { bitrate_kbps, .. })) => {
+                    if bitrate_kbps > 0 {
+                        shared.bitrate.store(bitrate_kbps, Ordering::Relaxed);
+                    }
+                }
+                Ok(Some(Msg::ClientStats(s))) => {
+                    if std::env::var_os("GLIDECAST_VERBOSE").is_some() {
+                        eprintln!("glidecast-server: client {s:?}");
+                    }
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break Ok(()),
+                Err(_) if conn.close_reason().is_some() => break Ok(()),
+                Err(e) => break Err(e.to_string()),
+            },
+            _ = tick.tick() => {
+                let s = shared.stats.lock().unwrap().take();
+                if net::write_msg(&mut send, &Msg::ServerStats(s)).await.is_err() {
+                    break Ok(());
+                }
+            }
+            _ = conn.closed() => break Ok(()),
+        }
+    };
+    shared.stop.store(true, Ordering::Relaxed);
+    input.abort();
+    let _ = tokio::task::spawn_blocking(move || video.join()).await;
+    let mut cur = current.lock().unwrap();
+    if cur.as_ref().is_some_and(|(_, s)| Arc::ptr_eq(s, &shared)) {
+        *cur = None;
+    }
+    result
+}
+
+type Ready = tokio::sync::oneshot::Sender<Result<(u32, u32, String), String>>;
+
+/// The video thread: capture, encode, send, until the session stops.
+fn video(conn: quinn::Connection, shared: Arc<Shared>, config: Config, ready: Ready) {
+    let started = (|| {
+        let mut cap = Capturer::new(
+            config.output.as_deref(),
+            config.device.as_deref(),
+            config.shm,
+        )?;
+        let (w, h) = cap.size()?;
+        let enc = Encoder::new(&cap.render_node, config.settings)?;
+        eprintln!(
+            "glidecast-server: capturing {} ({w}x{h}) by {} on {}",
+            cap.output_name,
+            if cap.is_shm() { "shm" } else { "dmabuf" },
+            cap.render_node,
+        );
+        Ok::<_, String>((cap, enc, w, h))
+    })();
+    let (mut cap, mut enc, w, h) = match started {
+        Ok(s) => s,
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let _ = ready.send(Ok((w, h, cap.output_name.clone())));
+
+    let stop = || shared.stop.load(Ordering::Relaxed);
+    let interval = Duration::from_secs(1) / config.settings.max_fps;
+    let mut last = Instant::now() - interval;
+    let mut id: u32 = 0;
+    let mut bitrate = config.settings.bitrate_kbps;
+    while !stop() {
+        // At most max_fps: wait out the rest of this frame's slot.
+        let wait = interval.saturating_sub(last.elapsed());
+        if !wait.is_zero() {
+            thread::sleep(wait);
+        }
+        let frame = match cap.next(&stop) {
+            Ok(Some(f)) => f,
+            Ok(None) => break,
+            Err(e) => {
+                eprintln!("glidecast-server: capture: {e}");
+                conn.close(2u32.into(), format!("capture: {e}").as_bytes());
+                break;
+            }
+        };
+        last = Instant::now();
+        let b = shared.bitrate.load(Ordering::Relaxed);
+        if b != bitrate {
+            bitrate = b;
+            enc.set_bitrate(b);
+        }
+        if shared.keyframe.swap(false, Ordering::Relaxed) {
+            enc.request_keyframe();
+        }
+        let t0 = now_us();
+        let packets = match enc.encode(&frame) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("glidecast-server: encode: {e}");
+                conn.close(2u32.into(), format!("encode: {e}").as_bytes());
+                break;
+            }
+        };
+        let encoded = now_us();
+        let Some(max) = conn.max_datagram_size() else {
+            conn.close(2u32.into(), b"the client takes no datagrams");
+            break;
+        };
+        for p in packets {
+            let head = Fragment {
+                flags: if p.keyframe { KEYFRAME } else { 0 },
+                stream: 0,
+                frame: id,
+                index: 0,
+                count: 0,
+                capture_us: frame.capture_us,
+                server_us: (now_us() - frame.capture_us) as u32,
+            };
+            id = id.wrapping_add(1);
+            for d in wire::fragments(head, &p.data, max) {
+                // Full send buffer: quinn drops the oldest datagram; the client notices the
+                // hole and asks for a keyframe.
+                if conn.send_datagram(d.into()).is_err() {
+                    break;
+                }
+            }
+            let mut s = shared.stats.lock().unwrap();
+            s.frames += 1;
+            s.bytes += p.data.len() as u32;
+            s.keyframes += p.keyframe as u32;
+            s.capture_us += frame.ready_us - frame.capture_us;
+            s.encode_us += encoded - t0;
+        }
+    }
+}
