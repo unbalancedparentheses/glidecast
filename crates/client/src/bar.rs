@@ -77,6 +77,9 @@ pub struct Bar {
     fonts: FontSystem,
     glyphs: SwashCache,
     family: Family<'static>,
+    /// cosmic-text panics shaping text with no font at all (a bare system, a build sandbox):
+    /// then labels are sized by estimate and left blank.
+    has_fonts: bool,
     items: Vec<Item>,
     /// The painted bar, BGRA, `size` device pixels; None until painted or after a change.
     image: Option<Vec<u8>>,
@@ -89,7 +92,12 @@ impl Bar {
     pub fn new() -> Self {
         let fonts = FontSystem::new();
         let family = ui_family(&fonts);
+        let has_fonts = !fonts.db().is_empty();
+        if !has_fonts {
+            eprintln!("glidecast: no fonts found; the bar's labels stay blank");
+        }
         Bar {
+            has_fonts,
             fonts,
             glyphs: SwashCache::new(),
             family,
@@ -175,6 +183,9 @@ impl Bar {
     }
 
     fn measure(&mut self, text: &str, size: f32) -> f64 {
+        if !self.has_fonts {
+            return text.chars().count() as f64 * f64::from(size) * 0.6;
+        }
         let b = self.shape(text, size);
         let w = b.layout_runs().map(|r| r.line_w).fold(0.0, f32::max);
         f64::from(w) / self.scale
@@ -293,6 +304,9 @@ impl Bar {
 
     /// `text` with its left edge at device pixel `x`, centred vertically.
     fn text(&mut self, img: &mut Canvas, text: &str, size: f32, x: f64, rgba: [u8; 4]) {
+        if !self.has_fonts {
+            return;
+        }
         let mut b = self.shape(text, size);
         let line_h = f64::from(b.metrics().line_height);
         let top = ((f64::from(img.h) - line_h) / 2.0).round() as i32;
@@ -407,6 +421,20 @@ mod tests {
     use crate::niri::Event;
 
     #[test]
+    fn no_fonts_no_panic() {
+        let mut bar = Bar::new();
+        bar.has_fonts = false;
+        let mut niri = State::default();
+        niri.apply(Event::parse(r#"{"WorkspacesChanged":{"workspaces":[{"id":1,"idx":1,"output":"DP-1","is_active":true,"is_focused":true}]}}"#).unwrap());
+        bar.update(&niri);
+        assert!(bar.paint(300.0, 2.0, true).is_some());
+        assert_eq!(
+            bar.target(bar.items[0].x + 1.0),
+            Some(Target::Workspace(niri.workspaces[&1].clone()))
+        );
+    }
+
+    #[test]
     fn items_and_hits() {
         let mut niri = State::default();
         for line in [
@@ -441,11 +469,7 @@ mod tests {
         assert!(bar.tooltip(win.x + 1.0).unwrap().starts_with("foot: "));
         assert_eq!(bar.target(1.0), None);
 
-        // Too narrow: the window's label is cut short; wide again, it is whole again. Needs
-        // fonts to measure with, which a build sandbox may not have.
-        if bar.fonts.db().is_empty() {
-            return;
-        }
+        // Too narrow: the window's label is cut short; wide again, it is whole again.
         bar.paint(140.0, 1.0, false);
         assert!(bar.items[3].label.ends_with('…'));
         bar.paint(2000.0, 1.0, false);
