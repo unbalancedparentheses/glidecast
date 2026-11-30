@@ -35,6 +35,8 @@ rustPlatform.buildRustPackage {
     ];
   };
   cargoLock.lockFile = ../Cargo.lock;
+  # glidecast-net's tests do a QUIC handshake over loopback.
+  __darwinAllowLocalNetworking = true;
   cargoBuildFlags = [ "--package=glidecast-client" ];
   # The server is its own package (nix/server.nix), with its own libraries.
   cargoTestFlags = [
