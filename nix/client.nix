@@ -1,0 +1,55 @@
+# glidecast's client: one Rust binary (crates/client). On Linux, winit and wgpu open the
+# windowing and GPU libraries at run time (dlopen), so they go on the binary's rpath.
+{
+  lib,
+  stdenv,
+  rustPlatform,
+  libGL,
+  libxkbcommon,
+  vulkan-loader,
+  wayland,
+  xorg,
+}:
+
+let
+  runtimeLibs = lib.optionals stdenv.hostPlatform.isLinux [
+    libGL
+    libxkbcommon
+    vulkan-loader
+    wayland
+    xorg.libX11
+    xorg.libXcursor
+    xorg.libXi
+    xorg.libXrandr
+  ];
+in
+rustPlatform.buildRustPackage {
+  pname = "glidecast";
+  version = (lib.importTOML ../Cargo.toml).workspace.package.version;
+  src = lib.fileset.toSource {
+    root = ../.;
+    fileset = lib.fileset.unions [
+      ../Cargo.toml
+      ../Cargo.lock
+      ../crates
+    ];
+  };
+  cargoLock.lockFile = ../Cargo.lock;
+  cargoBuildFlags = [ "--package=glidecast-client" ];
+  cargoTestFlags = [ "--workspace" ];
+
+  postFixup = lib.optionalString stdenv.hostPlatform.isLinux ''
+    patchelf --add-rpath ${lib.makeLibraryPath runtimeLibs} $out/bin/glidecast
+  '';
+
+  meta = {
+    description = "glidecast's client: the desktop in a window, fitted and zoomable";
+    homepage = "https://github.com/unbalancedparentheses/glidecast";
+    license = with lib.licenses; [
+      mit
+      asl20
+    ];
+    platforms = lib.platforms.darwin ++ lib.platforms.linux;
+    mainProgram = "glidecast";
+  };
+}
