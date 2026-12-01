@@ -13,6 +13,8 @@
 //!     --host         ssh name of the desktop, for niri's window list and actions
 //!     --bench N      type x / BackSpace N times and time each to the screen; only against a
 //!                    desktop where typing is harmless
+//!     --decode-bench FILE  decode frames saved by a run with GLIDECAST_RECORD=FILE, with each
+//!                    of this platform's decoders, at typing pace (GLIDECAST_GAP_MS, 700)
 //!   GLIDECAST_DRY=1: watch only; no input reaches the desktop and no niri actions run.
 
 mod app;
@@ -26,6 +28,8 @@ mod render;
 mod rfb;
 mod stats;
 mod video;
+#[cfg(target_os = "macos")]
+mod vt;
 mod zrle;
 
 use std::process::exit;
@@ -38,7 +42,8 @@ use crate::app::{Bench, Remote, UserEvent};
 use crate::stats::Stats;
 
 const USAGE: &str = "usage: glidecast [--port N | --video HOST[:PORT] [--fingerprint HEX]] \
-[--host SSH-NAME] [--bench N]\n       glidecast --fingerprint-self\n       glidecast --version";
+[--host SSH-NAME] [--bench N]\n       glidecast --fingerprint-self\n       glidecast --version\n       \
+glidecast --decode-bench FILE";
 
 fn main() {
     let mut port: u16 = 5901;
@@ -66,6 +71,17 @@ fn main() {
             ("--video", Some(v)) => server = Some(v),
             ("--fingerprint", Some(v)) => fingerprint = Some(v),
             ("--bench", Some(v)) => bench = Some(v.parse().unwrap_or_else(|_| usage())),
+            ("--decode-bench", Some(v)) => {
+                // GLIDECAST_GAP_MS between frames, 700 (typing pace) unless given.
+                let gap = std::env::var("GLIDECAST_GAP_MS")
+                    .ok()
+                    .and_then(|g| g.parse().ok())
+                    .unwrap_or(700);
+                match decode::bench(&v, std::time::Duration::from_millis(gap)) {
+                    Ok(()) => return,
+                    Err(e) => fail(e),
+                }
+            }
             _ => usage(),
         }
     }

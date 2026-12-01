@@ -11,6 +11,7 @@ use bytemuck::{Pod, Zeroable};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
+use crate::decode::{Nv12, Picture};
 use crate::zrle::Area;
 
 const SHADER: &str = r"
@@ -426,13 +427,27 @@ impl Renderer {
         self.write(&self.bar.as_ref().unwrap().texture, a, data);
     }
 
-    /// A decoded video picture becomes the desktop texture: its planes uploaded, converted to
-    /// RGB on the GPU.
-    pub fn picture(&mut self, p: &crate::decode::Picture) {
-        let size = (p.width, p.height);
+    /// A decoded video picture becomes the desktop texture, converted to RGB on the GPU: its
+    /// planes read in place (an IOSurface, macOS) or uploaded first (NV12 in memory).
+    pub fn picture(&mut self, p: &Picture) {
+        let size = p.size();
         if self.desk.as_ref().is_none_or(|q| q.size != size) {
-            self.set_desk_size(p.width as usize, p.height as usize);
+            self.set_desk_size(size.0 as usize, size.1 as usize);
         }
+        let (group, m) = match p {
+            Picture::Memory(p) => (self.upload_planes(p), yuv_matrix(p.full_range, p.bt601)),
+            #[cfg(target_os = "macos")]
+            Picture::Surface(s) => match self.surface_group(s) {
+                Some(g) => (g, yuv_matrix(true, false)),
+                None => return,
+            },
+        };
+        self.convert(&group, m);
+    }
+
+    /// NV12 in memory into the plane textures; their bind group.
+    fn upload_planes(&mut self, p: &Nv12) -> wgpu::BindGroup {
+        let size = (p.width, p.height);
         if self.yuv.planes.as_ref().is_none_or(|pl| pl.size != size) {
             self.yuv.planes = Some(self.yuv.planes(&self.device, size, &self.linear));
         }
@@ -455,7 +470,89 @@ impl Renderer {
         };
         plane(&pl.y, p.y(), p.width, p.height);
         plane(&pl.uv, p.uv(), p.width.div_ceil(2), p.height.div_ceil(2));
-        let m = yuv_matrix(p.full_range, p.bt601);
+        pl.group.clone()
+    }
+
+    /// An IOSurface's two planes as textures, with no copy: Metal textures over the
+    /// surface's memory, wrapped for wgpu. Each keeps the pixel buffer alive (so VideoToolbox
+    /// doesn't reuse it) until wgpu is done with it, after the GPU has read it.
+    #[cfg(target_os = "macos")]
+    fn surface_group(&mut self, s: &crate::vt::Surface) -> Option<wgpu::BindGroup> {
+        use objc2_metal::{
+            MTLDevice, MTLPixelFormat, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage,
+        };
+        use wgpu::hal::api::Metal;
+        let surface = s.io_surface()?;
+        let (w, h) = (s.width(), s.height());
+        let hal_device = unsafe { self.device.as_hal::<Metal>() }?;
+        let raw = hal_device.raw_device();
+        let plane = |i: usize, (pw, ph): (u32, u32), mtl: MTLPixelFormat, format| {
+            let desc = unsafe {
+                MTLTextureDescriptor::texture2DDescriptorWithPixelFormat_width_height_mipmapped(
+                    mtl,
+                    pw as usize,
+                    ph as usize,
+                    false,
+                )
+            };
+            desc.setUsage(MTLTextureUsage::ShaderRead);
+            let tex = raw.newTextureWithDescriptor_iosurface_plane(&desc, &surface, i)?;
+            let keep = s.retain();
+            let hal = unsafe {
+                wgpu::hal::metal::Device::texture_from_raw(
+                    tex,
+                    format,
+                    MTLTextureType::Type2D,
+                    1,
+                    1,
+                    wgpu::hal::CopyExtent {
+                        width: pw,
+                        height: ph,
+                        depth: 1,
+                    },
+                    Some(Box::new(move || drop(keep))),
+                )
+            };
+            let desc = wgpu::TextureDescriptor {
+                label: Some("picture"),
+                size: wgpu::Extent3d {
+                    width: pw,
+                    height: ph,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            };
+            Some(unsafe {
+                self.device.create_texture_from_hal::<Metal>(
+                    hal,
+                    &desc,
+                    wgpu::TextureUses::RESOURCE,
+                )
+            })
+        };
+        let y = plane(
+            0,
+            (w, h),
+            MTLPixelFormat::R8Unorm,
+            wgpu::TextureFormat::R8Unorm,
+        )?;
+        let uv = plane(
+            1,
+            (w.div_ceil(2), h.div_ceil(2)),
+            MTLPixelFormat::RG8Unorm,
+            wgpu::TextureFormat::Rg8Unorm,
+        )?;
+        drop(hal_device);
+        Some(self.yuv.group(&self.device, &y, &uv, &self.linear))
+    }
+
+    /// The picture's planes (in `group`) to RGB, into the desktop texture.
+    fn convert(&mut self, group: &wgpu::BindGroup, m: [[f32; 4]; 3]) {
         self.queue
             .write_buffer(&self.yuv.uniforms, 0, bytemuck::cast_slice(&m));
         let target = self
@@ -480,7 +577,7 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_pipeline(&self.yuv.pipeline);
-            pass.set_bind_group(0, &pl.group, &[]);
+            pass.set_bind_group(0, group, &[]);
             pass.draw(0..3, 0..1);
         }
         self.queue.submit([enc.finish()]);
@@ -662,11 +759,23 @@ impl Yuv {
             size.1.div_ceil(2),
             wgpu::TextureFormat::Rg8Unorm,
         );
+        let group = self.group(device, &y, &uv, sampler);
+        Planes { size, y, uv, group }
+    }
+
+    /// The conversion's inputs: a luma and a chroma texture.
+    fn group(
+        &self,
+        device: &wgpu::Device,
+        y: &wgpu::Texture,
+        uv: &wgpu::Texture,
+        sampler: &wgpu::Sampler,
+    ) -> wgpu::BindGroup {
         let (yv, uvv) = (
             y.create_view(&Default::default()),
             uv.create_view(&Default::default()),
         );
-        let group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("yuv"),
             layout: &self.layout,
             entries: &[
@@ -687,8 +796,7 @@ impl Yuv {
                     resource: wgpu::BindingResource::Sampler(sampler),
                 },
             ],
-        });
-        Planes { size, y, uv, group }
+        })
     }
 }
 

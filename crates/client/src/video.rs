@@ -19,9 +19,21 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use crate::decode::{self, Decoder, Picture};
 use crate::stats::{Stats, now_us};
 
-/// The newest decoded picture not yet drawn, with its capture time (server clock; None for a
-/// refinement, an old capture encoded again).
-pub type Slot = Arc<Mutex<Option<(Picture, Option<u64>)>>>;
+/// The newest decoded picture not yet drawn.
+pub type Slot = Arc<Mutex<Option<Shown>>>;
+
+/// A decoded picture and where its time went.
+pub struct Shown {
+    pub picture: Picture,
+    /// When the compositor presented it (server clock); None for a refinement (an old capture
+    /// encoded again).
+    pub capture_us: Option<u64>,
+    /// Capture to handed to QUIC, on the server.
+    pub server_us: u32,
+    /// When the whole frame had arrived, and when it was decoded (client clock).
+    pub arrived_us: u64,
+    pub decoded_us: u64,
+}
 
 /// Input to the desktop, from any thread; the same calls as the VNC side's.
 pub struct Sender {
@@ -313,7 +325,7 @@ impl Net {
         let _ = ready.send(Ok((width as usize, height as usize)));
 
         // Decoding on its own thread: frames in, pictures to the slot.
-        let (frames_tx, frames_rx) = mpsc::channel::<wire::Frame>();
+        let (frames_tx, frames_rx) = mpsc::channel::<(wire::Frame, u64)>();
         let (key_tx, mut key_rx) = unbounded_channel();
         {
             let (slot, stats) = (self.slot.clone(), self.stats.clone());
@@ -338,7 +350,7 @@ impl Net {
                 match reasm.poll(now_us(), wait) {
                     Assembled::Frame(f) => {
                         self.stats.lock().unwrap().frame_in();
-                        if frames_tx.send(f).is_err() {
+                        if frames_tx.send((f, now_us())).is_err() {
                             return Err("the decoder stopped".into());
                         }
                     }
@@ -454,7 +466,7 @@ async fn read_frame(mut r: quinn::RecvStream, tx: UnboundedSender<Reliable>) {
 
 fn decode_loop(
     codec: u8,
-    frames: mpsc::Receiver<wire::Frame>,
+    frames: mpsc::Receiver<(wire::Frame, u64)>,
     slot: Slot,
     stats: Arc<Mutex<Stats>>,
     wake: Box<dyn Fn() + Send>,
@@ -465,11 +477,22 @@ fn decode_loop(
         Err(e) => return eprintln!("glidecast: {e}"),
     };
     stats.lock().unwrap().hardware = dec.hardware();
+    // GLIDECAST_RECORD=FILE: the frames as they came, for `--decode-bench`.
+    let mut record = std::env::var_os("GLIDECAST_RECORD").and_then(|p| {
+        let mut f = std::fs::File::create(p).ok()?;
+        std::io::Write::write_all(&mut f, &[codec]).ok()?;
+        Some(f)
+    });
     // After a decoder error, nothing but a keyframe decodes cleanly.
     let mut need_key = false;
-    while let Ok(f) = frames.recv() {
+    while let Ok((f, arrived_us)) = frames.recv() {
         if need_key && !f.head.keyframe() {
             continue;
+        }
+        if let Some(r) = &mut record {
+            use std::io::Write;
+            let _ = r.write_all(&(f.data.len() as u32).to_le_bytes());
+            let _ = r.write_all(&f.data);
         }
         let t = Instant::now();
         match dec.decode(&f.data) {
@@ -477,7 +500,14 @@ fn decode_loop(
                 need_key = false;
                 let us = t.elapsed().as_micros() as u32;
                 let capture = (!f.head.refine()).then_some(f.head.capture_us);
-                let old = slot.lock().unwrap().replace((p, capture));
+                let shown = Shown {
+                    picture: p,
+                    capture_us: capture,
+                    server_us: f.head.server_us,
+                    arrived_us,
+                    decoded_us: now_us(),
+                };
+                let old = slot.lock().unwrap().replace(shown);
                 let mut st = stats.lock().unwrap();
                 st.decoded(us);
                 if old.is_some() {

@@ -49,8 +49,9 @@ Everything is measured against these targets:
       no cursor capture (ext-image-copy-capture), so the client shows its own pointer.
 - [x] Client: hardware decode (ffmpeg: VideoToolbox, VAAPI, D3D11VA), NV12 → RGB on the
       GPU, drawn the moment it is decoded, Mailbox/Immediate present.
-- [ ] Client: VideoToolbox → Metal with no copies (IOSurface as a texture; today the picture
-      is mapped and uploaded, and VideoToolbox's ~8 ms per frame is most of video's latency).
+- [x] Client: VideoToolbox → Metal with no copies: our own VTDecompressionSession (real
+      time), its IOSurface's planes sampled as Metal textures. 5.6 → 3.3 ms a frame at typing
+      pace, and no upload (docs/benchmark.md).
 - [ ] Replace VNC as the default (after measuring on the home LAN).
 
 ## Phase 3½: the latency pipeline
@@ -58,7 +59,8 @@ Everything is measured against these targets:
 What game streaming does (Parsec, Moonlight, GeForce Now): the stages overlap instead of
 adding up.
 
-- [ ] Real-time decode, IOSurface straight into Metal (above).
+- [x] Real-time decode, IOSurface straight into Metal (above). What is left is the
+      decoder's own wake-up after a pause (~1.9 ms over a busy decoder's 1.4 ms).
 - [ ] 120 Hz on ProMotion; each frame presented the moment it's decoded.
 - [ ] Capture timed to the compositor's frames, not to a timer of ours.
 - [ ] Slices: each frame encoded, sent and decoded in pieces, overlapping.

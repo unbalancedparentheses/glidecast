@@ -111,6 +111,9 @@ pub struct Bench {
     keys: Vec<u32>,
     turn: usize,
     samples: Vec<f64>,
+    /// Per answered key: the server's part (capture to sent), the client's (frame arrived to
+    /// decoded, decoded to presented), ms. Video only.
+    parts: Vec<[f64; 3]>,
     missed: u32,
 }
 
@@ -133,6 +136,7 @@ impl Bench {
                 .unwrap_or_else(|| vec![0x78, 0xFF08]), // x, BackSpace
             turn: 0,
             samples: vec![],
+            parts: vec![],
             missed: 0,
         }
     }
@@ -154,6 +158,19 @@ impl Bench {
             p(0.0),
             p(1.0)
         );
+        if !self.parts.is_empty() {
+            let med = |i: usize| {
+                let mut v: Vec<f64> = self.parts.iter().map(|p| p[i]).collect();
+                v.sort_by(f64::total_cmp);
+                v[v.len() / 2]
+            };
+            println!(
+                "bench {backend}: medians: server (capture to sent) {:.1} ms, client: arrived to decoded {:.1} ms, decoded to presented {:.1} ms",
+                med(0),
+                med(1),
+                med(2)
+            );
+        }
     }
 }
 
@@ -517,6 +534,7 @@ impl App {
         // New pixels this time, and for video the picture's capture time.
         let mut fresh = false;
         let mut captured = None;
+        let mut parts = None;
         match &self.remote {
             Remote::Vnc { pending, .. } => {
                 let updates = std::mem::take(&mut *pending.lock().unwrap());
@@ -535,16 +553,19 @@ impl App {
                 }
             }
             Remote::Video { slot, .. } => {
-                let picture = slot.lock().unwrap().take();
-                if let Some((p, capture_us)) = picture {
-                    let size = Size::new(f64::from(p.width), f64::from(p.height));
-                    renderer.picture(&p);
+                let shown = slot.lock().unwrap().take();
+                if let Some(sh) = shown {
+                    let p = &sh.picture;
+                    let (w, h) = p.size();
+                    let size = Size::new(f64::from(w), f64::from(h));
+                    renderer.picture(p);
                     if size != self.vp.desk {
                         self.vp.desk = size;
                         resized = true;
                     }
                     fresh = true;
-                    captured = capture_us;
+                    captured = sh.capture_us;
+                    parts = Some((sh.server_us, sh.arrived_us, sh.decoded_us));
                 }
             }
         }
@@ -656,6 +677,14 @@ impl App {
                     );
                 }
                 b.samples.push(ms);
+                if let Some((server, arrived, decoded)) = parts {
+                    let now = now_us();
+                    b.parts.push([
+                        f64::from(server) / 1000.0,
+                        decoded.saturating_sub(arrived) as f64 / 1000.0,
+                        now.saturating_sub(decoded) as f64 / 1000.0,
+                    ]);
+                }
                 b.next = Instant::now() + Duration::from_millis(700);
             }
         }

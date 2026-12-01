@@ -1,14 +1,17 @@
-//! Video decoding: HEVC / H.264 through ffmpeg, on the platform's hardware decoder
-//! (VideoToolbox on macOS, VAAPI on Linux, D3D11VA on Windows), software if there is none.
+//! Video decoding: HEVC / H.264 on the platform's hardware decoder, behind one interface
+//! ([`Decoder`] in, [`Picture`] out) with an implementation per OS:
 //!
-//! The result is a [`Picture`]: a luma plane and an interleaved chroma plane (NV12), which the
-//! renderer uploads and converts to RGB on the GPU. A hardware frame is mapped for reading
-//! rather than copied where the platform allows (VideoToolbox does), so the only copy is the
-//! upload. Zero copy (an IOSurface as a Metal texture, a dmabuf as a Vulkan image) would go
-//! behind this same interface.
+//! - macOS: VideoToolbox driven directly (vt.rs), real time, into IOSurfaces that the
+//!   renderer samples as Metal textures: zero copy. `GLIDECAST_FFMPEG_DECODE=1` falls back to
+//!   the ffmpeg path below.
+//! - Linux, Windows (and the fallback): ffmpeg, on VAAPI / D3D11VA (software if there is
+//!   none). The picture is NV12 in memory, mapped from the hardware frame where the platform
+//!   allows, which the renderer uploads. A dmabuf imported as a Vulkan image would go behind
+//!   this same interface.
 //!
-//! Low latency: no frame threading (it holds frames back), `LOW_DELAY`, and the server sends
-//! no B-frames, so every packet in gives a picture out at once.
+//! Either way the renderer converts NV12 to RGB on the GPU. Low latency: no frame threading
+//! (it holds frames back), `LOW_DELAY`, and the server sends no B-frames, so every packet in
+//! gives a picture out at once.
 
 use std::ffi::CStr;
 use std::ptr::null_mut;
@@ -16,8 +19,115 @@ use std::ptr::null_mut;
 use ffmpeg_sys_next as ff;
 use glidecast_proto::wire::codec;
 
-/// One decoded picture, NV12 layout.
-pub struct Picture {
+/// One decoded picture.
+pub enum Picture {
+    /// NV12 planes in memory (ffmpeg).
+    Memory(Nv12),
+    /// An IOSurface-backed NV12 pixel buffer (VideoToolbox), full range BT.709.
+    #[cfg(target_os = "macos")]
+    Surface(crate::vt::Surface),
+}
+
+impl Picture {
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            Picture::Memory(p) => (p.width, p.height),
+            #[cfg(target_os = "macos")]
+            Picture::Surface(s) => (s.width(), s.height()),
+        }
+    }
+}
+
+/// The platform's decoder.
+pub enum Decoder {
+    Ffmpeg(Ffmpeg),
+    #[cfg(target_os = "macos")]
+    VideoToolbox(crate::vt::Decoder),
+}
+
+impl Decoder {
+    pub fn new(codec_: u8) -> Result<Decoder, String> {
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("GLIDECAST_FFMPEG_DECODE").is_none()
+            && std::env::var_os("GLIDECAST_SOFTWARE_DECODE").is_none()
+        {
+            return crate::vt::Decoder::new(codec_).map(Decoder::VideoToolbox);
+        }
+        Ffmpeg::new(codec_).map(Decoder::Ffmpeg)
+    }
+
+    pub fn hardware(&self) -> bool {
+        match self {
+            Decoder::Ffmpeg(d) => d.hardware(),
+            #[cfg(target_os = "macos")]
+            Decoder::VideoToolbox(_) => true,
+        }
+    }
+
+    /// Decode one access unit (Annex B); the picture it gave, if any.
+    pub fn decode(&mut self, data: &[u8]) -> Result<Option<Picture>, String> {
+        match self {
+            Decoder::Ffmpeg(d) => Ok(d.decode(data)?.map(Picture::Memory)),
+            #[cfg(target_os = "macos")]
+            Decoder::VideoToolbox(d) => Ok(d.decode(data)?.map(Picture::Surface)),
+        }
+    }
+}
+
+/// `--decode-bench FILE`: the frames a `GLIDECAST_RECORD` run saved, decoded by each of this
+/// platform's decoders, one every `gap` (typing pace: the decoder idles between frames, as it
+/// does in use), timed to a picture ready for the renderer.
+pub fn bench(path: &str, gap: std::time::Duration) -> Result<(), String> {
+    let data = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+    let (&codec_, mut rest) = data.split_first().ok_or("empty recording")?;
+    let mut frames = vec![];
+    while rest.len() >= 4 {
+        let n = u32::from_le_bytes(rest[..4].try_into().unwrap()) as usize;
+        let f = rest.get(4..4 + n).ok_or("truncated recording")?;
+        frames.push(f);
+        rest = &rest[4 + n..];
+    }
+    let mut kinds = vec![("ffmpeg", false)];
+    if cfg!(target_os = "macos") {
+        kinds.insert(0, ("videotoolbox", true));
+    }
+    for (name, native) in kinds {
+        let mut dec = if native {
+            #[cfg(target_os = "macos")]
+            {
+                Decoder::VideoToolbox(crate::vt::Decoder::new(codec_)?)
+            }
+            #[cfg(not(target_os = "macos"))]
+            unreachable!()
+        } else {
+            Decoder::Ffmpeg(Ffmpeg::new(codec_)?)
+        };
+        let mut ms = vec![];
+        for (i, f) in frames.iter().enumerate() {
+            std::thread::sleep(gap);
+            let t = std::time::Instant::now();
+            let p = dec.decode(f)?;
+            // The first few: the session warming up.
+            if p.is_some() && i >= 3 {
+                ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            }
+        }
+        ms.sort_by(f64::total_cmp);
+        let q = |x: f64| ms.get(((ms.len().max(1) - 1) as f64 * x) as usize).copied();
+        println!(
+            "decode {name}: {} frames, {} ms apart: p50 {:.2} ms, p95 {:.2} ms, max {:.2} ms",
+            ms.len(),
+            gap.as_millis(),
+            q(0.5).unwrap_or(f64::NAN),
+            q(0.95).unwrap_or(f64::NAN),
+            q(1.0).unwrap_or(f64::NAN),
+        );
+    }
+    Ok(())
+}
+
+/// One decoded picture in memory, NV12 layout.
+pub struct Nv12 {
     pub width: u32,
     pub height: u32,
     /// Luma: pointer, bytes per row.
@@ -35,9 +145,9 @@ pub struct Picture {
 }
 
 // The frames are only read, and freed once, by whoever holds the Picture.
-unsafe impl Send for Picture {}
+unsafe impl Send for Nv12 {}
 
-impl Drop for Picture {
+impl Drop for Nv12 {
     fn drop(&mut self) {
         unsafe {
             ff::av_frame_free(&mut self.frame);
@@ -46,7 +156,7 @@ impl Drop for Picture {
     }
 }
 
-impl Picture {
+impl Nv12 {
     /// The luma plane and its row stride.
     pub fn y(&self) -> (&[u8], usize) {
         let (p, stride) = self.y;
@@ -67,16 +177,17 @@ impl Picture {
     }
 }
 
-pub struct Decoder {
+/// ffmpeg's decoder.
+pub struct Ffmpeg {
     ctx: *mut ff::AVCodecContext,
     packet: *mut ff::AVPacket,
     /// The hardware's pixel format, if a hardware device opened.
     hw_format: Option<ff::AVPixelFormat>,
 }
 
-unsafe impl Send for Decoder {}
+unsafe impl Send for Ffmpeg {}
 
-impl Drop for Decoder {
+impl Drop for Ffmpeg {
     fn drop(&mut self) {
         unsafe {
             ff::av_packet_free(&mut self.packet);
@@ -142,8 +253,8 @@ pub fn codecs() -> u8 {
     bits
 }
 
-impl Decoder {
-    pub fn new(codec_: u8) -> Result<Decoder, String> {
+impl Ffmpeg {
+    pub fn new(codec_: u8) -> Result<Ffmpeg, String> {
         let id = match codec_ {
             codec::HEVC => ff::AVCodecID::AV_CODEC_ID_HEVC,
             codec::H264 => ff::AVCodecID::AV_CODEC_ID_H264,
@@ -182,7 +293,7 @@ impl Decoder {
                 ff::avcodec_free_context(&mut ctx);
                 return Err(averr("open the decoder", e));
             }
-            Ok(Decoder {
+            Ok(Ffmpeg {
                 ctx,
                 packet: ff::av_packet_alloc(),
                 hw_format,
@@ -195,7 +306,7 @@ impl Decoder {
     }
 
     /// Decode one access unit; the picture it gave, if any.
-    pub fn decode(&mut self, data: &[u8]) -> Result<Option<Picture>, String> {
+    pub fn decode(&mut self, data: &[u8]) -> Result<Option<Nv12>, String> {
         unsafe {
             // ffmpeg reads up to 64 bytes past the end: its own padded copy.
             let e = ff::av_new_packet(self.packet, data.len() as i32);
@@ -240,7 +351,7 @@ impl Decoder {
 
     /// A decoded frame as NV12 in memory: mapped (or copied) from the hardware, chroma
     /// interleaved if the decoder gave three planes.
-    unsafe fn picture(&self, frame: *mut ff::AVFrame) -> Result<Picture, String> {
+    unsafe fn picture(&self, frame: *mut ff::AVFrame) -> Result<Nv12, String> {
         unsafe {
             let full_range = (*frame).color_range == ff::AVColorRange::AVCOL_RANGE_JPEG;
             let bt601 = matches!(
@@ -288,7 +399,7 @@ impl Decoder {
                 ff::av_frame_free(&mut hw);
                 return Err(format!("unexpected decoded format {fmt}"));
             };
-            Ok(Picture {
+            Ok(Nv12 {
                 width: w,
                 height: h,
                 y,

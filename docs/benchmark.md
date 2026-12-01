@@ -1,0 +1,105 @@
+# Measuring glidecast
+
+## What is measured
+
+- **Key to screen** (`scripts/bench.sh`): the client sends a key, and times it to the first
+  new picture it puts on screen. That is input to photon minus the two displays' own latency
+  (scan-out, panel), which a camera would add equally to both backends. The desktop side is a
+  throwaway headless sway (1920×1080, foot running `cat`) on the real desktop's GPU, so the
+  benchmark can type without touching the real session; the compositor, capture, encoders,
+  network and client are the real ones.
+  - *typing*: `x`, then BackSpace, by turns: one character changes.
+  - *scrolling*: `FILL=1 KEYS=ff0d`: the terminal is filled with text first, then each Enter
+    scrolls the whole screen of it by a line, the worst case for a damage-rectangle protocol.
+  - For video, each run also prints medians of where the time went: the server's part
+    (capture to handed to QUIC, from the frame's header), and the client's (frame complete
+    to decoded, decoded to presented). Those two don't depend on the network, so they
+    compare across days when the path changes.
+- **Decode alone** (`glidecast --decode-bench FILE`): the frames of a run recorded with
+  `GLIDECAST_RECORD=FILE`, decoded by each of the platform's decoders one every 700 ms
+  (`GLIDECAST_GAP_MS`), as typing feeds them: no window, no network, the same frames for
+  each decoder.
+- **Capture to screen** (the overlay, ⌃⌥S): for video, the compositor's presentation time of
+  the captured frame (server clock) to the moment the client presents it (client clock),
+  through a clock offset estimated from ping round trips (docs/protocol.md). It covers
+  capture, encode, pacing, the network, decode, upload and draw; not input.
+- **Glass to glass** needs a camera on both screens, which this setup doesn't have. The two
+  above bracket it: key to screen is it minus the displays.
+
+## The setup (2026-11-30)
+
+- Desktop: NixOS, niri 26.04, 5120×1440 @ 144 Hz, Radeon RX 9060 XT (VCN, renderD128, the
+  GPU niri renders on), glidecast-server encoding HEVC with VAAPI at 10 Mbit/s VBR.
+- Client: MacBook Pro (Apple Silicon), VideoToolbox through ffmpeg.
+- Network: Tailscale, a **direct WAN path** (the Mac was away from home, not on the LAN):
+  7 ms RTT and ~18 Mbit/s desktop → Mac (iperf3, TCP) for the typing and scrolling runs; it
+  degraded later to 0.6 Mbit/s with 10% loss (the passive runs).
+- VNC: wayvnc 0.10 (ZRLE) and this client's VNC backend, over an ssh tunnel.
+
+## Results
+
+Key to screen, headless sway 1920×1080, 40 keys a run:
+
+| | VNC p50 | VNC p95 | video p50 | video p95 |
+|---|---|---|---|---|
+| typing, run 1 | 15.5 ms | 19.0 ms | 23.1 ms | 25.8 ms |
+| typing, run 2 | 16.9 ms | 55.8 ms | 21.3 ms | 91.3 ms |
+| scrolling, run 1 | 522 ms (19 of 40 keys over 2 s) | 1411 ms | 23.3 ms | 29.1 ms |
+| scrolling, run 2 | 379 ms (19 of 40 over 2 s) | 725 ms | 22.5 ms | 92.3 ms |
+
+- Typing a character into a still screen, VNC is ~6 ms quicker: a few hundred bytes of ZRLE
+  against video's encode (~3–4 ms) and, mostly, VideoToolbox's decode (~8 ms a frame, the
+  same at 1080p as at 5120×1440: the decoder waking for sparse frames, not the pixels).
+- Once the whole screen changes, VNC falls apart (hundreds of milliseconds to seconds; half
+  the keys never answered within 2 s) while video stays at ~23 ms.
+- Video's capture to screen in those runs: 10–15 ms (server capture ~1.5 ms, encode
+  3–5 ms, network ~4 ms, decode ~8 ms).
+
+Against the live niri session (5120×1440, view-only, whatever was on screen):
+
+- On the 7 ms / 18 Mbit/s path: 25–35 ms capture to screen for ordinary updates; the first
+  keyframe (~550 KB) took ~0.7 s paced at 10 Mbit/s.
+- On the degraded path (0.6 Mbit/s, 10% loss): VNC showed nothing at all in 30 s (its first
+  full update never completed); video's keyframes arrive (reliable streams) but take seconds,
+  as anything of that size must at that rate.
+
+## Not measured yet
+
+The home LAN (where VNC was usable and the latency targets apply), a phone hotspot,
+Moonlight + Sunshine, glass to glass with a camera. On a LAN the same benchmark is
+`scripts/bench.sh` from the Mac at home.
+
+## Cutting video's latency (2026-12-01)
+
+ROADMAP phase 3½, one step at a time, each measured before and after. The network that day
+was not the one above: the Mac was on a phone hotspot and Tailscale could not make a direct
+path, so everything went through its São Paulo relay (DERP, over TCP): ~100 ms round trip
+with jitter. Key to screen is mostly that round trip, so the steps are judged by the parts
+that don't depend on it (the per-part medians and the decode benchmark), with key to screen
+alongside. The Mac (M5 Max, macOS 26.6) was also busy with other work (load average 7–11).
+
+Baseline, typing, 40 keys: VNC p50 109.9 ms (p95 125.3); video p50 113.3 ms (p95 133.5),
+of which server 2.2 ms, client: arrived to decoded 4.1 ms, decoded to presented 1.3 ms.
+
+### 1. VideoToolbox driven directly, IOSurface into Metal
+
+Our own `VTDecompressionSession` (crates/client/src/vt.rs): real-time, synchronous decode
+into IOSurface-backed NV12; the renderer makes each plane a Metal texture over the surface
+(wgpu's Metal interop) and converts to RGB from there. No `av_hwframe_map`, no upload.
+ffmpeg stays the decoder on Linux and Windows (and on the Mac with
+`GLIDECAST_FFMPEG_DECODE=1`).
+
+| | ffmpeg (VideoToolbox hwaccel, map + upload) | VideoToolbox direct |
+|---|---|---|
+| decode, typing pace (700 ms apart), p50 / p95 | 5.60 / 6.09 ms | **3.26 / 3.58 ms** |
+| decode, back to back (16 ms apart), p50 / p95 | 3.35 / 3.70 ms | **1.37 / 1.57 ms** |
+| decoded to presented (bench median) | 1.1–1.3 ms | **0.6 ms** |
+| key to screen p50 (bench, ~100 ms relay) | 113.3 ms | 108.3 ms |
+
+(`--decode-bench`, the 122 frames of a 30-key typing run at 1920×1080, the same frames for
+both.) About 2.3 ms off decoding and 0.6 ms off the upload: ~3 ms per frame.
+
+What stays: a frame after a pause decodes in ~3.3 ms against ~1.4 ms when the decoder is
+busy. That is the hardware decoder waking up; the `RealTime` property does not change it
+(3.29 vs 3.28 ms with and without, 300 ms apart). The earlier ~8 ms figure was ffmpeg's
+path measured on the live 5120×1440 desktop, mapping included.
