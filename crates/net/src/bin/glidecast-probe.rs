@@ -97,6 +97,7 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         } else {
             wire::feature::INPUT_DATAGRAMS
         } | wire::feature::WINDOW_MANAGER,
+        refresh_hz: 0,
     };
     net::write_msg(&mut send, &hello)
         .await

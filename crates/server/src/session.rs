@@ -280,6 +280,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         codecs,
         name,
         features,
+        refresh_hz,
     }) = hello
     else {
         return Err("expected Hello".into());
@@ -326,6 +327,13 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
     {
         s.stop.store(true, Ordering::Relaxed);
         old.close(3u32.into(), b"another client connected");
+    }
+
+    // No more frames a second than the client's display shows (the output's own rate caps
+    // it too, in the video thread).
+    let mut config = config;
+    if refresh_hz > 0 {
+        config.settings.max_fps = config.settings.max_fps.min(u32::from(refresh_hz));
     }
 
     // The capture side starts here: the output's size answers the Hello.
@@ -541,7 +549,7 @@ fn keep_warm(cap: Capturer, enc: Encoder) {
 fn video(
     conn: quinn::Connection,
     shared: Arc<Shared>,
-    config: Config,
+    mut config: Config,
     ready: Ready,
     rt: tokio::runtime::Handle,
 ) {
@@ -558,6 +566,9 @@ fn video(
         }) = warm
         {
             let (w, h) = cap.size()?;
+            if let Some(hz) = cap.refresh_hz() {
+                config.settings.max_fps = config.settings.max_fps.min(hz);
+            }
             enc.set_bitrate(config.settings.bitrate_kbps);
             enc.request_keyframe();
             eprintln!(
@@ -573,12 +584,16 @@ fn video(
             config.shm,
         )?;
         let (w, h) = cap.size()?;
+        if let Some(hz) = cap.refresh_hz() {
+            config.settings.max_fps = config.settings.max_fps.min(hz);
+        }
         let enc = Encoder::new(&cap.render_node, config.settings)?;
         eprintln!(
-            "glidecast-server: capturing {} ({w}x{h}) by {} on {}",
+            "glidecast-server: capturing {} ({w}x{h}) by {} on {}, up to {} fps",
             cap.output_name,
             if cap.is_shm() { "shm" } else { "dmabuf" },
             cap.render_node,
+            config.settings.max_fps,
         );
         Ok::<_, String>((cap, enc, w, h))
     })();

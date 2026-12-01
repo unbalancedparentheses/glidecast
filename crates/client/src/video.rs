@@ -162,6 +162,7 @@ pub fn connect(
         stats: stats.clone(),
         clock: clock.clone(),
         size: size.clone(),
+        refresh_hz: display_hz(), // here, on the main thread (AppKit's NSScreen)
         wake: Arc::new(wake),
         on_niri: Arc::new(on_niri),
         on_link: Arc::new(on_link),
@@ -229,6 +230,8 @@ struct Net {
     stats: Arc<Mutex<Stats>>,
     clock: Arc<Mutex<ClockSync>>,
     size: Arc<AtomicU32>,
+    /// The display's refresh rate, for the Hello.
+    refresh_hz: u16,
     wake: Wake,
     on_niri: OnNiri,
     on_link: Arc<dyn Fn(Link) + Send + Sync>,
@@ -424,6 +427,7 @@ impl Net {
             codecs: decode::codecs(),
             name: hostname(),
             features,
+            refresh_hz: self.refresh_hz,
         };
         net::write_msg(&mut send, &hello).await.map_err(s)?;
         let mut input_stream = conn.open_uni().await.map_err(s)?;
@@ -741,6 +745,14 @@ fn decode_loop(
             }
         }
     }
+}
+
+/// The display's refresh rate (the most it does, ProMotion's 120 on a MacBook Pro), or 0.
+fn display_hz() -> u16 {
+    #[cfg(target_os = "macos")]
+    return crate::macos::max_fps().unwrap_or(0);
+    #[cfg(not(target_os = "macos"))]
+    0
 }
 
 fn hostname() -> String {

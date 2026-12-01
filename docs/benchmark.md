@@ -344,3 +344,16 @@ Whether VideoToolbox would decode it in hardware on the Mac doesn't matter while
 can encode it. What fixes text instead is phase 5: still regions resent losslessly (in full
 colour) over the video. A software 4:4:4 encode (x265) of 5120×1440 would cost tens of
 milliseconds a frame, far past this work's budget.
+
+## Frame rate: the client's refresh (2026-12-01)
+
+The client says its display's refresh rate in `Hello` (`NSScreen.maximumFramesPerSecond`:
+120 on the MacBook Pro's ProMotion panel), and the server sends at most min(`--fps` (120),
+that, the captured output's current refresh from `wl_output`) frames a second; it logs
+the result (`capturing DP-1 (5120x1440) … up to 120 fps`).
+
+Encode headroom at 5120×1440 on the RX 9060 XT, the server benchmark with the whole screen
+scrolling (a key 5 ms after each answer, 300 keys): encode 5.4–5.5 ms a frame, key to
+encoded frame received p50 8.5 ms (p95 9.9). At 120 fps a frame has 8.3 ms, so ~35% is
+left; one frame at a time the encoder would top out near 180 fps. (Phase 4's viewport,
+encoding only what the client shows at its size, would cut this further.)

@@ -98,7 +98,7 @@ addition can append fields); an unknown type is an error. Messages are at most 1
 
 | Type | Name | Body | Direction |
 |---|---|---|---|
-| 1 | Hello | u16 version, u8 codecs (bits: 1 H.264, 2 HEVC, 4 AV1), str name, u8 features (bits: 1 input datagrams; absent is 0) | c → s |
+| 1 | Hello | u16 version, u8 codecs (bits: 1 H.264, 2 HEVC, 4 AV1), str name, u8 features (bits: 1 input datagrams, 2 niri; absent is 0), u16 refresh_hz (the client's display; 0 or absent: unknown) | c → s |
 | 2 | Ping | u64 client_us | c → s |
 | 3 | KeyframeRequest | u8 loss (1: something was lost, so slow down; 0: nothing decodable yet) | c → s |
 | 4 | Config | u32 bitrate_kbps, u16 max_fps (0 = unchanged) | c → s |
@@ -159,7 +159,8 @@ client drops everything up to the next keyframe and sends `KeyframeRequest`. Pha
 parity datagrams (kind 1) and reference-frame invalidation instead.
 
 Frames are damage-driven: the server sends one only when the screen changed, at most
-`max_fps` a second, so a still desktop costs nothing but keep-alives. Keyframes come only
+`max_fps` a second (the server's `--fps`, 120 by default, lowered to the client's
+`refresh_hz` and to the output's own refresh rate), so a still desktop costs nothing but keep-alives. Keyframes come only
 when the client asks: `KeyframeRequest` is on the reliable control stream, and a client with
 nothing decodable asks again every couple of seconds. (`--gop N` on the server adds a
 keyframe every N frames as well; each is a whole picture, so the default is none.)

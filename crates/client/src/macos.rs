@@ -180,3 +180,10 @@ pub fn invisible(window: &winit::window::Window) {
         w.setIgnoresMouseEvents(true);
     }
 }
+
+/// The main screen's highest refresh rate (120 on ProMotion).
+pub fn max_fps() -> Option<u16> {
+    let mtm = MainThreadMarker::new()?;
+    let n = NSScreen::mainScreen(mtm)?.maximumFramesPerSecond();
+    u16::try_from(n).ok().filter(|&n| n > 0)
+}

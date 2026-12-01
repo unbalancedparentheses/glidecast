@@ -573,6 +573,7 @@ mod tests {
                 codecs: wire::codec::HEVC,
                 name: "test".into(),
                 features: 0,
+                refresh_hz: 0,
             };
             write_msg(&mut send, &hello).await.unwrap();
             conn.send_datagram(vec![1, 2, 3].into()).unwrap();

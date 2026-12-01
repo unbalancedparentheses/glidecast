@@ -125,6 +125,8 @@ struct State {
     dmabuf: Option<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1>,
     shm: Option<wl_shm::WlShm>,
     frame: Pending,
+    /// Each output's current refresh rate, mHz.
+    refresh: Vec<(wl_output::WlOutput, u32)>,
     /// The compositor's main GPU (linux-dmabuf feedback), as a dev_t.
     main_device: Option<u64>,
 }
@@ -175,6 +177,7 @@ impl Capturer {
             dmabuf: None,
             shm: None,
             frame: Pending::default(),
+            refresh: vec![],
             main_device: None,
         };
         // Globals, then the outputs' names.
@@ -231,6 +234,17 @@ impl Capturer {
             in_flight: None,
             last: None,
         })
+    }
+
+    /// The output's refresh rate in Hz, if the compositor said.
+    pub fn refresh_hz(&self) -> Option<u32> {
+        self.state
+            .refresh
+            .iter()
+            .rev()
+            .find(|r| r.0 == self.output)
+            .map(|r| r.1.div_ceil(1000))
+            .filter(|&hz| hz > 0)
     }
 
     /// The output's size in pixels, as the compositor would capture it.
@@ -656,10 +670,20 @@ impl Dispatch<wl_output::WlOutput, ()> for State {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        if let wl_output::Event::Name { name } = event
-            && let Some(o) = state.outputs.iter_mut().find(|o| o.0 == *output)
-        {
-            o.1 = name;
+        match event {
+            wl_output::Event::Name { name } => {
+                if let Some(o) = state.outputs.iter_mut().find(|o| o.0 == *output) {
+                    o.1 = name;
+                }
+            }
+            wl_output::Event::Mode {
+                flags: WEnum::Value(f),
+                refresh,
+                ..
+            } if f.contains(wl_output::Mode::Current) => {
+                state.refresh.push((output.clone(), refresh as u32));
+            }
+            _ => {}
         }
     }
 }

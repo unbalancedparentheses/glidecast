@@ -452,6 +452,9 @@ pub enum Msg {
         name: String,
         /// [`feature`] bits (a later addition: absent is 0).
         features: u8,
+        /// The client's display refresh rate, Hz (0: unknown; absent is 0). The server sends
+        /// at most this many frames a second.
+        refresh_hz: u16,
     },
     /// For RTT and the clock offset: the server answers at once with a Pong.
     Ping {
@@ -586,11 +589,13 @@ impl Msg {
                 codecs,
                 name,
                 features,
+                refresh_hz,
             } => {
                 put16(&mut w, *version);
                 w.push(*codecs);
                 put_str(&mut w, name);
                 w.push(*features);
+                put16(&mut w, *refresh_hz);
             }
             Msg::Ping { client_us } => put64(&mut w, *client_us),
             Msg::KeyframeRequest { loss } => w.push(*loss as u8),
@@ -729,6 +734,7 @@ impl Msg {
                 codecs: r.u8()?,
                 name: r.str()?,
                 features: r.u8().unwrap_or(0),
+                refresh_hz: r.u16().unwrap_or(0),
             },
             2 => Msg::Ping {
                 client_us: r.u64()?,
@@ -1034,6 +1040,7 @@ mod tests {
             codecs: codec::HEVC | codec::H264,
             name: "mac".into(),
             features: feature::INPUT_DATAGRAMS,
+            refresh_hz: 120,
         });
         roundtrip(Msg::Ping { client_us: 1 << 40 });
         roundtrip(Msg::KeyframeRequest { loss: true });
