@@ -295,6 +295,11 @@ impl App {
         }
     }
 
+    /// niri's requests through the video server (and its events from it), not over ssh.
+    pub fn niri_through(&mut self, send: impl Fn(String) + 'static) {
+        self.niri.through(send);
+    }
+
     /// Something is happening (input out, a picture in): an answer is coming, so the display
     /// should be at its fastest refresh (ProMotion) when it does.
     fn active(&self) {

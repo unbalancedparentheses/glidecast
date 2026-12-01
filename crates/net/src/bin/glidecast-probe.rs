@@ -10,7 +10,10 @@
 //! keys (x and BackSpace by turns, or the hex keysyms in GLIDECAST_BENCH_KEYS), one at a time
 //! 300 ms (GLIDECAST_PROBE_GAP_MS) after the last was answered, and times each from sending it to receiving the next
 //! frame (not a refinement): the server's whole path, input to encoded picture, with no
-//! network in between when run on the server's machine (scripts/bench-server.sh). Its identity is the client's (`client.cert.der`), so a server that
+//! network in between when run on the server's machine (scripts/bench-server.sh).
+//! With GLIDECAST_PROBE_NIRI=N it asks niri for its version N times through the server,
+//! one at a time, and times each answer (a read-only request: what a bar click costs before
+//! niri acts on it). Its identity is the client's (`client.cert.der`), so a server that
 //! admits the GUI client admits it too.
 
 use std::io::Write as _;
@@ -93,7 +96,7 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
             0
         } else {
             wire::feature::INPUT_DATAGRAMS
-        },
+        } | wire::feature::WINDOW_MANAGER,
     };
     net::write_msg(&mut send, &hello)
         .await
@@ -105,6 +108,13 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     let mut typing = std::env::var("GLIDECAST_PROBE_TYPE").ok();
     let mut datagrams = false;
+    let mut niri_left: u32 = std::env::var("GLIDECAST_PROBE_NIRI")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0);
+    let niri_bench = niri_left > 0;
+    let mut niri_sent: Option<Instant> = None;
+    let mut niri_ms: Vec<f64> = vec![];
     let inputs = Arc::new(std::sync::Mutex::new(wire::InputSender::default()));
     let mut size = (0u32, 0u32);
     let mut file = out.map(|p| std::fs::File::create(p).unwrap());
@@ -177,6 +187,15 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                 if bench.as_ref().is_some_and(KeyBench::done) {
                     break;
                 }
+                if niri_left > 0 && niri_sent.is_none() && first.is_some() {
+                    niri_left -= 1;
+                    niri_sent = Some(Instant::now());
+                    let m = Msg::NiriRequest("\"Version\"".into());
+                    net::write_msg(&mut send, &m).await.map_err(|e| e.to_string())?;
+                }
+                if niri_bench && niri_left == 0 && niri_sent.is_none() {
+                    break;
+                }
             }
             _ = ping.tick() => {
                 let m = Msg::Ping { client_us: now_us(start) };
@@ -187,6 +206,14 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                     clock.sample(client_us, server_us, now_us(start));
                 }
                 Some(Msg::ServerStats(s)) => eprintln!("probe: server {s:?}"),
+                Some(Msg::NiriReply(r)) => {
+                    if let Some(t) = niri_sent.take() {
+                        niri_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    if niri_ms.len() == 1 {
+                        eprintln!("probe: niri says {r}");
+                    }
+                }
                 Some(Msg::Welcome { width, height, features, .. }) => {
                     size = (width, height);
                     datagrams = features & wire::feature::INPUT_DATAGRAMS != 0;
@@ -237,6 +264,17 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
     );
     if let Some(b) = bench {
         b.report();
+    }
+    if !niri_ms.is_empty() {
+        niri_ms.sort_by(f64::total_cmp);
+        println!(
+            "probe niri: {} requests through the server: p50 {:.1} ms, min {:.1}, max {:.1} (rtt {:?} µs)",
+            niri_ms.len(),
+            niri_ms[niri_ms.len() / 2],
+            niri_ms[0],
+            niri_ms[niri_ms.len() - 1],
+            clock.rtt_us()
+        );
     }
     Ok(())
 }

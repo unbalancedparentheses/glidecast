@@ -297,7 +297,7 @@ impl Capturer {
     /// copy stays requested: the next call picks it up), `Stopped` if `stop` said so.
     pub fn next(&mut self, stop: &dyn Fn() -> bool, until: Option<Instant>) -> Result<Next<'_>> {
         if self.in_flight.is_none() {
-            match self.request(stop)? {
+            match self.request(stop, true)? {
                 true => {}
                 false => return Ok(Next::Stopped),
             }
@@ -325,7 +325,7 @@ impl Capturer {
         // The next copy is asked for now, into the other buffer, before this one is encoded:
         // the compositor always has a request waiting, and fills it with its very next
         // damaged frame, whatever we are doing meanwhile.
-        if !self.request(stop)? {
+        if !self.request(stop, true)? {
             return Ok(Next::Stopped);
         }
         Ok(Next::Frame(self.frame(i, capture_us, ready_us)))
@@ -336,8 +336,35 @@ impl Capturer {
         self.last.map(|(i, c, r)| self.frame(i, c, r))
     }
 
-    /// Ask for a copy of the next damaged frame into the next buffer. False if stopped.
-    fn request(&mut self, stop: &dyn Fn() -> bool) -> Result<bool> {
+    /// Forget the copy waiting (it may hold a picture from a while ago, captured while we
+    /// were held back) and ask for one of the screen as it is now, damaged or not: the next
+    /// frame is the newest state, not the oldest queued. (A copy without damage completes on
+    /// the compositor's next frame even if nothing changed: the final state of an animation
+    /// that ended while we waited still arrives.)
+    /// True if it skipped; false if the copy waiting hadn't been filled yet (then it will be
+    /// with whatever changes next: already the newest).
+    pub fn skip_to_now(&mut self, stop: &dyn Fn() -> bool) -> Result<bool> {
+        self.queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| e.to_string())?;
+        let _ = self.queue.prepare_read().map(|g| g.read());
+        self.queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| e.to_string())?;
+        if self.in_flight.is_some() && self.state.frame.ready.is_none() && !self.state.frame.failed
+        {
+            return Ok(false);
+        }
+        if let Some((frame, _)) = self.in_flight.take() {
+            frame.destroy();
+        }
+        self.request(stop, false)?;
+        Ok(true)
+    }
+
+    /// Ask for a copy of the next damaged frame (or, without `damage`, of the next frame)
+    /// into the next buffer. False if stopped.
+    fn request(&mut self, stop: &dyn Fn() -> bool, damage: bool) -> Result<bool> {
         self.state.frame = Pending::default();
         let frame =
             self.state
@@ -381,7 +408,11 @@ impl Capturer {
                 self.last = None;
             }
         }
-        frame.copy_with_damage(&self.buffers[i].wl);
+        if damage {
+            frame.copy_with_damage(&self.buffers[i].wl);
+        } else {
+            frame.copy(&self.buffers[i].wl);
+        }
         self.in_flight = Some((frame, i));
         Ok(true)
     }

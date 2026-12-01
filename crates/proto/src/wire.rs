@@ -31,7 +31,9 @@ pub enum StreamKind {
     Input = 2,
     /// Server to client: cursor shape and position.
     Cursor = 3,
-    // Reserved: 4 viewport (phase 4), 5 lossless tiles (phase 5), 6 window-manager events.
+    // Reserved: 4 viewport (phase 4), 5 lossless tiles (phase 5).
+    /// Server to client: the window manager's events ([`Msg::NiriEvent`]), when agreed.
+    WindowManager = 6,
     /// Server to client: one whole video frame, sent reliably (keyframes): its
     /// [`Fragment`] header (index 0, count 1), then the frame. One stream per frame.
     Frame = 7,
@@ -43,6 +45,7 @@ impl StreamKind {
             1 => StreamKind::Control,
             2 => StreamKind::Input,
             3 => StreamKind::Cursor,
+            6 => StreamKind::WindowManager,
             7 => StreamKind::Frame,
             _ => return None,
         })
@@ -96,6 +99,10 @@ pub mod datagram {
 pub mod feature {
     /// Input as datagrams ([`super::datagram::INPUT`]) instead of on the input stream.
     pub const INPUT_DATAGRAMS: u8 = 1;
+    /// The window manager through the server ([`super::Msg::NiriRequest`], the events on
+    /// [`super::StreamKind::WindowManager`]), not over ssh. The server offers it only when
+    /// it finds its compositor's niri socket.
+    pub const WINDOW_MANAGER: u8 = 2;
 }
 
 /// Fragment flags.
@@ -490,6 +497,13 @@ pub enum Msg {
     Error {
         message: String,
     },
+    /// Control, client to server: one request to niri's IPC, its JSON (`"Version"`,
+    /// `{"Action":{...}}`); the server allows only some (docs/protocol.md).
+    NiriRequest(String),
+    /// Control, server to client: niri's answer to the oldest request not yet answered.
+    NiriReply(String),
+    /// On the window-manager stream: one line of niri's event stream.
+    NiriEvent(String),
 
     // Input, client to server. Coordinates are desktop pixels.
     PointerMotion {
@@ -545,18 +559,21 @@ impl Msg {
             Msg::KeyframeRequest { .. } => 3,
             Msg::Config { .. } => 4,
             Msg::ClientStats(_) => 5,
-            // 6..=31 reserved for control from the client (6: Viewport, phase 4).
+            // 6..=31 control from the client (6 reserved: Viewport, phase 4).
+            Msg::NiriRequest(_) => 7,
             Msg::Welcome { .. } => 32,
             Msg::Pong { .. } => 33,
             Msg::StreamStart { .. } => 34,
             Msg::ServerStats(_) => 35,
             Msg::Error { .. } => 36,
+            Msg::NiriReply(_) => 37,
             Msg::PointerMotion { .. } => 64,
             Msg::Button { .. } => 65,
             Msg::Scroll { .. } => 66,
             Msg::Key { .. } => 67,
             Msg::CursorShape { .. } => 96,
             Msg::CursorPosition { .. } => 97,
+            Msg::NiriEvent(_) => 98,
         }
     }
 
@@ -637,6 +654,10 @@ impl Msg {
                 }
             }
             Msg::Error { message } => put_str(&mut w, message),
+            // JSON to the end of the message: an event can be larger than a u16-sized string.
+            Msg::NiriRequest(j) | Msg::NiriReply(j) | Msg::NiriEvent(j) => {
+                w.extend_from_slice(j.as_bytes())
+            }
             Msg::PointerMotion { x, y } => {
                 put32(&mut w, x.to_bits());
                 put32(&mut w, y.to_bits());
@@ -750,6 +771,9 @@ impl Msg {
                 rate_kbps: r.u32()?,
             }),
             36 => Msg::Error { message: r.str()? },
+            7 => Msg::NiriRequest(r.rest()),
+            37 => Msg::NiriReply(r.rest()),
+            98 => Msg::NiriEvent(r.rest()),
             64 => Msg::PointerMotion {
                 x: f32::from_bits(r.u32()?),
                 y: f32::from_bits(r.u32()?),
@@ -909,6 +933,11 @@ impl<'a> Reader<'a> {
     }
     fn u64(&mut self) -> Result<u64, Error> {
         Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn rest(&mut self) -> String {
+        let s = String::from_utf8_lossy(self.0).into_owned();
+        self.0 = &[];
+        s
     }
     fn str(&mut self) -> Result<String, Error> {
         let n = self.u16()? as usize;
@@ -1075,6 +1104,9 @@ mod tests {
             y: 2.0,
             serial: 0,
         });
+        roundtrip(Msg::NiriRequest(r#"{"Action":{"CenterColumn":{}}}"#.into()));
+        roundtrip(Msg::NiriReply(r#"{"Ok":"Handled"}"#.into()));
+        roundtrip(Msg::NiriEvent("x".repeat(100_000)));
     }
 
     #[test]

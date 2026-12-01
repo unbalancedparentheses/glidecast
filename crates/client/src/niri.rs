@@ -1,5 +1,7 @@
-//! The niri side: what's on the desktop, from one long-lived `niri msg -j event-stream` over
-//! ssh, and actions sent back the same way. niri doesn't say where a tiled window sits on the
+//! The niri side: what's on the desktop, from niri's event stream, and actions sent back.
+//! With a glidecast server that offers it (video), both go over the QUIC connection: the
+//! server talks to niri's socket, an action is one message. Otherwise (VNC), over ssh: one
+//! long-lived `niri msg -j event-stream`, and a `niri msg action` per action. niri doesn't say where a tiled window sits on the
 //! screen (tile_pos_in_workspace_view is null for them), so to show one, glidecast focuses it
 //! and has niri centre its column: then it's in the middle, as wide as its tile.
 
@@ -224,13 +226,34 @@ impl State {
     }
 }
 
-/// The desktop's niri, over ssh.
+/// The desktop's niri, through the server or over ssh.
 pub struct Niri {
     host: String,
     /// GLIDECAST_DRY=1: actions are printed, not run (they change the desktop's state).
     dry: bool,
     stop: Arc<AtomicBool>,
     stream: Arc<Mutex<Option<Child>>>,
+    /// Requests (JSON) through the server; its events then come without `start`'s ssh.
+    remote: Option<Box<dyn Fn(String)>>,
+}
+
+/// An action as `niri msg action` takes it, as a JSON request for niri's socket (the ones
+/// glidecast sends).
+fn request(args: &[&str]) -> Option<String> {
+    use serde_json::json;
+    let action = match args {
+        ["focus-window", "--id", id] => json!({ "FocusWindow": { "id": id.parse::<u64>().ok()? } }),
+        ["center-column"] => json!({ "CenterColumn": {} }),
+        ["focus-workspace", r] => {
+            let reference = match r.parse::<u8>() {
+                Ok(i) => json!({ "Index": i }),
+                Err(_) => json!({ "Name": r }),
+            };
+            json!({ "FocusWorkspace": { "reference": reference } })
+        }
+        _ => return None,
+    };
+    Some(json!({ "Action": action }).to_string())
 }
 
 /// Quote for a POSIX shell: a workspace name may have spaces or quotes.
@@ -252,7 +275,13 @@ impl Niri {
             dry,
             stop: Arc::default(),
             stream: Arc::default(),
+            remote: None,
         }
+    }
+
+    /// Through the server: requests go to `send`; the events come from the connection.
+    pub fn through(&mut self, send: impl Fn(String) + 'static) {
+        self.remote = Some(Box::new(send));
     }
 
     fn ssh(host: &str, script: &str) -> Command {
@@ -279,6 +308,9 @@ impl Niri {
     /// Follow the event stream on a thread, `on_event` for each event, until [`Niri::stop`].
     /// Dropped (sleep, network): try again in a while.
     pub fn start(&self, on_event: impl Fn(Event) + Send + 'static) {
+        if self.remote.is_some() {
+            return; // the server sends them
+        }
         let (host, stop, slot) = (self.host.clone(), self.stop.clone(), self.stream.clone());
         thread::spawn(move || {
             while !stop.load(Ordering::Relaxed) {
@@ -316,8 +348,19 @@ impl Niri {
         }
     }
 
-    /// `niri msg action ARGS`, one after the other, in one ssh.
+    /// `niri msg action ARGS`, one after the other: through the server, or in one ssh.
     pub fn actions(&self, list: &[&[&str]]) {
+        if let Some(send) = &self.remote {
+            for a in list {
+                let Some(json) = request(a) else { continue };
+                if self.dry {
+                    eprintln!("niri (dry, not sent): {json}");
+                } else {
+                    send(json);
+                }
+            }
+            return;
+        }
         let script = list
             .iter()
             .map(|a| {
@@ -417,6 +460,26 @@ mod tests {
     fn other_events_are_skipped() {
         assert!(Event::parse(r#"{"KeyboardLayoutsChanged":{"keyboard_layouts":{}}}"#).is_none());
         assert!(Event::parse("not json").is_none());
+    }
+
+    #[test]
+    fn requests_for_the_socket() {
+        assert_eq!(
+            request(&["focus-window", "--id", "7"]).unwrap(),
+            r#"{"Action":{"FocusWindow":{"id":7}}}"#
+        );
+        assert_eq!(
+            request(&["center-column"]).unwrap(),
+            r#"{"Action":{"CenterColumn":{}}}"#
+        );
+        assert_eq!(
+            request(&["focus-workspace", "2"]).unwrap(),
+            r#"{"Action":{"FocusWorkspace":{"reference":{"Index":2}}}}"#
+        );
+        assert_eq!(
+            request(&["focus-workspace", "web"]).unwrap(),
+            r#"{"Action":{"FocusWorkspace":{"reference":{"Name":"web"}}}}"#
+        );
     }
 
     #[test]

@@ -37,6 +37,9 @@ Everything is measured against these targets:
 - [ ] Adapter interface: workspaces, windows, geometry, focus, live events, actions.
 - [ ] niri adapter over its event stream.
 - [ ] Client bar, follow-focus and zoom-to-window on top of it.
+- [x] niri through the glidecast connection (video): actions as one message to niri's socket
+      on the server (allowlisted), its events on a stream of their own; bar clicks ~155 →
+      46 ms before niri acts. ssh stays for VNC.
 
 ## Phase 3: video, first version (replaces VNC on a LAN)
 
@@ -110,7 +113,8 @@ adding up.
       acknowledged, instead of a keyframe (Zoom, NVIDIA's reference-frame invalidation).
 - [ ] Temporal layers (SVC): frames can be dropped under pressure without breaking the ones
       after them.
-- [ ] State, not a stream (mosh's SSP): after a loss, send the newest picture, never a stale one.
+- [ ] State, not a stream (mosh's SSP): after a loss, send the newest picture, never a stale one. Done
+      for a link that falls behind: capture skips to the newest picture (logged).
 - [ ] Degrade overview first, then viewport fps, then resolution.
 - [ ] Survive Wi-Fi changes and sleep (QUIC connection migration).
 

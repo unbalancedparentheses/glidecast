@@ -275,3 +275,30 @@ The client's part fell from 7.8 to 3.6 ms; key to screen moved by about that (th
 network hiccup). Presented to on screen: 33 ms for the VNC run without the display link
 against 5.6 ms with it hints at what the link is for, but with five or six samples each (the
 window was mostly covered) that is a hint, not a measurement.
+
+## niri through the server, and skipping a backlog (2026-12-01)
+
+Bar clicks (focus a workspace, a window) went over ssh: `ssh desktop sh -c 'niri msg action
+…'` through a ControlMaster, one remote command per click. Now they are a `NiriRequest`
+on the QUIC connection, sent to niri's socket by the server (docs/protocol.md). Measured
+from the Mac with a read-only request (`Version`: what a click costs before niri acts on
+it), against a view-only server of my own on the live session, both at the same time and
+under the same video load, ~36 ms round trip (Tailscale direct, phone hotspot):
+
+| | ssh (`niri msg version` through the client's ssh mux) | through the server (`glidecast-probe`, `GLIDECAST_PROBE_NIRI`) |
+|---|---|---|
+| p50 | ~155 ms (140–290, 12 runs) | **46 ms** (36–60, 30 requests) |
+
+Click to photon is that plus the same video path either way (niri switching, capture,
+encode, network, decode: one frame), so ~110 ms less per click. (Measured alone, with the
+link quiet, ssh took 150–170 ms; through the server, while a keyframe was on its way,
+requests waited behind it: p50 120 ms, min 50.) niri's event stream comes the same way, on
+a stream of its own, instead of a long-lived ssh.
+
+While niri animates a switch, every frame changes the whole screen. When the link can't
+keep up, the server holds capture back; before, the copy it then encoded was the one the
+compositor had filled while it waited, the oldest picture. Now, held back by two frame
+intervals or more, the server drops that copy and asks for the screen as it is (a copy
+without damage, which also catches an animation that ended meanwhile), and logs it. Tested
+at 3840×2160 with pacing capped at 1 Mbit/s: `the link is behind (725 ms held back):
+skipping to the newest picture`.

@@ -75,5 +75,5 @@ GLIDECAST_LOSS=$LOSS GLIDECAST_FINGERPRINT=$fp GLIDECAST_PROBE_KEYS=$N GLIDECAST
   "$dir/probe/bin/glidecast-probe" 127.0.0.1:7422 280 2> probe.log | grep '^probe keys'
 echo "keyframes: $(grep -c '^probe: keyframe' probe.log) $(grep '^probe: keyframe' probe.log | tr '\n' ' ')"
 grep -E 'encode_us' probe.log | tail -2 || true
-grep -E 'input as|lost \(beyond' probe.log server.log || true
+grep -E 'input as|lost \(beyond|skipping' probe.log server.log || true
 REMOTE

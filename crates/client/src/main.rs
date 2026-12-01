@@ -96,6 +96,8 @@ fn main() {
     let event_loop = builder.build().expect("an event loop");
     let proxy = event_loop.create_proxy();
 
+    // niri through the video server, when it offers that.
+    let mut niri_via = None;
     let (remote, stats, desk) = match server {
         Some(addr) => {
             let addr = if addr
@@ -108,14 +110,23 @@ fn main() {
                 format!("{addr}:{DEFAULT_PORT}")
             };
             let (wake, closed) = (proxy.clone(), proxy.clone());
+            let niri_events = std::sync::Mutex::new(proxy.clone());
             let c = video::connect(
                 &addr,
                 fingerprint,
                 dry,
                 move || drop(wake.send_event(UserEvent::Picture)),
+                move |line| {
+                    if let Some(ev) = niri::Event::parse(&line) {
+                        let _ = niri_events.lock().unwrap().send_event(UserEvent::Niri(ev));
+                    }
+                },
                 move |why| drop(closed.send_event(UserEvent::Closed(why))),
             )
             .unwrap_or_else(|e| fail(e));
+            if c.wm {
+                niri_via = Some(c.sender.clone());
+            }
             let remote = Remote::Video {
                 sender: c.sender,
                 slot: c.slot,
@@ -136,6 +147,9 @@ fn main() {
     };
 
     let mut app = app::App::new(proxy, remote, stats, desk, host, dry, bench.map(Bench::new));
+    if let Some(sender) = niri_via {
+        app.niri_through(move |json| sender.niri(json));
+    }
     if let Err(e) = event_loop.run_app(&mut app) {
         fail(e);
     }

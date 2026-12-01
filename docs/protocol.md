@@ -38,16 +38,19 @@ private network (Tailscale) as well; the protocol does not rely on that.
 | Control: hello, config, pings, stats | bidirectional stream, kind 1 | both | client, first |
 | Input: pointer, buttons, scroll, keys | unidirectional stream, kind 2 | client → server | client |
 | Input, as datagrams (if agreed) | datagrams, kind 2 | client → server | — |
+| niri's events (if agreed) | unidirectional stream, kind 6 | server → client | server |
 | Cursor: shape, position | unidirectional stream, kind 3 | server → client | server |
 | Video | datagrams, kind 0 | server → client | — |
 | Video, reliably (keyframes) | one unidirectional stream per frame, kind 7 | server → client | server |
 
 Each stream begins with one byte, its kind. Reserved kinds: 4 viewport updates (phase 4),
-5 lossless tiles (phase 5), 6 window-manager events (phase 2/7). Reserved datagram kind:
+5 lossless tiles (phase 5). Reserved datagram kind:
 1 FEC parity (phase 6).
 
 Features are agreed in the handshake: `Hello.features` is what the client can do,
-`Welcome.features` what the server will do of it. Bit 1: input as datagrams.
+`Welcome.features` what the server will do of it. Bit 1: input as datagrams. Bit 2: niri
+through the server (below); the server sets it only if it finds niri's socket for the
+compositor it captures.
 
 ### Session
 
@@ -75,18 +78,21 @@ addition can append fields); an unknown type is an error. Messages are at most 1
 | 3 | KeyframeRequest | u8 loss (1: something was lost, so slow down; 0: nothing decodable yet) | c → s |
 | 4 | Config | u32 bitrate_kbps, u16 max_fps (0 = unchanged) | c → s |
 | 5 | ClientStats | u32 frames, u32 lost, u32 latency_us (median), u32 decode_us | c → s |
+| 7 | NiriRequest | JSON, to the end of the message (a request for niri's IPC socket) | c → s |
 | 6–31 | reserved (6: Viewport, phase 4) | | c → s |
 | 32 | Welcome | u16 version, u32 width, u32 height, str name, u8 features (those of Hello's it uses; absent is 0) | s → c |
 | 33 | Pong | u64 client_us (echoed), u64 server_us | s → c |
 | 34 | StreamStart | u16 stream, u8 codec, u32 width, u32 height, u32 source x, y, w, h | s → c |
 | 35 | ServerStats | u32 frames, u32 bytes, u32 capture_us, u32 encode_us, u32 keyframes, u32 rate_kbps (pacing) | s → c |
 | 36 | Error | str message (the connection closes after it) | s → c |
+| 37 | NiriReply | JSON, to the end: niri's answer to the oldest unanswered NiriRequest | s → c |
 | 64 | PointerMotion | f32 x, f32 y (desktop pixels) | input |
 | 65 | Button | u32 evdev code (0x110 left, 0x111 right, 0x112 middle), u8 down | input |
 | 66 | Scroll | u8 axis (0 vertical, 1 horizontal), f32 value (≈ pixels, + is down/right), i32 discrete (wheel clicks, 0 for a trackpad) | input |
 | 67 | Key | u32 X keysym, u32 evdev code (0 if unknown), u8 down | input |
 | 96 | CursorShape | u32 serial, u16 hot_x, hot_y, width, height, RGBA premultiplied | cursor |
 | 97 | CursorPosition | f32 x, f32 y, u32 serial (0: hidden) | cursor |
+| 98 | NiriEvent | JSON, to the end: one line of niri's event stream | window manager (kind 6) |
 
 Keys go by keysym, as in VNC: the client sends what was typed and the server finds a key
 producing it on its own keymap, so the two layouts don't have to match. Coordinates are in
@@ -132,6 +138,27 @@ Frames are damage-driven: the server sends one only when the screen changed, at 
 when the client asks: `KeyframeRequest` is on the reliable control stream, and a client with
 nothing decodable asks again every couple of seconds. (`--gop N` on the server adds a
 keyframe every N frames as well; each is a whole picture, so the default is none.)
+
+## niri through the server
+
+A bar click used to be `ssh desktop niri msg action …`: a remote command through the ssh
+multiplexer, ~150 ms at a 36–75 ms round trip before niri acted. When both sides set feature
+bit 2, the server speaks niri's IPC socket itself (JSON lines, no process) and:
+
+- answers each `NiriRequest` with a `NiriReply` on the control stream, in order. Requests
+  are what niri's socket takes (`"Version"`, `{"Action":{"FocusWindow":{"id":7}}}`), and
+  only some: the read-only queries (`Version`, `Outputs`, `Workspaces`, `Windows`,
+  `FocusedOutput`, `FocusedWindow`) and actions that move the focus or the view
+  (`FocusWindow`, `FocusWorkspace`, `FocusWorkspaceUp`/`Down`, `FocusColumnLeft`/`Right`,
+  `CenterColumn`, `CenterWindow`). Anything else, and any action from a `--view-only`
+  server, is answered `{"Err":"not allowed by glidecast-server"}` without reaching niri.
+- opens a window-manager stream (kind 6) and sends niri's event stream on it, a
+  `NiriEvent` per line, from the full state niri starts with.
+
+The socket is `$NIRI_SOCKET` or `$XDG_RUNTIME_DIR/niri.$WAYLAND_DISPLAY.*.sock`, and only one
+named after the `WAYLAND_DISPLAY` the server captures: a server on another compositor
+(a test sway) never reaches the niri of the session next to it. Without the feature (VNC,
+an older server, `GLIDECAST_NIRI_SSH=1`) the client goes over ssh as before.
 
 ## Input datagrams
 

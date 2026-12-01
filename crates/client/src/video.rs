@@ -87,6 +87,11 @@ impl Sender {
         *last = (x, y, buttons);
     }
 
+    /// A request to niri (JSON), through the server.
+    pub fn niri(&self, json: String) {
+        let _ = self.tx.send(Msg::NiriRequest(json));
+    }
+
     pub fn key(&self, keysym: u32, down: bool) {
         if self.dry {
             eprintln!("key {keysym:x} {}", if down { "down" } else { "up" });
@@ -107,6 +112,8 @@ pub struct Connection {
     pub slot: Slot,
     pub stats: Arc<Mutex<Stats>>,
     pub clock: Arc<Mutex<ClockSync>>,
+    /// niri goes through the server (its events come to `on_niri`), not over ssh.
+    pub wm: bool,
 }
 
 /// Connect to the server at `addr` (host:port), trusting `fingerprint` or what
@@ -117,6 +124,7 @@ pub fn connect(
     fingerprint: Option<String>,
     dry: bool,
     wake: impl Fn() + Send + 'static,
+    on_niri: impl Fn(String) + Send + Sync + 'static,
     closed: impl FnOnce(String) + Send + 'static,
 ) -> Result<Connection, String> {
     let dir = net::config_dir();
@@ -150,11 +158,11 @@ pub fn connect(
                 .enable_all()
                 .build()
                 .unwrap();
-            let why = rt.block_on(net_side.run(in_rx, ready_tx, Box::new(wake)));
+            let why = rt.block_on(net_side.run(in_rx, ready_tx, Box::new(wake), Arc::new(on_niri)));
             closed(why);
         })
         .unwrap();
-    let (width, height) = ready_rx
+    let (width, height, wm) = ready_rx
         .recv()
         .map_err(|_| "the connection ended before it started".to_string())?
         .map_err(|e| {
@@ -188,10 +196,14 @@ pub fn connect(
         slot,
         stats,
         clock,
+        wm,
     })
 }
 
-type Ready = mpsc::Sender<Result<(usize, usize), String>>;
+/// The desktop's size, and whether niri goes through the server.
+type Ready = mpsc::Sender<Result<(usize, usize, bool), String>>;
+
+type OnNiri = Arc<dyn Fn(String) + Send + Sync>;
 
 struct Net {
     addr: String,
@@ -222,6 +234,7 @@ impl Net {
         mut input: UnboundedReceiver<Msg>,
         ready: Ready,
         wake: Box<dyn Fn() + Send>,
+        on_niri: OnNiri,
     ) -> String {
         let conn = match self.connect().await {
             Ok(c) => c,
@@ -230,7 +243,7 @@ impl Net {
                 return e;
             }
         };
-        match self.session(&conn, &mut input, &ready, wake).await {
+        match self.session(&conn, &mut input, &ready, wake, on_niri).await {
             Ok(()) => "the server closed the connection".into(),
             Err(e) => {
                 let e = conn.close_reason().map_or(e, |r| closed_why(&r));
@@ -286,17 +299,21 @@ impl Net {
         input: &mut UnboundedReceiver<Msg>,
         ready: &Ready,
         wake: Box<dyn Fn() + Send>,
+        on_niri: OnNiri,
     ) -> Result<(), String> {
         let (mut send, mut recv) = conn.open_bi().await.map_err(s)?;
         send.write_all(&[StreamKind::Control as u8])
             .await
             .map_err(s)?;
         // Input as datagrams unless GLIDECAST_INPUT_STREAM=1 (to compare).
-        let features = if std::env::var_os("GLIDECAST_INPUT_STREAM").is_some() {
-            0
-        } else {
-            feature::INPUT_DATAGRAMS
-        };
+        // niri through the server unless GLIDECAST_NIRI_SSH=1 (to compare).
+        let mut features = feature::INPUT_DATAGRAMS | feature::WINDOW_MANAGER;
+        if std::env::var_os("GLIDECAST_INPUT_STREAM").is_some() {
+            features &= !feature::INPUT_DATAGRAMS;
+        }
+        if std::env::var_os("GLIDECAST_NIRI_SSH").is_some() {
+            features &= !feature::WINDOW_MANAGER;
+        }
         let hello = Msg::Hello {
             version: wire::VERSION,
             codecs: decode::codecs(),
@@ -310,7 +327,7 @@ impl Net {
             .await
             .map_err(s)?;
 
-        let (mut width, mut height, mut codec, mut datagrams) = (0, 0, 0, false);
+        let (mut width, mut height, mut codec, mut datagrams, mut wm) = (0, 0, 0, false, false);
         while codec == 0 {
             match net::read_msg(&mut recv).await.map_err(s)? {
                 Some(Msg::Welcome {
@@ -321,6 +338,7 @@ impl Net {
                 }) => {
                     (width, height) = (w, h);
                     datagrams = f & features & feature::INPUT_DATAGRAMS != 0;
+                    wm = f & features & feature::WINDOW_MANAGER != 0;
                 }
                 Some(Msg::StreamStart { codec: c, .. }) => codec = c,
                 Some(Msg::Error { message }) => return Err(message),
@@ -328,7 +346,7 @@ impl Net {
                 None => return Err("the server ended the session".into()),
             }
         }
-        let _ = ready.send(Ok((width as usize, height as usize)));
+        let _ = ready.send(Ok((width as usize, height as usize, wm)));
 
         // Decoding on its own thread: frames in, pictures to the slot.
         let (frames_tx, frames_rx) = mpsc::channel::<(wire::Frame, u64)>();
@@ -391,8 +409,7 @@ impl Net {
                 },
                 uni = conn.accept_uni() => {
                     let r = uni.map_err(|e| closed_why(&e))?;
-                    let tx = whole_tx.clone();
-                    tokio::spawn(read_frame(r, tx));
+                    tokio::spawn(read_uni(r, whole_tx.clone(), on_niri.clone()));
                 }
                 m = net::read_msg(&mut recv) => match m.map_err(s)? {
                     Some(Msg::Pong { client_us, server_us }) => {
@@ -406,6 +423,10 @@ impl Net {
                     None => return Ok(()),
                 },
                 Some(m) = input.recv() => {
+                    if matches!(m, Msg::NiriRequest(_)) {
+                        net::write_msg(&mut send, &m).await.map_err(s)?;
+                        continue;
+                    }
                     let max = conn.max_datagram_size().filter(|_| datagrams);
                     let Some(max) = max else {
                         net::write_msg(&mut input_stream, &m).await.map_err(s)?;
@@ -490,15 +511,33 @@ enum Reliable {
     Frame(wire::Frame),
 }
 
-/// One reliable frame stream: its header (so the frame counts as coming), then the frame.
-async fn read_frame(mut r: quinn::RecvStream, tx: UnboundedSender<Reliable>) {
-    let mut start = [0; 1 + wire::Fragment::LEN];
-    if r.read_exact(&mut start).await.is_err()
-        || StreamKind::from_u8(start[0]) != Some(StreamKind::Frame)
-    {
+/// A stream from the server: a reliable frame, or niri's events.
+async fn read_uni(mut r: quinn::RecvStream, tx: UnboundedSender<Reliable>, on_niri: OnNiri) {
+    let mut kind = [0];
+    if r.read_exact(&mut kind).await.is_err() {
         return;
     }
-    let Ok((head, _)) = wire::Fragment::read(&start[1..]) else {
+    match StreamKind::from_u8(kind[0]) {
+        Some(StreamKind::Frame) => read_frame(r, tx).await,
+        Some(StreamKind::WindowManager) => {
+            while let Ok(Some(m)) = net::read_msg(&mut r).await {
+                if let Msg::NiriEvent(line) = m {
+                    on_niri(line);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// One reliable frame stream (its kind byte read): its header (so the frame counts as
+/// coming), then the frame.
+async fn read_frame(mut r: quinn::RecvStream, tx: UnboundedSender<Reliable>) {
+    let mut start = [0; wire::Fragment::LEN];
+    if r.read_exact(&mut start).await.is_err() {
+        return;
+    }
+    let Ok((head, _)) = wire::Fragment::read(&start) else {
         return;
     };
     let _ = tx.send(Reliable::Coming(head.frame));

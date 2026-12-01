@@ -339,8 +339,16 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
             .unwrap()
     };
     let (width, height, output) = ready_rx.await.map_err(|_| "capture failed to start")??;
-    // Input datagrams if the client offers them.
-    let features = features & wire::feature::INPUT_DATAGRAMS;
+    // Input datagrams if the client offers them; niri through us if it asks and we find it.
+    let niri = (features & wire::feature::WINDOW_MANAGER != 0)
+        .then(crate::wm::socket)
+        .flatten();
+    let features = features & wire::feature::INPUT_DATAGRAMS
+        | if niri.is_some() {
+            wire::feature::WINDOW_MANAGER
+        } else {
+            0
+        };
     let welcome = Msg::Welcome {
         version: wire::VERSION,
         width,
@@ -423,6 +431,17 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         (stream, datagrams)
     };
 
+    // niri's events to the client, and its requests to niri.
+    let niri_events = niri.clone().map(|path| {
+        let conn = conn.clone();
+        tokio::spawn(async move {
+            if let Err(e) = crate::wm::events(path, conn).await {
+                eprintln!("glidecast-server: niri events: {e}");
+            }
+        })
+    });
+    let mut niri_requests = niri.map(crate::wm::Requests::new);
+
     // Control: pings, keyframe requests, config, stats both ways.
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     let result = loop {
@@ -443,6 +462,16 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                 Ok(Some(Msg::Config { bitrate_kbps, .. })) => {
                     if bitrate_kbps > 0 {
                         shared.bitrate.store(bitrate_kbps, Ordering::Relaxed);
+                    }
+                }
+                Ok(Some(Msg::NiriRequest(json))) => {
+                    let reply = match &mut niri_requests {
+                        Some(n) if crate::wm::allowed(&json, config.view_only) => n.ask(&json).await,
+                        Some(_) => crate::wm::error("not allowed by glidecast-server"),
+                        None => crate::wm::error("no niri here"),
+                    };
+                    if let Err(e) = net::write_msg(&mut send, &Msg::NiriReply(reply)).await {
+                        break Err(e.to_string());
                     }
                 }
                 Ok(Some(Msg::ClientStats(s))) => {
@@ -469,6 +498,9 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
     };
     shared.stop.store(true, Ordering::Relaxed);
     input.abort();
+    if let Some(t) = niri_events {
+        t.abort();
+    }
     input_datagrams.abort();
     let _ = tokio::task::spawn_blocking(move || video.join()).await;
     let mut cur = current.lock().unwrap();
@@ -531,6 +563,9 @@ fn video(
     let unacked = Arc::new(AtomicU64::new(0));
     const UNACKED_MAX: u64 = 256 << 10;
     let mut key_settle = Duration::ZERO;
+    // Times capture skipped to the newest picture because the link was behind.
+    let mut skipped = 0u64;
+    let mut last_skip_log = Instant::now() - Duration::from_secs(60);
     while !stop() {
         if shared.loss.swap(false, Ordering::Relaxed) {
             pacer.loss();
@@ -544,6 +579,30 @@ fn video(
             && !stop()
         {
             thread::sleep(Duration::from_millis(1));
+        }
+        // Held back for a frame or more: what the compositor copied meanwhile is old (the start
+        // of an animation that has moved on, say). State, not a stream: skip to the screen as
+        // it is now rather than send the queue's oldest picture.
+        let behind = held.elapsed();
+        let skip = behind > interval * 2 && !stop();
+        let did = match skip.then(|| cap.skip_to_now(&stop)) {
+            Some(Ok(did)) => did,
+            None => false,
+            Some(Err(e)) => {
+                eprintln!("glidecast-server: capture: {e}");
+                conn.close(2u32.into(), format!("capture: {e}").as_bytes());
+                break;
+            }
+        };
+        if did {
+            skipped += 1;
+            if last_skip_log.elapsed() > Duration::from_secs(5) {
+                eprintln!(
+                    "glidecast-server: the link is behind ({} ms held back): skipping to the newest picture ({skipped} times so far)",
+                    behind.as_millis()
+                );
+                last_skip_log = Instant::now();
+            }
         }
         // At most max_fps: wait out the rest of this frame's slot.
         let wait = interval.saturating_sub(last.elapsed());
