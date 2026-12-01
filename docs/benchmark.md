@@ -260,3 +260,18 @@ counted in key to screen), the decoder's wake-up after a pause (~2 ms of the 3.3
 encode (~2 ms at 1080p, ~4.5 ms at 5120×1440, until phase 4 encodes only the viewport).
 These numbers were taken on a relayed path (40–110 ms round trips), so key to screen itself
 could not show the gain; it should be measured again on the direct path or the home LAN.
+
+At the end the path went direct again (Tailscale, ~45 ms round trip, still the phone
+hotspot), and one before/after pair was run on it, 30 keys of typing each: before is the old
+server (0911bf7) with the ffmpeg decoder and no display link, after is everything above.
+
+| | VNC (before) | video before | video after |
+|---|---|---|---|
+| key to screen p50 / p95 | 51.0 / 59.2 ms | 58.8 / 66.6 ms | 56.3 / 112.1 ms |
+| client: arrived to decoded, decoded to presented | | 5.9, 1.9 ms | **2.9, 0.7 ms** |
+| presented to on screen p50 (samples) | 33.3 ms (6) | | 5.6 ms (5) |
+
+The client's part fell from 7.8 to 3.6 ms; key to screen moved by about that (the p95 is one
+network hiccup). Presented to on screen: 33 ms for the VNC run without the display link
+against 5.6 ms with it hints at what the link is for, but with five or six samples each (the
+window was mostly covered) that is a hint, not a measurement.

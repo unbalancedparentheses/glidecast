@@ -63,6 +63,8 @@ const ANIMATION: Duration = Duration::from_millis(220);
 /// After the double tap's click: by then niri has focused the window and said so.
 const FOCUS_SETTLE: Duration = Duration::from_millis(300);
 const TITLE: &str = concat!("glidecast ", env!("GLIDECAST_VERSION"));
+/// `--bench`'s window, so nobody takes it for their viewer.
+const BENCH_TITLE: &str = "glidecast BENCHMARK — test desktop, closes itself";
 
 struct Animation {
     from: View,
@@ -261,6 +263,7 @@ impl App {
         bench: Option<Bench>,
     ) -> Self {
         let desk = Size::new(desk.0 as f64, desk.1 as f64);
+        let title = if bench.is_some() { BENCH_TITLE } else { TITLE };
         App {
             proxy,
             remote,
@@ -286,7 +289,7 @@ impl App {
             keys_down: HashMap::new(),
             mods: ModifiersState::empty(),
             wheel: (0.0, 0.0),
-            title: TITLE.into(),
+            title: title.into(),
             #[cfg(target_os = "macos")]
             refresh: None,
         }
@@ -474,7 +477,12 @@ impl App {
         } else {
             None
         };
-        let title = tip.map_or_else(|| TITLE.to_string(), |t| format!("{TITLE} — {t}"));
+        let base = if self.bench.is_some() {
+            BENCH_TITLE
+        } else {
+            TITLE
+        };
+        let title = tip.map_or_else(|| base.to_string(), |t| format!("{base} — {t}"));
         if title != self.title
             && let Some(w) = &self.window
         {
@@ -801,7 +809,13 @@ impl App {
         let w = area.w - 40.0;
         let h = (area.h - 40.0).min(w * self.vp.desk.h / self.vp.desk.w + bar::HEIGHT);
         let attrs = Window::default_attributes()
-            .with_title(TITLE)
+            .with_title(if self.bench.is_some() {
+                BENCH_TITLE
+            } else {
+                TITLE
+            })
+            // A benchmark doesn't take the focus from whatever the user is doing.
+            .with_active(self.bench.is_none())
             .with_inner_size(LogicalSize::new(w, h))
             .with_position(LogicalPosition::new(area.x + 20.0, area.y + 20.0));
         let window = Arc::new(event_loop.create_window(attrs).expect("a window"));
