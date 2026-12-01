@@ -20,7 +20,9 @@
       packages = forAll (
         pkgs:
         rec {
-          client = pkgs.callPackage ./nix/client.nix { };
+          client = pkgs.callPackage ./nix/client.nix {
+            rev = self.shortRev or self.dirtyShortRev or null;
+          };
           default = client;
         }
         // nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {

@@ -12,6 +12,8 @@
   vulkan-loader,
   wayland,
   xorg,
+  # The commit built, for `glidecast --version` and the window title (the source has no .git).
+  rev ? null,
 }:
 
 let
@@ -38,6 +40,7 @@ rustPlatform.buildRustPackage {
     ];
   };
   cargoLock.lockFile = ../Cargo.lock;
+  env = lib.optionalAttrs (rev != null) { GLIDECAST_REV = rev; };
 
   # Video decoding: ffmpeg (VideoToolbox on macOS, VAAPI on Linux), bound by bindgen.
   nativeBuildInputs = [

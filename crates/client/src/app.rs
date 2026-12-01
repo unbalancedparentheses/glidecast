@@ -62,7 +62,7 @@ enum Mode {
 const ANIMATION: Duration = Duration::from_millis(220);
 /// After the double tap's click: by then niri has focused the window and said so.
 const FOCUS_SETTLE: Duration = Duration::from_millis(300);
-const TITLE: &str = "glidecast";
+const TITLE: &str = concat!("glidecast ", env!("GLIDECAST_VERSION"));
 
 struct Animation {
     from: View,

@@ -5,6 +5,7 @@
 //!   glidecast [--port 5901] [--host desktop]
 //!   glidecast --video HOST[:PORT] [--fingerprint HEX] [--host desktop]
 //!   glidecast --fingerprint-self
+//!   glidecast --version      the version and the commit it was built from (also in the title)
 //!     --port         the local end of the tunnel to wayvnc
 //!     --video        a glidecast server (UDP port 7420 unless given)
 //!     --fingerprint  the server's certificate fingerprint; without it, the one remembered in
@@ -37,7 +38,7 @@ use crate::app::{Bench, Remote, UserEvent};
 use crate::stats::Stats;
 
 const USAGE: &str = "usage: glidecast [--port N | --video HOST[:PORT] [--fingerprint HEX]] \
-[--host SSH-NAME] [--bench N]\n       glidecast --fingerprint-self";
+[--host SSH-NAME] [--bench N]\n       glidecast --fingerprint-self\n       glidecast --version";
 
 fn main() {
     let mut port: u16 = 5901;
@@ -47,6 +48,10 @@ fn main() {
     let mut bench = None;
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
+        if a == "--version" || a == "-V" {
+            println!("glidecast {}", env!("GLIDECAST_VERSION"));
+            return;
+        }
         if a == "--fingerprint-self" {
             let dir = glidecast_net::config_dir();
             match glidecast_net::Identity::load_or_create(&dir, "client") {
