@@ -114,6 +114,12 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         .and_then(|n| n.parse().ok())
         .unwrap_or(0);
     let niri_bench = niri_left > 0;
+    // GLIDECAST_PROBE_KEYFRAMES=SECS: ask for a keyframe that often (to time their delivery).
+    let keyframe_every = std::env::var("GLIDECAST_PROBE_KEYFRAMES")
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+        .map(Duration::from_secs);
+    let mut keyframe_asked = Instant::now();
     let mut niri_sent: Option<Instant> = None;
     let mut niri_ms: Vec<f64> = vec![];
     let inputs = Arc::new(std::sync::Mutex::new(wire::InputSender::default()));
@@ -149,7 +155,13 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                     bytes += f.data.len() as u64;
                     keys += f.head.keyframe() as u64;
                     if f.head.keyframe() {
-                        eprintln!("probe: keyframe {} bytes", f.data.len());
+                        let late = clock.offset().map(|off| {
+                            (now_us(start) as i64 + off - f.head.capture_us as i64) / 1000
+                        });
+                        eprintln!(
+                            "probe: keyframe {} bytes, capture to received {late:?} ms",
+                            f.data.len()
+                        );
                     }
                     if let Some(b) = &mut bench
                         && !f.head.refine()
@@ -193,6 +205,13 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                 }
                 if bench.as_ref().is_some_and(KeyBench::done) {
                     break;
+                }
+                if let Some(every) = keyframe_every
+                    && keyframe_asked.elapsed() > every
+                {
+                    keyframe_asked = Instant::now();
+                    let m = Msg::KeyframeRequest { loss: false };
+                    net::write_msg(&mut send, &m).await.map_err(|e| e.to_string())?;
                 }
                 if niri_left > 0 && niri_sent.is_none() && first.is_some() {
                     niri_left -= 1;

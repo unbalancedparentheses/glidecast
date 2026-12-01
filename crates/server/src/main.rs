@@ -17,7 +17,8 @@
 //!   --gop N              frames between unrequested keyframes (default 0: none, only when
 //!                        a client asks)
 //!   --rate MBPS          pacing to start at (default 10; it adapts to losses)
-//!   --max-rate MBPS      the most it paces up to (default 200)
+//!   --max-rate MBPS      the most it paces up to (default 100); the encoder's bitrate
+//!                        follows the pacing (60% of it), from --bitrate up
 //!   --refine N           re-encode a still picture N times to sharpen it (default 3)
 //!   --reliable WHICH     frames sent on reliable streams: none, keyframes (default), all
 //!   --shm                capture to shared memory instead of dmabufs

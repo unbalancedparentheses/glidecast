@@ -76,7 +76,7 @@ fn parse() -> Config {
         keymap: ("us".into(), String::new()),
         view_only: false,
         rate: 10_000_000,
-        max_rate: 200_000_000,
+        max_rate: 100_000_000,
         refine: 3,
         reliable: Reliable::Keyframes,
     };
@@ -238,15 +238,17 @@ struct Accum {
     capture_us: u64,
     encode_us: u64,
     rate: u64,
+    target: u64,
 }
 
 impl Accum {
     fn take(&mut self) -> ServerStats {
-        let rate = self.rate;
+        let (rate, target) = (self.rate, self.target);
         let a = std::mem::replace(
             self,
             Accum {
                 rate,
+                target,
                 ..Default::default()
             },
         );
@@ -258,6 +260,7 @@ impl Accum {
             encode_us: (a.encode_us / n) as u32,
             keyframes: a.keyframes,
             rate_kbps: (a.rate / 1000) as u32,
+            target_kbps: (a.target / 1000) as u32,
         }
     }
 }
@@ -624,6 +627,8 @@ fn video(
     let mut encoded_at = Instant::now();
     let mut id: u32 = 0;
     let mut bitrate = config.settings.bitrate_kbps;
+    // What the encoder runs at now (follows the link, see below).
+    let mut encoding = bitrate;
     let mut refine = 0;
     let mut max = 1200;
     let mut key_sent: Option<Instant> = None;
@@ -719,7 +724,27 @@ fn video(
         let b = shared.bitrate.load(Ordering::Relaxed);
         if b != bitrate {
             bitrate = b;
+            encoding = b;
             enc.set_bitrate(b);
+        }
+        // The bitrate follows what the link carries (the pacer's estimate), from --bitrate up
+        // to --max-rate, unless the client chose one. The encoder takes a new bitrate only by
+        // starting again, with a keyframe, so it changes when the screen has gone still: the
+        // keyframe is then also the sharper picture of what is on it.
+        let client_chose = bitrate != config.settings.bitrate_kbps;
+        if refining && config.settings.bitrate_kbps > 0 && !client_chose {
+            let max = (config.max_rate / 1000) as u32;
+            let want = ((pacer.target() / 1000) as u32).clamp(config.settings.bitrate_kbps, max);
+            if want.abs_diff(encoding) > encoding / 4 {
+                eprintln!(
+                    "glidecast-server: encoding at {:.1} Mbit/s (was {:.1}; pacing at {:.1})",
+                    f64::from(want) / 1000.0,
+                    f64::from(encoding) / 1000.0,
+                    pacer.rate() as f64 / 1e6
+                );
+                encoding = want;
+                enc.set_bitrate(want);
+            }
         }
         // A keyframe asked for while the last one is still on its way would only queue up
         // behind it: wait until that one has had time to arrive.
@@ -800,6 +825,7 @@ fn video(
             }
             s.encode_us += encoded - t0;
             s.rate = pacer.rate();
+            s.target = u64::from(encoding) * 1000;
         }
     }
     pacer.stop();

@@ -357,3 +357,34 @@ scrolling (a key 5 ms after each answer, 300 keys): encode 5.4–5.5 ms a frame,
 encoded frame received p50 8.5 ms (p95 9.9). At 120 fps a frame has 8.3 ms, so ~35% is
 left; one frame at a time the encoder would top out near 180 fps. (Phase 4's viewport,
 encoding only what the client shows at its size, would cut this further.)
+
+## The bitrate follows the link (2026-12-01)
+
+The encoder ran at `--bitrate` (10 Mbit/s) whatever the link, and the pacer drifted back to
+its start whenever it wasn't backlogged: 10–12 Mbit/s even on a 5 ms path. Now the pacer
+moves towards what QUIC's congestion control finds the path carries (its window over the
+round trip; keyframes on reliable streams fill that window, so it is measured), a quarter at
+most a second, up to `--max-rate` (100 Mbit/s); it is cut on loss (30%) and when the round
+trip stays over twice the path's own plus 10 ms for two seconds (15%). The encoder aims at
+60% of the pacing rate, never below `--bitrate`, unless the client set a bitrate. ffmpeg's
+VAAPI encoder takes rate control only when opened, so a new bitrate means starting it again
+with a keyframe: that happens only when the screen has gone still (in place of the
+sharpening re-encode), and only for a change of more than a quarter. The overlay shows
+"encoding at N Mbit/s" next to the pacing rate.
+
+On the live desktop, view-only, a probe on the Mac asking for a keyframe every 5 s for 60 s
+(Tailscale direct, ~5 ms):
+
+| | before (bba141e) | after |
+|---|---|---|
+| encoder bitrate | 10 Mbit/s throughout | 10 → 14.6 → 22.9 → 35.8 → 44.7 → 55.9 Mbit/s in ~25 s |
+| pacing rate | 10–12 Mbit/s | 10 → 100 Mbit/s |
+| keyframe of the whole desktop (5120×1440) | ~1.4 MB | ~3.8 MB at 56 Mbit/s |
+| keyframe capture to received | 56–80 ms, or 465–490 ms (half of them) | 50–80 ms at 1.4 MB, 120–150 ms at 3.8 MB; 240–670 ms while ramping |
+
+"Sharpness" here is bits for the same picture: at 56 Mbit/s a keyframe of the same screen
+carries 2.7× the data, and P-frames get the same headroom. The cost is the other column: a
+bigger keyframe takes longer, ~125 ms instead of ~60 at this path's speed, and while the
+bitrate climbs each step is a keyframe of its own. Measured as bits, not as pixels: a
+pixel-exact comparison of the decoded picture with the captured one comes with phase 5's
+lossless tiles, which need that readback anyway.

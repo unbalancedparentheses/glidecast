@@ -106,8 +106,11 @@ adding up.
 
 ## Phase 6: hostile networks
 
-- [ ] Delay-based rate control (GCC-style). Today: pacing with loss-driven AIMD, capture
-      held back while the link drains.
+- [ ] Delay-based rate control (GCC-style). Today: pacing towards QUIC's own estimate of
+      the path (window / RTT), cut on loss or a growing round trip; the encoder's bitrate
+      follows it (60%, from --bitrate up to 100 Mbit/s, changed when the screen is still,
+      since a VAAPI encoder restarts with a keyframe to change it); capture held back while
+      the link drains.
 - [ ] ECN / L4S: the network marks congestion before queues build (quinn and Apple support it).
 - [ ] Loss recovery by RTT, as WebRTC does: retransmit what's lost (NACK) when the round trip
       is short, FEC when it's long.

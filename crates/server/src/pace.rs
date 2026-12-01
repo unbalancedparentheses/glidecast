@@ -2,11 +2,14 @@
 //! keyframe of the whole desktop is hundreds of kilobytes; blasted at once into a link of a
 //! few tens of Mbit/s (a home upload, a phone), most of it is dropped at the first queue.
 //!
-//! The rate adapts the simple way (AIMD): down by 30% when the client reports a loss while we
-//! had a backlog (congestion we caused; a loss with nothing queued is the network's noise and
-//! changes nothing), up 10% each loss-free second the link is busy, and back towards the
-//! starting rate when it is not. It is a stopgap for real
-//! delay-based rate control (ROADMAP phase 6), enough that a keyframe arrives whole.
+//! The rate adapts: down by 30% when the client reports a loss while we had a backlog
+//! (congestion we caused; a loss with nothing queued is the network's noise and changes
+//! nothing), down 15% when the round trip stays over twice the path's own while we push (a
+//! queue building somewhere), and otherwise towards what QUIC's congestion control finds the
+//! path carries (window / round trip, which keyframes on reliable streams measure), by a
+//! quarter at most each second, between the floor and `max`.
+//! The encoder's bitrate follows it ([`Pacer::target`]), so the picture gets the link's
+//! capacity, not a fixed 10 Mbit/s. A stopgap for real delay-based control (ROADMAP phase 6).
 //!
 //! The backlog also gates capture: while more than a frame's worth is waiting, the video
 //! thread doesn't capture the next frame, so latency stays bounded and the frame rate drops
@@ -43,6 +46,8 @@ struct Control {
     since: Instant,
     sent: u64,
     busy: bool,
+    /// The last second's round trip was well over the path's own.
+    queueing: bool,
 }
 
 impl Pacer {
@@ -63,6 +68,7 @@ impl Pacer {
                 since: Instant::now(),
                 sent: 0,
                 busy: false,
+                queueing: false,
             }),
         });
         let q = p.clone();
@@ -95,6 +101,12 @@ impl Pacer {
         self.rate.load(Ordering::Relaxed)
     }
 
+    /// The bitrate the encoder should aim at: most of the paced rate, leaving room for
+    /// keyframes and bursts.
+    pub fn target(&self) -> u64 {
+        (self.rate() as f64 * 0.6) as u64
+    }
+
     /// The client lost something: slow down (once per 300 ms at most), if we were pushing.
     pub fn loss(&self) {
         let mut c = self.control.lock().unwrap();
@@ -119,8 +131,11 @@ impl Pacer {
         self.wake.notify_one();
     }
 
-    /// Once a second: speed up if the link was kept busy without loss.
-    fn adapt(&self, sent: usize) {
+    /// Once a second: towards what QUIC's congestion control finds the path carries (its
+    /// window over the round trip: the keyframes on reliable streams fill it, so it is
+    /// measured, not guessed), a quarter at most at a time; down when the round trip stays
+    /// well over the path's own (a queue building) while we push.
+    fn adapt(&self, sent: usize, path: &quinn::PathStats) {
         let mut c = self.control.lock().unwrap();
         c.sent += sent as u64;
         if self.backlog() > BURST as usize {
@@ -131,9 +146,29 @@ impl Pacer {
             return;
         }
         let r = self.rate.load(Ordering::Relaxed);
-        if c.last_cut.elapsed() > Duration::from_secs(1) && (c.busy || r < self.start) {
-            let up = (r + (r / 10).max(500_000)).min(if c.busy { self.max } else { self.start });
-            self.rate.store(up.max(r), Ordering::Relaxed);
+        let base = path.min_rtt.max(Duration::from_micros(500));
+        let queueing = path.rtt > base * 2 + Duration::from_millis(10);
+        let queued_twice = queueing && c.queueing;
+        c.queueing = queueing;
+        let carries = (path.cwnd as f64 * 8.0 / path.rtt.max(base).as_secs_f64() * 0.8) as u64;
+        if queued_twice && c.busy && c.last_cut.elapsed() > Duration::from_secs(1) {
+            c.last_cut = Instant::now();
+            let cut = ((r as f64 * 0.85) as u64).max(self.min);
+            self.rate.store(cut, Ordering::Relaxed);
+            eprintln!(
+                "glidecast-server: round trip {} ms over {} ms; pacing at {:.1} Mbit/s",
+                path.rtt.as_millis(),
+                base.as_millis(),
+                cut as f64 / 1e6
+            );
+        } else if !queueing && c.last_cut.elapsed() > Duration::from_secs(2) {
+            let to = carries.clamp(self.start.min(r), self.max);
+            let next = if to > r {
+                to.min(r + r / 4)
+            } else {
+                to.max(r - r / 10)
+            };
+            self.rate.store(next.max(self.min), Ordering::Relaxed);
         }
         c.since = Instant::now();
         c.sent = 0;
@@ -179,7 +214,7 @@ impl Pacer {
             if conn.send_datagram(d.into()).is_err() && conn.close_reason().is_some() {
                 return;
             }
-            self.adapt(n);
+            self.adapt(n, &conn.stats().path);
         }
     }
 }

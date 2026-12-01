@@ -144,11 +144,12 @@ impl Stats {
         ));
         if let Some(s) = self.server {
             out.push(format!(
-                "server: capture {:.1} ms  encode {:.1} ms  {} keyframes  paced {:.0} Mbit/s",
+                "server: capture {:.1} ms  encode {:.1} ms  {} keyframes  paced {:.0} Mbit/s  encoding at {:.0} Mbit/s",
                 f64::from(s.capture_us) / 1000.0,
                 f64::from(s.encode_us) / 1000.0,
                 s.keyframes,
-                f64::from(s.rate_kbps) / 1000.0
+                f64::from(s.rate_kbps) / 1000.0,
+                f64::from(s.target_kbps) / 1000.0
             ));
         }
         if l.lost > 0 || l.skipped > 0 {

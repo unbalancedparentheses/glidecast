@@ -430,6 +430,8 @@ pub struct ServerStats {
     pub keyframes: u32,
     /// The rate video is paced at, kbit/s.
     pub rate_kbps: u32,
+    /// The encoder's target bitrate, kbit/s (a later addition: absent is 0).
+    pub target_kbps: u32,
 }
 
 /// Statistics the client sends about once a second (the server logs them).
@@ -654,6 +656,7 @@ impl Msg {
                     s.encode_us,
                     s.keyframes,
                     s.rate_kbps,
+                    s.target_kbps,
                 ] {
                     put32(&mut w, v);
                 }
@@ -775,6 +778,7 @@ impl Msg {
                 encode_us: r.u32()?,
                 keyframes: r.u32()?,
                 rate_kbps: r.u32()?,
+                target_kbps: r.u32().unwrap_or(0),
             }),
             36 => Msg::Error { message: r.str()? },
             7 => Msg::NiriRequest(r.rest()),
@@ -1079,6 +1083,7 @@ mod tests {
             encode_us: 2500,
             keyframes: 1,
             rate_kbps: 10_000,
+            target_kbps: 6_000,
         }));
         roundtrip(Msg::Error {
             message: "busy".into(),
