@@ -181,6 +181,16 @@ impl Viewport {
     }
 
     /// Where the whole desktop picture lands, in view points (it may reach past the view).
+    /// The part of the desktop on screen, in desktop pixels (all of it when fitted): what a
+    /// server needs to send (phase 4's viewport).
+    pub fn visible(&self) -> Rect {
+        let a = self.to_desk(Point::new(0.0, 0.0));
+        let b = self.to_desk(Point::new(self.view.w, self.view.h));
+        let (x0, y0) = (a.x.clamp(0.0, self.desk.w), a.y.clamp(0.0, self.desk.h));
+        let (x1, y1) = (b.x.clamp(0.0, self.desk.w), b.y.clamp(0.0, self.desk.h));
+        Rect::new(x0, y0, x1 - x0, y1 - y0)
+    }
+
     pub fn picture(&self) -> Rect {
         let s = self.at.scale;
         Rect::new(
@@ -203,6 +213,20 @@ mod tests {
     // A 5120x1440 ultrawide in a 1280x720 window: fitted at 1/4, letterboxed top and bottom.
     fn wide() -> Viewport {
         Viewport::new(Size::new(5120.0, 1440.0), Size::new(1280.0, 720.0))
+    }
+
+    #[test]
+    fn visible_part() {
+        let mut v = wide();
+        let r = v.visible();
+        assert!(close(r.x, 0.0) && close(r.w, 5120.0) && close(r.h, 1440.0));
+        // One desktop pixel per point, at the left: 1280x720 of it.
+        v.at = v.clamped(View {
+            scale: 1.0,
+            origin: Point::new(0.0, 0.0),
+        });
+        let r = v.visible();
+        assert!(close(r.w, 1280.0) && close(r.h, 720.0));
     }
 
     #[test]

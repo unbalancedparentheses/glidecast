@@ -90,6 +90,7 @@ pub enum Remote {
         sender: Arc<video::Sender>,
         slot: video::Slot,
         clock: Arc<Mutex<ClockSync>>,
+        regions: video::Regions,
     },
 }
 
@@ -254,6 +255,9 @@ pub struct App {
     /// A sideways swipe, fitted, not yet a whole column of niri's strip.
     strip: f64,
     title: String,
+    /// The viewport last sent to the server (region, pixels), and when.
+    sent_view: Option<([u32; 4], u32, u32)>,
+    sent_view_at: Option<Instant>,
     /// The connection is down since then, and why: the picture is dimmed, a note says so.
     link_down: Option<(Instant, String)>,
     /// macOS: the display at 120 Hz while there is activity.
@@ -302,6 +306,8 @@ impl App {
             strip: 0.0,
             title: title.into(),
             link_down: None,
+            sent_view: None,
+            sent_view_at: None,
             #[cfg(target_os = "macos")]
             refresh: None,
         }
@@ -661,17 +667,17 @@ impl App {
                     }
                 }
             }
-            Remote::Video { slot, .. } => {
+            Remote::Video { slot, regions, .. } => {
                 let shown = slot.lock().unwrap().take();
                 if let Some(sh) = shown {
-                    let p = &sh.picture;
-                    let (w, h) = p.size();
-                    let size = Size::new(f64::from(w), f64::from(h));
-                    renderer.picture(p);
-                    if size != self.vp.desk {
-                        self.vp.desk = size;
-                        resized = true;
-                    }
+                    // Into its part of the desktop (the viewport it was sent for).
+                    let at = video::region_of(regions, sh.stream, sh.frame).unwrap_or([
+                        0,
+                        0,
+                        self.vp.desk.w as u32,
+                        self.vp.desk.h as u32,
+                    ]);
+                    renderer.picture(&sh.picture, at);
                     fresh = true;
                     captured = sh.capture_us;
                     parts = Some((sh.server_us, sh.arrived_us, sh.decoded_us));
@@ -828,6 +834,35 @@ impl App {
         }
     }
 
+    /// Video: tell the server what is on screen (the desktop region, and in how many device
+    /// pixels), so it sends that and no more. At most every 100 ms; the last change always
+    /// goes (`about_to_wait` comes back for it). Returns when to try again, if waiting.
+    fn send_viewport(&mut self) -> Option<Instant> {
+        let Remote::Video { sender, .. } = &self.remote else {
+            return None;
+        };
+        let r = self.vp.visible();
+        let s = self.scale_factor() * self.vp.at.scale;
+        let source = [
+            r.x.floor() as u32,
+            r.y.floor() as u32,
+            r.w.ceil() as u32,
+            r.h.ceil() as u32,
+        ];
+        let view = (source, (r.w * s).round() as u32, (r.h * s).round() as u32);
+        if self.sent_view == Some(view) || view.1 == 0 || view.2 == 0 {
+            return None;
+        }
+        let due = self.sent_view_at.map(|t| t + Duration::from_millis(100));
+        if due.is_some_and(|d| Instant::now() < d) {
+            return due;
+        }
+        sender.viewport(view.0, view.1, view.2);
+        self.sent_view = Some(view);
+        self.sent_view_at = Some(Instant::now());
+        None
+    }
+
     /// `--bench`: the next key, when it is time; false when done.
     fn bench_step(&mut self) -> bool {
         let backend = match self.remote {
@@ -878,8 +913,9 @@ impl App {
             .with_position(LogicalPosition::new(area.x + 20.0, area.y + 20.0));
         let window = Arc::new(event_loop.create_window(attrs).expect("a window"));
         // A benchmark's window draws all the same, but nobody sees or clicks it.
+        // (GLIDECAST_BENCH_SHOW=1: visible, to look at; still never the active window.)
         #[cfg(target_os = "macos")]
-        if self.bench.is_some() {
+        if self.bench.is_some() && std::env::var_os("GLIDECAST_BENCH_SHOW").is_none() {
             crate::macos::invisible(&window);
         }
         // GLIDECAST_PROMOTION=0: leave the refresh rate to the system (to compare).
@@ -894,6 +930,14 @@ impl App {
         self.window = Some(window);
         self.vp.view = self.picture_size();
         self.fit(false);
+        // GLIDECAST_BENCH_VIEW=x,y,w,h: a benchmark zoomed onto that part of the desktop.
+        if let Some(r) = std::env::var("GLIDECAST_BENCH_VIEW").ok().and_then(|v| {
+            let n: Vec<f64> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (n.len() == 4).then(|| Rect::new(n[0], n[1], n[2], n[3]))
+        }) {
+            self.mode = Mode::Free;
+            self.vp.at = self.vp.showing(r);
+        }
 
         if let Remote::Vnc {
             pending,
@@ -968,6 +1012,7 @@ impl ApplicationHandler<UserEvent> for App {
             }
             UserEvent::Link(video::Link::Up) => {
                 self.link_down = None;
+                self.sent_view = None; // a new session: tell it again
                 self.stats_painted = None;
                 self.pointer(); // where the pointer is now
                 self.redraw();
@@ -1040,6 +1085,7 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        let view_due = self.send_viewport();
         if self.bench.is_some() {
             if !self.bench_step() {
                 return event_loop.exit();
@@ -1068,6 +1114,12 @@ impl ApplicationHandler<UserEvent> for App {
             } else if !matches!(event_loop.control_flow(), ControlFlow::WaitUntil(t) if t < at) {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(at));
             }
+        }
+        // A viewport change still to send: come back for it.
+        if let Some(due) = view_due
+            && !matches!(event_loop.control_flow(), ControlFlow::WaitUntil(t) if t < due)
+        {
+            event_loop.set_control_flow(ControlFlow::WaitUntil(due));
         }
     }
 

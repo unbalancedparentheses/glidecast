@@ -87,8 +87,9 @@ adding up.
 
 ## Phase 4: the viewport
 
-- [ ] Client sends its viewport (region + scale); server crops and scales on the GPU to the
-      client's pixel size.
+- [x] Client sends its viewport (region + scale); server crops and scales on the GPU to the
+      client's pixel size (VAAPI crop + scale before encode, no copies). Fitted at the Mac's
+      size: half the bitrate and encode of the full 5120×1440 (docs/benchmark.md).
 - [ ] Overview stream of the whole desktop; local zoom/pan instant, refined by the viewport.
 - [ ] A client cache of every workspace and window's last picture (as RDP caches bitmaps):
       going back to one is instant, and only what changed since is sent.

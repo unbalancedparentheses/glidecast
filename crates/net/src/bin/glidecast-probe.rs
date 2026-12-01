@@ -120,6 +120,15 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         .and_then(|s| s.parse::<u64>().ok())
         .map(Duration::from_secs);
     let mut keyframe_asked = Instant::now();
+    // GLIDECAST_PROBE_VIEW=x,y,w,h,pw,ph: ask for that viewport once the picture is up.
+    let mut view = std::env::var("GLIDECAST_PROBE_VIEW").ok().and_then(|v| {
+        let n: Vec<u32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        (n.len() == 6).then(|| Msg::Viewport {
+            source: [n[0], n[1], n[2], n[3]],
+            width: n[4],
+            height: n[5],
+        })
+    });
     let mut niri_sent: Option<Instant> = None;
     let mut niri_ms: Vec<f64> = vec![];
     let inputs = Arc::new(std::sync::Mutex::new(wire::InputSender::default()));
@@ -205,6 +214,11 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                 }
                 if bench.as_ref().is_some_and(KeyBench::done) {
                     break;
+                }
+                if first.is_some()
+                    && let Some(m) = view.take()
+                {
+                    net::write_msg(&mut send, &m).await.map_err(|e| e.to_string())?;
                 }
                 if let Some(every) = keyframe_every
                     && keyframe_asked.elapsed() > every

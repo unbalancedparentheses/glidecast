@@ -34,6 +34,24 @@ pub struct Shown {
     /// When the whole frame had arrived, and when it was decoded (client clock).
     pub arrived_us: u64,
     pub decoded_us: u64,
+    /// Its stream and frame id: which region of the desktop it shows ([`Regions`]).
+    pub stream: u16,
+    pub frame: u32,
+}
+
+/// What each stream's frames show, as the server announced (StreamStart): from which frame
+/// id on, which desktop region. The newest last; a new session starts the list again.
+pub type Regions = Arc<Mutex<Vec<(u16, u32, [u32; 4])>>>;
+
+/// The desktop region a frame shows: the newest announcement for its stream at or before it.
+pub fn region_of(regions: &Regions, stream: u16, frame: u32) -> Option<[u32; 4]> {
+    let r = regions.lock().unwrap();
+    r.iter()
+        .rev()
+        .filter(|(s, _, _)| *s == stream)
+        .find(|(_, from, _)| frame.wrapping_sub(*from) < 1 << 31)
+        .or_else(|| r.iter().rev().find(|(s, _, _)| *s == stream))
+        .map(|(_, _, src)| *src)
 }
 
 /// Input to the desktop, from any thread; the same calls as the VNC side's.
@@ -88,6 +106,15 @@ impl Sender {
         *last = (x, y, buttons);
     }
 
+    /// Show me `source` (desktop pixels: x, y, w, h) at `width` × `height` pixels.
+    pub fn viewport(&self, source: [u32; 4], width: u32, height: u32) {
+        let _ = self.tx.send(Msg::Viewport {
+            source,
+            width,
+            height,
+        });
+    }
+
     /// A request to niri (JSON), through the server.
     pub fn niri(&self, json: String) {
         let _ = self.tx.send(Msg::NiriRequest(json));
@@ -121,6 +148,7 @@ pub struct Connection {
     pub clock: Arc<Mutex<ClockSync>>,
     /// niri goes through the server (its events come to `on_niri`), not over ssh.
     pub wm: bool,
+    pub regions: Regions,
 }
 
 /// Connect to the server at `addr` (host:port), trusting `fingerprint` or what
@@ -154,6 +182,7 @@ pub fn connect(
     let stats = Arc::new(Stats::new("video"));
     let clock = Arc::new(Mutex::new(ClockSync::default()));
     let size = Arc::new(AtomicU32::new(0));
+    let regions: Regions = Arc::default();
     let net_side = Net {
         addr: addr.to_string(),
         id,
@@ -162,6 +191,9 @@ pub fn connect(
         stats: stats.clone(),
         clock: clock.clone(),
         size: size.clone(),
+        regions: regions.clone(),
+        welcomed: Default::default(),
+        reconnecting: Default::default(),
         refresh_hz: display_hz(), // here, on the main thread (AppKit's NSScreen)
         wake: Arc::new(wake),
         on_niri: Arc::new(on_niri),
@@ -213,6 +245,7 @@ pub fn connect(
         stats,
         clock,
         wm,
+        regions,
     })
 }
 
@@ -230,6 +263,10 @@ struct Net {
     stats: Arc<Mutex<Stats>>,
     clock: Arc<Mutex<ClockSync>>,
     size: Arc<AtomicU32>,
+    regions: Regions,
+    /// The current session got its Welcome; a reconnect is under way.
+    welcomed: std::sync::atomic::AtomicBool,
+    reconnecting: std::sync::atomic::AtomicBool,
     /// The display's refresh rate, for the Hello.
     refresh_hz: u16,
     wake: Wake,
@@ -307,12 +344,14 @@ impl Net {
         loop {
             let why = match self.connect().await {
                 Ok((ep, conn)) => {
-                    attempt = 0;
-                    if up_once {
-                        eprintln!("glidecast: connected again");
-                        (self.on_link)(Link::Up);
-                    }
+                    // Up again only once the server has said Welcome (in `session`): a
+                    // server that accepts the connection but can't start (no compositor)
+                    // must not reset the backoff.
+                    self.welcomed.store(false, Ordering::Relaxed);
                     let r = self.session(&ep, &conn, &mut input, &ready).await;
+                    if self.welcomed.load(Ordering::Relaxed) {
+                        attempt = 0;
+                    }
                     up_once = true;
                     // The certificate seen is the one to insist on from now on.
                     if self.pin.expected.is_none() {
@@ -341,6 +380,7 @@ impl Net {
             if attempt == 0 {
                 eprintln!("glidecast: connection lost ({why}); reconnecting");
             }
+            self.reconnecting.store(true, Ordering::Relaxed);
             (self.on_link)(Link::Down(why));
             // Wait, quick at first; at once on waking from sleep. Input meanwhile is dropped:
             // clicks and keys from before the outage mustn't land after it.
@@ -449,7 +489,16 @@ impl Net {
                     datagrams = f & features & feature::INPUT_DATAGRAMS != 0;
                     wm = f & features & feature::WINDOW_MANAGER != 0;
                 }
-                Some(Msg::StreamStart { codec: c, .. }) => codec = c,
+                Some(Msg::StreamStart {
+                    codec: c,
+                    stream,
+                    source,
+                    from_frame,
+                    ..
+                }) => {
+                    codec = c;
+                    *self.regions.lock().unwrap() = vec![(stream, from_frame, source)];
+                }
                 Some(Msg::Error { message }) => return Err(message),
                 Some(_) => {}
                 None => return Err("the server ended the session".into()),
@@ -458,6 +507,11 @@ impl Net {
         self.size
             .store((width << 16) | (height & 0xFFFF), Ordering::Relaxed);
         let _ = ready.send(Ok((width as usize, height as usize, wm)));
+        if self.reconnecting.swap(false, Ordering::Relaxed) {
+            eprintln!("glidecast: connected again");
+            (self.on_link)(Link::Up);
+        }
+        self.welcomed.store(true, Ordering::Relaxed);
 
         // Decoding on its own thread: frames in, pictures to the slot.
         let (frames_tx, frames_rx) = mpsc::channel::<(wire::Frame, u64)>();
@@ -556,12 +610,19 @@ impl Net {
                         self.stats.lock().unwrap().rtt_us = c.rtt_us();
                     }
                     Some(Msg::ServerStats(st)) => self.stats.lock().unwrap().server = Some(st),
+                    Some(Msg::StreamStart { stream, source, from_frame, .. }) => {
+                        let mut r = self.regions.lock().unwrap();
+                        r.push((stream, from_frame, source));
+                        if r.len() > 16 {
+                            r.remove(0);
+                        }
+                    }
                     Some(Msg::Error { message }) => return Err(message),
                     Some(_) => {}
                     None => return Ok(()),
                 },
                 Some(m) = input.recv() => {
-                    if matches!(m, Msg::NiriRequest(_)) {
+                    if matches!(m, Msg::NiriRequest(_) | Msg::Viewport { .. }) {
                         net::write_msg(&mut send, &m).await.map_err(s)?;
                         continue;
                     }
@@ -727,6 +788,8 @@ fn decode_loop(
                     server_us: f.head.server_us,
                     arrived_us,
                     decoded_us: now_us(),
+                    stream: f.head.stream,
+                    frame: f.head.frame,
                 };
                 let old = slot.lock().unwrap().replace(shown);
                 let mut st = stats.lock().unwrap();

@@ -67,7 +67,9 @@ struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 }
 
 @fragment fn fmain(i: V) -> @location(0) vec4<f32> {
-    let y = textureLoad(ty, vec2<i32>(i.pos.xy), 0).r;
+    // Sampled, not loaded: the picture may be scaled into its part of the desktop (a
+    // viewport sent at fewer pixels); at 1:1 a sample at a pixel's centre is that pixel.
+    let y = textureSampleLevel(ty, s, i.uv, 0.0).r;
     let uv = textureSampleLevel(tuv, s, i.uv, 0.0).rg;
     let v = vec4<f32>(y, uv.x, uv.y, 1.0);
     return vec4<f32>(dot(c.r, v), dot(c.g, v), dot(c.b, v), 1.0);
@@ -443,13 +445,10 @@ impl Renderer {
         self.write(&self.bar.as_ref().unwrap().texture, a, data);
     }
 
-    /// A decoded video picture becomes the desktop texture, converted to RGB on the GPU: its
-    /// planes read in place (an IOSurface, macOS) or uploaded first (NV12 in memory).
-    pub fn picture(&mut self, p: &Picture) {
-        let size = p.size();
-        if self.desk.as_ref().is_none_or(|q| q.size != size) {
-            self.set_desk_size(size.0 as usize, size.1 as usize);
-        }
+    /// A decoded video picture goes into `at` (x, y, w, h) of the desktop texture, converted
+    /// to RGB on the GPU and scaled to fit: its planes read in place (an IOSurface, macOS) or
+    /// uploaded first (NV12 in memory). The rest of the desktop keeps what it had.
+    pub fn picture(&mut self, p: &Picture, at: [u32; 4]) {
         let (group, m) = match p {
             Picture::Memory(p) => (self.upload_planes(p), yuv_matrix(p.full_range, p.bt601)),
             #[cfg(target_os = "macos")]
@@ -458,7 +457,7 @@ impl Renderer {
                 None => return,
             },
         };
-        self.convert(&group, m);
+        self.convert(&group, m, at);
     }
 
     /// NV12 in memory into the plane textures; their bind group.
@@ -568,7 +567,7 @@ impl Renderer {
     }
 
     /// The picture's planes (in `group`) to RGB, into the desktop texture.
-    fn convert(&mut self, group: &wgpu::BindGroup, m: [[f32; 4]; 3]) {
+    fn convert(&mut self, group: &wgpu::BindGroup, m: [[f32; 4]; 3], at: [u32; 4]) {
         self.queue
             .write_buffer(&self.yuv.uniforms, 0, bytemuck::cast_slice(&m));
         let target = self
@@ -593,6 +592,11 @@ impl Renderer {
                 ..Default::default()
             });
             pass.set_pipeline(&self.yuv.pipeline);
+            let (dw, dh) = self.desk.as_ref().map_or((1, 1), |q| q.size);
+            let x = at[0].min(dw - 1);
+            let y = at[1].min(dh - 1);
+            let (w, h) = (at[2].clamp(1, dw - x), at[3].clamp(1, dh - y));
+            pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0.0, 1.0);
             pass.set_bind_group(0, group, &[]);
             pass.draw(0..3, 0..1);
         }

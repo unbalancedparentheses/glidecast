@@ -473,6 +473,13 @@ pub enum Msg {
         max_fps: u16,
     },
     ClientStats(ClientStats),
+    /// The part of the desktop the client shows (x, y, w, h, desktop pixels) and how many
+    /// pixels it shows it with: the server sends that part at (at most) that size.
+    Viewport {
+        source: [u32; 4],
+        width: u32,
+        height: u32,
+    },
 
     // Control, server to client.
     /// The answer to Hello. `width` × `height` is the desktop (the captured output).
@@ -496,6 +503,8 @@ pub enum Msg {
         width: u32,
         height: u32,
         source: [u32; 4],
+        /// The first frame id (of this stream) that is so (a later addition: absent is 0).
+        from_frame: u32,
     },
     ServerStats(ServerStats),
     /// Something went wrong; the connection closes after it.
@@ -565,6 +574,7 @@ impl Msg {
             Msg::Config { .. } => 4,
             Msg::ClientStats(_) => 5,
             // 6..=31 control from the client (6 reserved: Viewport, phase 4).
+            Msg::Viewport { .. } => 6,
             Msg::NiriRequest(_) => 7,
             Msg::Welcome { .. } => 32,
             Msg::Pong { .. } => 33,
@@ -633,12 +643,22 @@ impl Msg {
                 put64(&mut w, *client_us);
                 put64(&mut w, *server_us);
             }
+            Msg::Viewport {
+                source,
+                width,
+                height,
+            } => {
+                for v in source.iter().chain([width, height]) {
+                    put32(&mut w, *v);
+                }
+            }
             Msg::StreamStart {
                 stream,
                 codec,
                 width,
                 height,
                 source,
+                from_frame,
             } => {
                 put16(&mut w, *stream);
                 w.push(*codec);
@@ -647,6 +667,7 @@ impl Msg {
                 for v in source {
                     put32(&mut w, *v);
                 }
+                put32(&mut w, *from_frame);
             }
             Msg::ServerStats(s) => {
                 for v in [
@@ -770,6 +791,12 @@ impl Msg {
                 width: r.u32()?,
                 height: r.u32()?,
                 source: [r.u32()?, r.u32()?, r.u32()?, r.u32()?],
+                from_frame: r.u32().unwrap_or(0),
+            },
+            6 => Msg::Viewport {
+                source: [r.u32()?, r.u32()?, r.u32()?, r.u32()?],
+                width: r.u32()?,
+                height: r.u32()?,
             },
             35 => Msg::ServerStats(ServerStats {
                 frames: r.u32()?,
@@ -1075,6 +1102,12 @@ mod tests {
             width: 5120,
             height: 1440,
             source: [0, 0, 5120, 1440],
+            from_frame: 7,
+        });
+        roundtrip(Msg::Viewport {
+            source: [100, 0, 1920, 1440],
+            width: 1600,
+            height: 1200,
         });
         roundtrip(Msg::ServerStats(ServerStats {
             frames: 60,

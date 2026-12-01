@@ -388,3 +388,26 @@ bigger keyframe takes longer, ~125 ms instead of ~60 at this path's speed, and w
 bitrate climbs each step is a keyframe of its own. Measured as bits, not as pixels: a
 pixel-exact comparison of the decoded picture with the captured one comes with phase 5's
 lossless tiles, which need that readback anyway.
+
+## Phase 4: the viewport (2026-12-01)
+
+The client sends what it shows (desktop region, device pixels); the server crops and scales
+on the GPU before encoding (docs/protocol.md). Server benchmark at 5120×1440, the terminal
+printing random text all the time (`CMD='… base64 /dev/urandom …'`, the worst case for
+bits), keys 30 ms apart:
+
+| | bitrate | encode | key to encoded frame received, p50 |
+|---|---|---|---|
+| whole desktop at 5120×1440 (before) | ~17 Mbit/s | 5.0 ms | 9.3 ms |
+| fitted: the whole desktop at the Mac window's 3376×950 | **~7.8 Mbit/s** | 3.2 ms | **4.3 ms** |
+| zoomed onto a 1920-wide window (sent at 1:1, 1920×1440) | ~17.5 Mbit/s | 2.9 ms | 7.0 ms |
+
+Fitted, the picture is what the Mac can show, a bit over half the pixels: half the bits and
+the encode. Zoomed onto a window, the encode is the window's pixels only; the bitrate stays
+because here all the changing text was inside that window (a desktop where other windows
+change too gains as much as they cost). With text that scrolls as plain motion the bitrates
+are all small and the keyframe a size change costs dominates. Checked on the Mac client
+(fitted, and zoomed onto a region): each picture lands in its place.
+
+Click to photon for a bar click is niri's part (46 ms through the server, above) plus one
+frame; the viewport shortens that frame by the encode saved (2–3 ms at 5120×1440).

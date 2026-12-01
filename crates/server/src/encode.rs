@@ -67,6 +67,16 @@ struct Shape {
     height: u32,
     fourcc: u32,
     dmabuf: bool,
+    /// The picture's size out of the encoder (the viewport's pixels; the input's own size
+    /// without one).
+    out: (u32, u32),
+}
+
+/// A part of the input (x, y, w, h), and the size to encode it at.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct View {
+    pub crop: [u32; 4],
+    pub out: (u32, u32),
 }
 
 pub struct Packet {
@@ -81,6 +91,7 @@ pub struct Encoder {
     vaapi_device: *mut ff::AVBufferRef,
     pipe: Option<Pipeline>,
     force_key: bool,
+    view: Option<View>,
 }
 
 /// Everything built for one input shape.
@@ -180,7 +191,15 @@ impl Encoder {
             vaapi_device,
             pipe: None,
             force_key: true,
+            view: None,
         })
+    }
+
+    /// Encode only `view.crop` of each frame, at `view.out` (None: all of it, as it is). A new
+    /// crop costs nothing (the GPU's scaler reads the frame's crop fields); a new output size
+    /// starts the encoder again, with a keyframe.
+    pub fn set_view(&mut self, view: Option<View>) {
+        self.view = view;
     }
 
     /// The next frame is a keyframe.
@@ -259,7 +278,10 @@ impl Encoder {
             )?;
 
             // To NV12 on the GPU. Full range BT.709: desktop pixels keep all 256 levels.
-            let convert = "scale_vaapi=format=nv12:out_color_matrix=bt709:out_range=full";
+            let convert = format!(
+                "scale_vaapi=w={}:h={}:format=nv12:out_color_matrix=bt709:out_range=full",
+                shape.out.0, shape.out.1
+            );
             let chain = if shape.dmabuf {
                 format!("hwmap=mode=read:derive_device=vaapi,{convert}")
             } else {
@@ -301,8 +323,8 @@ impl Encoder {
             }
             p.ctx = ff::avcodec_alloc_context3(codec);
             let c = &mut *p.ctx;
-            c.width = shape.width as i32;
-            c.height = shape.height as i32;
+            c.width = shape.out.0 as i32;
+            c.height = shape.out.1 as i32;
             c.time_base = ff::AVRational {
                 num: 1,
                 den: 1_000_000,
@@ -369,6 +391,7 @@ impl Encoder {
             height: frame.height,
             fourcc: fourcc_,
             dmabuf,
+            out: self.view_for(frame.width, frame.height).out,
         };
         if self.shape != Some(shape) || self.pipe.is_none() {
             self.pipe = None;
@@ -425,9 +448,35 @@ impl Encoder {
     }
 
     /// Point an AVFrame at the captured pixels, without copying them.
+    /// The view for a frame of this size: the one set, within the frame, or all of it.
+    fn view_for(&self, w: u32, h: u32) -> View {
+        match self.view {
+            Some(v) => {
+                let x = v.crop[0].min(w.saturating_sub(2)) & !1;
+                let y = v.crop[1].min(h.saturating_sub(2)) & !1;
+                let cw = v.crop[2].clamp(2, w - x) & !1;
+                let ch = v.crop[3].clamp(2, h - y) & !1;
+                View {
+                    crop: [x, y, cw, ch],
+                    out: (v.out.0.max(64) & !1, v.out.1.max(64) & !1),
+                }
+            }
+            None => View {
+                crop: [0, 0, w, h],
+                out: (w, h),
+            },
+        }
+    }
+
     unsafe fn fill(&self, p: &Pipeline, f: &mut ff::AVFrame, frame: &Frame) -> Result<()> {
         f.width = frame.width as i32;
         f.height = frame.height as i32;
+        // The viewport: the scaler reads only this part (and scales it to the output size).
+        let v = self.view_for(frame.width, frame.height);
+        f.crop_left = v.crop[0] as usize;
+        f.crop_top = v.crop[1] as usize;
+        f.crop_right = (frame.width - v.crop[0] - v.crop[2]) as usize;
+        f.crop_bottom = (frame.height - v.crop[1] - v.crop[3]) as usize;
         // Encode time, not capture time: a refinement encodes the same capture again.
         f.pts = crate::clock::now_us() as i64;
         match frame.pixels {

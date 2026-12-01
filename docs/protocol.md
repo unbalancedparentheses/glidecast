@@ -103,11 +103,12 @@ addition can append fields); an unknown type is an error. Messages are at most 1
 | 3 | KeyframeRequest | u8 loss (1: something was lost, so slow down; 0: nothing decodable yet) | c → s |
 | 4 | Config | u32 bitrate_kbps, u16 max_fps (0 = unchanged) | c → s |
 | 5 | ClientStats | u32 frames, u32 lost, u32 latency_us (median), u32 decode_us | c → s |
+| 6 | Viewport | u32 source x, y, w, h (desktop pixels), u32 width, height (the pixels it is shown with) | c → s |
 | 7 | NiriRequest | JSON, to the end of the message (a request for niri's IPC socket) | c → s |
 | 6–31 | reserved (6: Viewport, phase 4) | | c → s |
 | 32 | Welcome | u16 version, u32 width, u32 height, str name, u8 features (those of Hello's it uses; absent is 0) | s → c |
 | 33 | Pong | u64 client_us (echoed), u64 server_us | s → c |
-| 34 | StreamStart | u16 stream, u8 codec, u32 width, u32 height, u32 source x, y, w, h | s → c |
+| 34 | StreamStart | u16 stream, u8 codec, u32 width, u32 height, u32 source x, y, w, h, u32 from_frame (the first frame id it applies to; absent is 0) | s → c |
 | 35 | ServerStats | u32 frames, u32 bytes, u32 capture_us, u32 encode_us, u32 keyframes, u32 rate_kbps (pacing) | s → c |
 | 36 | Error | str message (the connection closes after it) | s → c |
 | 37 | NiriReply | JSON, to the end: niri's answer to the oldest unanswered NiriRequest | s → c |
@@ -125,9 +126,16 @@ the desktop's pixels whatever the picture's size, so they stay valid when the st
 scaled (phase 4).
 
 `StreamStart.source` is the desktop region the stream shows, and width × height its size in
-pixels: in version 1 always the whole desktop at 1:1. Phase 4's viewport makes the server
-crop and scale to what the client asks; the client maps the picture through `source`
-already.
+pixels. At first it is the whole desktop at 1:1. The client says what it shows with
+`Viewport` (whenever its zoom, pan or window changes, at most every 100 ms): the region of
+the desktop on screen and how many device pixels it covers. The server then crops to that
+region and scales it to that size (never up: at most 1:1), on the GPU before encoding, and
+answers with a `StreamStart` naming the first frame id encoded that way, so frames (which
+travel as datagrams) and the region they show can't get out of step. A new crop is free
+(the scaler reads it from each frame); a new size restarts the encoder with a keyframe, so
+the server keeps its size for changes under a tenth (panning, small zooms). It sends a frame
+of the new region at once, damaged or not. The client draws each picture into its region of
+a desktop-sized texture; what lies outside keeps its last picture.
 
 The cursor stream exists for compositors that can capture the cursor on its own (the
 ext-image-copy-capture cursor session). niri 26.04 can't, so today's server sends neither

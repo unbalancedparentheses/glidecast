@@ -228,7 +228,12 @@ struct Shared {
     keyframe: AtomicBool,
     bitrate: AtomicU32,
     stats: Mutex<Accum>,
+    /// The client's latest viewport (source x, y, w, h; pixels w, h), not yet applied.
+    view: Mutex<Option<ViewRequest>>,
 }
+
+/// A client's viewport: the desktop region (x, y, w, h) and its size in pixels.
+type ViewRequest = ([u32; 4], (u32, u32));
 
 #[derive(Default)]
 struct Accum {
@@ -341,12 +346,14 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
 
     // The capture side starts here: the output's size answers the Hello.
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
+    // The video thread's announcements (a new viewport's StreamStart) for the control stream.
+    let (starts_tx, mut starts_rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
     let video = {
         let (conn, shared, config) = (conn.clone(), shared.clone(), config.clone());
         let rt = tokio::runtime::Handle::current();
         thread::Builder::new()
             .name("video".into())
-            .spawn(move || video(conn, shared, config, ready_tx, rt))
+            .spawn(move || video(conn, shared, config, ready_tx, rt, starts_tx))
             .unwrap()
     };
     let (width, height, output) = ready_rx.await.map_err(|_| "capture failed to start")??;
@@ -376,6 +383,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         width,
         height,
         source: [0, 0, width, height],
+        from_frame: 0,
     };
     net::write_msg(&mut send, &start)
         .await
@@ -485,6 +493,9 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                         break Err(e.to_string());
                     }
                 }
+                Ok(Some(Msg::Viewport { source, width, height })) => {
+                    *shared.view.lock().unwrap() = Some((source, (width, height)));
+                }
                 Ok(Some(Msg::ClientStats(s))) => {
                     if s.lost > 0 {
                         shared.loss.store(true, Ordering::Relaxed);
@@ -498,6 +509,11 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                 Err(_) if conn.close_reason().is_some() => break Ok(()),
                 Err(e) => break Err(e.to_string()),
             },
+            Some(m) = starts_rx.recv() => {
+                if let Err(e) = net::write_msg(&mut send, &m).await {
+                    break Err(e.to_string());
+                }
+            }
             _ = tick.tick() => {
                 let s = shared.stats.lock().unwrap().take();
                 if net::write_msg(&mut send, &Msg::ServerStats(s)).await.is_err() {
@@ -555,6 +571,7 @@ fn video(
     mut config: Config,
     ready: Ready,
     rt: tokio::runtime::Handle,
+    starts: tokio::sync::mpsc::UnboundedSender<Msg>,
 ) {
     let warm = WARM
         .lock()
@@ -573,6 +590,7 @@ fn video(
                 config.settings.max_fps = config.settings.max_fps.min(hz);
             }
             enc.set_bitrate(config.settings.bitrate_kbps);
+            enc.set_view(None);
             enc.request_keyframe();
             eprintln!(
                 "glidecast-server: capturing {} ({w}x{h}) again, the pipeline kept from {} ms ago",
@@ -614,6 +632,8 @@ fn video(
     // something on the screen next changes: a client with nothing to show mustn't wait for
     // the desktop to move.
     let mut want_now = true;
+    // The output size of the current viewport, if any.
+    let mut view_out: Option<(u32, u32)> = None;
     let mut asked_before = false;
 
     let stop = || shared.stop.load(Ordering::Relaxed);
@@ -668,6 +688,43 @@ fn video(
                 break;
             }
         };
+        // A new viewport: crop to it (free), at the client's pixel size or less (a new size
+        // restarts the encoder: not for changes under a tenth), announced with the first
+        // frame id it applies to, and a frame of it at once.
+        if let Some((source, want)) = shared.view.lock().unwrap().take() {
+            let (sw, sh) = (source[2].clamp(2, w), source[3].clamp(2, h));
+            let scale = (f64::from(want.0) / f64::from(sw))
+                .min(f64::from(want.1) / f64::from(sh))
+                .min(1.0);
+            let mut out = (
+                ((f64::from(sw) * scale) as u32).max(64) & !1,
+                ((f64::from(sh) * scale) as u32).max(64) & !1,
+            );
+            let near = |a: u32, b: u32| a.abs_diff(b) * 10 <= b;
+            if let Some((cw, ch)) = view_out
+                && near(out.0, cw)
+                && near(out.1, ch)
+                && (f64::from(out.0) / f64::from(out.1) - f64::from(cw) / f64::from(ch)).abs()
+                    < 0.02
+            {
+                out = (cw, ch);
+            }
+            view_out = Some(out);
+            let view = crate::encode::View {
+                crop: [source[0], source[1], sw, sh],
+                out,
+            };
+            enc.set_view(Some(view));
+            let _ = starts.send(Msg::StreamStart {
+                stream: 0,
+                codec: config.settings.codec.wire(),
+                width: out.0,
+                height: out.1,
+                source: view.crop,
+                from_frame: id,
+            });
+            want_now = true;
+        }
         let asked = shared.keyframe.load(Ordering::Relaxed);
         if want_now || (asked && !asked_before) {
             want_now = false;

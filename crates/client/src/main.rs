@@ -143,6 +143,7 @@ fn main() {
                 sender: c.sender,
                 slot: c.slot,
                 clock: c.clock,
+                regions: c.regions,
             };
             (remote, c.stats, (c.width, c.height))
         }
