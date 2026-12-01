@@ -86,6 +86,16 @@ fn err<T>(s: &str) -> Result<T, Error> {
 pub mod datagram {
     pub const VIDEO: u8 = 0;
     // Reserved: 1 FEC parity (phase 6).
+    /// Client to server: input events, sequence-numbered, each datagram repeating the last
+    /// few ([`InputSender`], [`InputReceiver`]).
+    pub const INPUT: u8 = 2;
+}
+
+/// Optional abilities, as bits of `Msg::Hello::features` (what the client can do) and
+/// `Msg::Welcome::features` (what the server will do of those).
+pub mod feature {
+    /// Input as datagrams ([`super::datagram::INPUT`]) instead of on the input stream.
+    pub const INPUT_DATAGRAMS: u8 = 1;
 }
 
 /// Fragment flags.
@@ -433,6 +443,8 @@ pub enum Msg {
         version: u16,
         codecs: u8,
         name: String,
+        /// [`feature`] bits (a later addition: absent is 0).
+        features: u8,
     },
     /// For RTT and the clock offset: the server answers at once with a Pong.
     Ping {
@@ -457,6 +469,8 @@ pub enum Msg {
         width: u32,
         height: u32,
         name: String,
+        /// The [`feature`] bits of the Hello the server will use (absent is 0).
+        features: u8,
     },
     Pong {
         client_us: u64,
@@ -554,10 +568,12 @@ impl Msg {
                 version,
                 codecs,
                 name,
+                features,
             } => {
                 put16(&mut w, *version);
                 w.push(*codecs);
                 put_str(&mut w, name);
+                w.push(*features);
             }
             Msg::Ping { client_us } => put64(&mut w, *client_us),
             Msg::KeyframeRequest { loss } => w.push(*loss as u8),
@@ -578,11 +594,13 @@ impl Msg {
                 width,
                 height,
                 name,
+                features,
             } => {
                 put16(&mut w, *version);
                 put32(&mut w, *width);
                 put32(&mut w, *height);
                 put_str(&mut w, name);
+                w.push(*features);
             }
             Msg::Pong {
                 client_us,
@@ -689,6 +707,7 @@ impl Msg {
                 version: r.u16()?,
                 codecs: r.u8()?,
                 name: r.str()?,
+                features: r.u8().unwrap_or(0),
             },
             2 => Msg::Ping {
                 client_us: r.u64()?,
@@ -709,6 +728,7 @@ impl Msg {
                 width: r.u32()?,
                 height: r.u32()?,
                 name: r.str()?,
+                features: r.u8().unwrap_or(0),
             },
             33 => Msg::Pong {
                 client_us: r.u64()?,
@@ -786,6 +806,87 @@ fn put_str(w: &mut Vec<u8>, s: &str) {
     w.extend_from_slice(b);
 }
 
+// Input datagrams.
+
+/// The client's side of input datagrams: every event gets the next sequence number, and each
+/// datagram carries the newest events that fit (up to [`InputSender::REPEAT`]), so a lost
+/// datagram's events arrive in the next one. Datagram: kind (u8, [`datagram::INPUT`]), u32
+/// sequence number of its first event, then the events, oldest first, each framed as on a
+/// stream (`Msg::encode`).
+#[derive(Default)]
+pub struct InputSender {
+    next: u32,
+    /// The newest events, encoded, with their sequence numbers.
+    recent: std::collections::VecDeque<(u32, Vec<u8>)>,
+}
+
+impl InputSender {
+    /// How many events a datagram repeats at most.
+    pub const REPEAT: usize = 16;
+
+    pub fn push(&mut self, m: &Msg) {
+        self.recent.push_back((self.next, m.encode()));
+        self.next = self.next.wrapping_add(1);
+        if self.recent.len() > Self::REPEAT {
+            self.recent.pop_front();
+        }
+    }
+
+    /// A datagram of the newest events, at most `max` bytes (None if there are none).
+    pub fn datagram(&self, max: usize) -> Option<Vec<u8>> {
+        let mut size = 5;
+        let mut from = self.recent.len();
+        while from > 0 && size + self.recent[from - 1].1.len() <= max {
+            from -= 1;
+            size += self.recent[from].1.len();
+        }
+        if from == self.recent.len() {
+            return None;
+        }
+        let mut d = Vec::with_capacity(size);
+        d.push(datagram::INPUT);
+        put32(&mut d, self.recent[from].0);
+        for (_, e) in self.recent.range(from..) {
+            d.extend_from_slice(e);
+        }
+        Some(d)
+    }
+}
+
+/// The server's side: events newer than the last applied, in order, each once.
+#[derive(Default)]
+pub struct InputReceiver {
+    /// The sequence number expected next.
+    next: u32,
+    /// Events that were never seen (lost beyond what the repeats covered).
+    pub missed: u64,
+}
+
+impl InputReceiver {
+    /// The events of datagram `d` not applied yet.
+    pub fn accept(&mut self, d: &[u8]) -> Result<Vec<Msg>, Error> {
+        let mut r = Reader(d);
+        if r.u8()? != datagram::INPUT {
+            return err("not an input datagram");
+        }
+        let mut seq = r.u32()?;
+        let mut out = vec![];
+        while !r.0.is_empty() {
+            let n = Msg::frame_len(r.take(4)?.try_into().unwrap())?;
+            let body = r.take(n)?;
+            // Wrapping: "at or after `next`" is within half the number space ahead.
+            let ahead = seq.wrapping_sub(self.next);
+            if ahead < 1 << 31 {
+                self.missed += u64::from(ahead);
+                out.push(Msg::decode(body)?);
+                self.next = seq.wrapping_add(1);
+            }
+            seq = seq.wrapping_add(1);
+        }
+        Ok(out)
+    }
+}
+
 struct Reader<'a>(&'a [u8]);
 
 impl<'a> Reader<'a> {
@@ -851,6 +952,45 @@ impl ClockSync {
 mod tests {
     use super::*;
 
+    fn key(k: u32) -> Msg {
+        Msg::Key {
+            keysym: k,
+            evdev: 0,
+            down: true,
+        }
+    }
+
+    #[test]
+    fn input_datagrams_repeat_and_dedupe() {
+        let (mut tx, mut rx) = (InputSender::default(), InputReceiver::default());
+        tx.push(&key(1));
+        let d1 = tx.datagram(1200).unwrap();
+        tx.push(&key(2));
+        let d2 = tx.datagram(1200).unwrap();
+        tx.push(&key(3));
+        let d3 = tx.datagram(1200).unwrap();
+        // d1 lost; d2 brings 1 and 2; d3 only 3; a late d1 and a repeated d3 nothing.
+        assert_eq!(rx.accept(&d2).unwrap(), vec![key(1), key(2)]);
+        assert_eq!(rx.accept(&d3).unwrap(), vec![key(3)]);
+        assert!(rx.accept(&d1).unwrap().is_empty());
+        assert!(rx.accept(&d3).unwrap().is_empty());
+        assert_eq!(rx.missed, 0);
+    }
+
+    #[test]
+    fn input_datagrams_fit_and_count_gaps() {
+        let mut tx = InputSender::default();
+        for k in 0..40 {
+            tx.push(&key(k));
+        }
+        // Only the newest REPEAT events are kept; a small datagram takes the newest that fit.
+        let small = tx.datagram(5 + 2 * key(0).encode().len()).unwrap();
+        let mut rx = InputReceiver::default();
+        assert_eq!(rx.accept(&small).unwrap(), vec![key(38), key(39)]);
+        assert_eq!(rx.missed, 38);
+        assert!(tx.datagram(4).is_none());
+    }
+
     fn roundtrip(m: Msg) {
         let b = m.encode();
         let n = Msg::frame_len(b[..4].try_into().unwrap()).unwrap();
@@ -864,6 +1004,7 @@ mod tests {
             version: VERSION,
             codecs: codec::HEVC | codec::H264,
             name: "mac".into(),
+            features: feature::INPUT_DATAGRAMS,
         });
         roundtrip(Msg::Ping { client_us: 1 << 40 });
         roundtrip(Msg::KeyframeRequest { loss: true });
@@ -882,6 +1023,7 @@ mod tests {
             width: 5120,
             height: 1440,
             name: "DP-1".into(),
+            features: 0,
         });
         roundtrip(Msg::Pong {
             client_us: 5,

@@ -279,6 +279,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         version,
         codecs,
         name,
+        features,
     }) = hello
     else {
         return Err("expected Hello".into());
@@ -338,11 +339,14 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
             .unwrap()
     };
     let (width, height, output) = ready_rx.await.map_err(|_| "capture failed to start")??;
+    // Input datagrams if the client offers them.
+    let features = features & wire::feature::INPUT_DATAGRAMS;
     let welcome = Msg::Welcome {
         version: wire::VERSION,
         width,
         height,
         name: output.clone(),
+        features,
     };
     net::write_msg(&mut send, &welcome)
         .await
@@ -358,39 +362,65 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         .await
         .map_err(|e| e.to_string())?;
 
-    // Input: its own stream, injected on a thread of its own.
-    let input = {
+    // Input: from its stream and, if agreed, from datagrams (sequence-numbered, each event
+    // applied once and in order), injected on a thread of its own.
+    let (input, input_datagrams) = {
+        let (tx, rx) = mpsc::channel();
+        if !config.view_only {
+            let keymap = config.keymap.clone();
+            // xkb's state isn't Send: everything input is made on its own thread.
+            thread::spawn(move || {
+                let inj = Keymap::new(&keymap.0, &keymap.1)
+                    .and_then(|km| Injector::new(&output, (width, height), km));
+                match inj {
+                    Ok(inj) => inj.run(rx),
+                    Err(e) => eprintln!("glidecast-server: input: {e}"),
+                }
+            });
+        } else {
+            drop(rx);
+        }
+        let stream = {
+            let (conn, tx) = (conn.clone(), tx.clone());
+            tokio::spawn(async move {
+                let Ok(mut r) = conn.accept_uni().await else {
+                    return;
+                };
+                let mut kind = [0];
+                if r.read_exact(&mut kind).await.is_err()
+                    || StreamKind::from_u8(kind[0]) != Some(StreamKind::Input)
+                {
+                    return;
+                }
+                while let Ok(Some(m)) = net::read_msg(&mut r).await {
+                    let _ = tx.send(m); // view-only: nobody listens
+                }
+            })
+        };
         let conn = conn.clone();
-        let view_only = config.view_only;
-        let keymap = config.keymap.clone();
-        tokio::spawn(async move {
-            let Ok(mut r) = conn.accept_uni().await else {
-                return;
-            };
-            let mut kind = [0];
-            if r.read_exact(&mut kind).await.is_err()
-                || StreamKind::from_u8(kind[0]) != Some(StreamKind::Input)
-            {
-                return;
-            }
-            let (tx, rx) = mpsc::channel();
-            if !view_only {
-                // xkb's state isn't Send: everything input is made on its own thread.
-                thread::spawn(move || {
-                    let inj = Keymap::new(&keymap.0, &keymap.1)
-                        .and_then(|km| Injector::new(&output, (width, height), km));
-                    match inj {
-                        Ok(inj) => inj.run(rx),
-                        Err(e) => eprintln!("glidecast-server: input: {e}"),
+        let datagrams = tokio::spawn(async move {
+            let mut events = wire::InputReceiver::default();
+            while let Ok(d) = conn.read_datagram().await {
+                if d.first() != Some(&wire::datagram::INPUT) {
+                    continue;
+                }
+                match events.accept(&d) {
+                    Ok(ms) => {
+                        for m in ms {
+                            let _ = tx.send(m);
+                        }
                     }
-                });
-            }
-            while let Ok(Some(m)) = net::read_msg(&mut r).await {
-                if !view_only && tx.send(m).is_err() {
-                    break;
+                    Err(e) => eprintln!("glidecast-server: bad input datagram: {e}"),
                 }
             }
-        })
+            if events.missed > 0 {
+                eprintln!(
+                    "glidecast-server: {} input events lost (beyond the repeats)",
+                    events.missed
+                );
+            }
+        });
+        (stream, datagrams)
     };
 
     // Control: pings, keyframe requests, config, stats both ways.
@@ -439,6 +469,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
     };
     shared.stop.store(true, Ordering::Relaxed);
     input.abort();
+    input_datagrams.abort();
     let _ = tokio::task::spawn_blocking(move || video.join()).await;
     let mut cur = current.lock().unwrap();
     if cur.as_ref().is_some_and(|(_, s)| Arc::ptr_eq(s, &shared)) {

@@ -215,3 +215,48 @@ insurance, and each was a whole picture: a stall of hundreds of milliseconds on 
 before, 1 (the first) after. In the benchmark the extra ones were of a blank screen
 (766 bytes), so the latency numbers don't move (p50 4.0 ms, max 14 ms either way); on a real
 desktop each would be ~480 KB.
+
+### 5. Input as datagrams, with redundancy
+
+Input went on one reliable QUIC stream: a lost packet held every later key back until QUIC
+resent it. Now (when both sides say so in `Hello`/`Welcome`) each batch of input goes as a
+datagram carrying a sequence number and the last up to 16 events; the server applies each
+event once, in order; the last datagram of a burst is sent again after 5, 20 and 60 ms
+(docs/protocol.md).
+
+To measure it without touching the network (or the desktop's system configuration),
+`GLIDECAST_LOSS=P` makes the client's (or probe's) socket drop that share of the packets it
+sends, at random; `scripts/bench-server.sh` passes it as `LOSS`, and `INPUT_STREAM=1` keeps
+input on the stream. 100 keys each, loopback, sway at 144 Hz:
+
+| key to encoded frame received | stream, no loss | datagrams, no loss | stream, 10% loss | datagrams, 10% loss |
+|---|---|---|---|---|
+| p50 | 3.48 ms | 3.60 ms | 3.47 ms | 3.49 ms |
+| p95 | 8.46 ms | 4.39 ms | 30.71 ms | **9.96 ms** |
+| max | 16.0 ms | 13.7 ms | 31.4 ms | 25.3 ms |
+
+Without loss, the same. With one packet in ten lost, a key that lost its packet waited for
+QUIC's retransmission on the stream (~28 ms here, on loopback; on a WAN the loss timer scales
+with the round trip, so more), and ~5 ms (the first repeat) as a datagram; the worst case is
+both the datagram and its first repeat lost (the 20 ms repeat). On a real path the gain is
+larger than on loopback, and the same for pointer motion and clicks.
+
+## Where this leaves typing (summary)
+
+Per frame, typing at the 1080p headless desktop, before → after:
+
+| | before | after |
+|---|---|---|
+| server: key to encoded frame (sparse / fast typing) | 3.4 / 8.9 ms | 3.4 / 3.4 ms |
+| client: decode (typing pace) | 5.6 ms | 3.3 ms |
+| client: decoded to presented | 1.1–1.3 ms | 0.6 ms |
+| one lost input packet | a retransmission (≥ 1 RTT + ~25 ms) | ~5 ms |
+
+On the 7 ms direct path of the first measurements (key to screen 22 ms with video), that is
+~3 ms off every frame and ~5 ms more when typing fast: ~16–19 ms, level with VNC's 16 ms,
+not yet the 10–12 ms aimed at. What remains, in order of size: the network round trip
+(7 ms; 100 ms through a relay), the Mac's compositing (present to on screen, 6–11 ms, not
+counted in key to screen), the decoder's wake-up after a pause (~2 ms of the 3.3), and the
+encode (~2 ms at 1080p, ~4.5 ms at 5120×1440, until phase 4 encodes only the viewport).
+These numbers were taken on a relayed path (40–110 ms round trips), so key to screen itself
+could not show the gain; it should be measured again on the direct path or the home LAN.

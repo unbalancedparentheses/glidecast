@@ -190,6 +190,99 @@ pub fn udp_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
     Ok(s.into())
 }
 
+/// A client endpoint on `socket`. With `GLIDECAST_LOSS=P` (0 to 1) it drops that share of
+/// the packets it sends, at random: loss on the way to the server, for testing how input and
+/// acknowledgements cope (docs/benchmark.md). Without it, a plain endpoint.
+pub fn client_endpoint(socket: UdpSocket) -> io::Result<quinn::Endpoint> {
+    let runtime: Arc<dyn quinn::Runtime> = Arc::new(quinn::TokioRuntime);
+    let inner = runtime.wrap_udp_socket(socket)?;
+    let loss = std::env::var("GLIDECAST_LOSS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .filter(|p| *p > 0.0);
+    let socket: Arc<dyn quinn::AsyncUdpSocket> = match loss {
+        Some(p) => {
+            eprintln!(
+                "glidecast: dropping {:.0}% of the packets sent (GLIDECAST_LOSS)",
+                p * 100.0
+            );
+            Arc::new(Lossy {
+                inner,
+                threshold: (p.min(1.0) * u32::MAX as f64) as u32,
+                state: std::sync::atomic::AtomicU64::new(0x9E37_79B9_7F4A_7C15),
+            })
+        }
+        None => inner,
+    };
+    quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        None,
+        socket,
+        runtime,
+    )
+}
+
+/// A socket that loses some of what it sends (`client_endpoint`).
+#[derive(Debug)]
+struct Lossy {
+    inner: Arc<dyn quinn::AsyncUdpSocket>,
+    /// Out of u32::MAX: drop when the next random number is below it.
+    threshold: u32,
+    state: std::sync::atomic::AtomicU64,
+}
+
+impl Lossy {
+    /// xorshift64*: enough randomness for a test, no dependency.
+    fn drop_next(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let mut x = self.state.load(Ordering::Relaxed);
+        x ^= x >> 12;
+        x ^= x << 25;
+        x ^= x >> 27;
+        self.state.store(x, Ordering::Relaxed);
+        ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 32) as u32) < self.threshold
+    }
+}
+
+impl quinn::AsyncUdpSocket for Lossy {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn quinn::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit) -> io::Result<()> {
+        if self.drop_next() {
+            return Ok(()); // "sent"
+        }
+        self.inner.try_send(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut std::task::Context,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> std::task::Poll<io::Result<usize>> {
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    // One packet per send, so each is dropped on its own.
+    fn max_transmit_segments(&self) -> usize {
+        1
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
 fn provider() -> Arc<CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
@@ -479,6 +572,7 @@ mod tests {
                 version: wire::VERSION,
                 codecs: wire::codec::HEVC,
                 name: "test".into(),
+                features: 0,
             };
             write_msg(&mut send, &hello).await.unwrap();
             conn.send_datagram(vec![1, 2, 3].into()).unwrap();

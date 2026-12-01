@@ -10,6 +10,8 @@
 #   REV=0911bf7 scripts/bench-server.sh         an older server (from GitHub), to compare
 #   SERVER_ARGS="--fps 60" scripts/bench-server.sh
 #   ENCODER_OPTS=max_frame_size=60000 ...      more ffmpeg encoder options (experiments)
+#   LOSS=0.05 scripts/bench-server.sh          the probe loses 5% of the packets it sends
+#   INPUT_STREAM=1 scripts/bench-server.sh      input on the reliable stream, not datagrams
 #   GAP=125 scripts/bench-server.sh             the next key 125 ms after an answer (300)
 #
 # The probe, and unless REV says otherwise the server, are built from this working tree,
@@ -27,7 +29,8 @@ SERVER=$FLAKE
 
 ssh "$DESKTOP" N="$N" FILL="${FILL:-}" FLAKE="$FLAKE" SERVER="$SERVER" KEYS="${KEYS:-78,ff08}" \
   SIZE="${SIZE:-1920x1080}" GAP="${GAP:-300}" SERVER_ARGS="'${SERVER_ARGS:-}'" \
-  GLIDECAST_ENCODER_OPTS="'${ENCODER_OPTS:-}'" bash -s <<'REMOTE'
+  GLIDECAST_ENCODER_OPTS="'${ENCODER_OPTS:-}'" LOSS="${LOSS:-0}" \
+  INPUT_STREAM="${INPUT_STREAM:-}" bash -s <<'REMOTE'
 set -e
 FLAKE=path:$HOME/${FLAKE#path:}
 case $SERVER in path:*) SERVER=$FLAKE ;; esac
@@ -67,8 +70,10 @@ if [ -n "$FILL" ]; then
   GLIDECAST_FINGERPRINT=$fp GLIDECAST_PROBE_TYPE="$text" timeout 60 \
     "$dir/probe/bin/glidecast-probe" 127.0.0.1:7422 8 >/dev/null 2>&1 || true
 fi
-GLIDECAST_FINGERPRINT=$fp GLIDECAST_PROBE_KEYS=$N GLIDECAST_BENCH_KEYS=$KEYS GLIDECAST_PROBE_GAP_MS=$GAP timeout 300 \
+[ -n "$INPUT_STREAM" ] && export GLIDECAST_INPUT_STREAM=1
+GLIDECAST_LOSS=$LOSS GLIDECAST_FINGERPRINT=$fp GLIDECAST_PROBE_KEYS=$N GLIDECAST_BENCH_KEYS=$KEYS GLIDECAST_PROBE_GAP_MS=$GAP timeout 300 \
   "$dir/probe/bin/glidecast-probe" 127.0.0.1:7422 280 2> probe.log | grep '^probe keys'
 echo "keyframes: $(grep -c '^probe: keyframe' probe.log) $(grep '^probe: keyframe' probe.log | tr '\n' ' ')"
 grep -E 'encode_us' probe.log | tail -2 || true
+grep -E 'input as|lost \(beyond' probe.log server.log || true
 REMOTE

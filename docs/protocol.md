@@ -37,6 +37,7 @@ private network (Tailscale) as well; the protocol does not rely on that.
 |---|---|---|---|
 | Control: hello, config, pings, stats | bidirectional stream, kind 1 | both | client, first |
 | Input: pointer, buttons, scroll, keys | unidirectional stream, kind 2 | client → server | client |
+| Input, as datagrams (if agreed) | datagrams, kind 2 | client → server | — |
 | Cursor: shape, position | unidirectional stream, kind 3 | server → client | server |
 | Video | datagrams, kind 0 | server → client | — |
 | Video, reliably (keyframes) | one unidirectional stream per frame, kind 7 | server → client | server |
@@ -44,6 +45,9 @@ private network (Tailscale) as well; the protocol does not rely on that.
 Each stream begins with one byte, its kind. Reserved kinds: 4 viewport updates (phase 4),
 5 lossless tiles (phase 5), 6 window-manager events (phase 2/7). Reserved datagram kind:
 1 FEC parity (phase 6).
+
+Features are agreed in the handshake: `Hello.features` is what the client can do,
+`Welcome.features` what the server will do of it. Bit 1: input as datagrams.
 
 ### Session
 
@@ -66,13 +70,13 @@ addition can append fields); an unknown type is an error. Messages are at most 1
 
 | Type | Name | Body | Direction |
 |---|---|---|---|
-| 1 | Hello | u16 version, u8 codecs (bits: 1 H.264, 2 HEVC, 4 AV1), str name | c → s |
+| 1 | Hello | u16 version, u8 codecs (bits: 1 H.264, 2 HEVC, 4 AV1), str name, u8 features (bits: 1 input datagrams; absent is 0) | c → s |
 | 2 | Ping | u64 client_us | c → s |
 | 3 | KeyframeRequest | u8 loss (1: something was lost, so slow down; 0: nothing decodable yet) | c → s |
 | 4 | Config | u32 bitrate_kbps, u16 max_fps (0 = unchanged) | c → s |
 | 5 | ClientStats | u32 frames, u32 lost, u32 latency_us (median), u32 decode_us | c → s |
 | 6–31 | reserved (6: Viewport, phase 4) | | c → s |
-| 32 | Welcome | u16 version, u32 width, u32 height, str name | s → c |
+| 32 | Welcome | u16 version, u32 width, u32 height, str name, u8 features (those of Hello's it uses; absent is 0) | s → c |
 | 33 | Pong | u64 client_us (echoed), u64 server_us | s → c |
 | 34 | StreamStart | u16 stream, u8 codec, u32 width, u32 height, u32 source x, y, w, h | s → c |
 | 35 | ServerStats | u32 frames, u32 bytes, u32 capture_us, u32 encode_us, u32 keyframes, u32 rate_kbps (pacing) | s → c |
@@ -128,6 +132,27 @@ Frames are damage-driven: the server sends one only when the screen changed, at 
 when the client asks: `KeyframeRequest` is on the reliable control stream, and a client with
 nothing decodable asks again every couple of seconds. (`--gop N` on the server adds a
 keyframe every N frames as well; each is a whole picture, so the default is none.)
+
+## Input datagrams
+
+On the input stream one lost packet holds back every key behind it until QUIC resends it
+(a round trip or more). So when both sides agree (`features` bit 1), the client sends input
+as datagrams instead; the input stream is still opened, and used when a datagram can't be
+(the path allows none).
+
+| Bytes | Field |
+|---|---|
+| 0 | kind = 2 (input) |
+| 1–4 | u32 sequence number of the first event in this datagram |
+| 5– | events, oldest first, each framed as on a stream (u32 length, u8 type, body; types 64–67) |
+
+Every event gets the next sequence number (from 0, wrapping). Each datagram carries the
+newest events that fit, up to 16, so a lost datagram's events come again in the next. After
+the last event of a burst the same datagram is sent again 5, 20 and 60 ms later, so losing
+the last one (a key's release) costs milliseconds, not a stuck key. The server applies
+events in sequence order, each once: those numbered at or after the next it expects
+(wrapping comparison), skipping repeats and late arrivals. Events older than the 16 a
+datagram can hold, all of whose datagrams were lost, are gone; the server counts them.
 
 ## Clock offset and latency
 

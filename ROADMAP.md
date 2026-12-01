@@ -76,7 +76,9 @@ adding up.
       support rolling intra refresh, ffmpeg's `hevc_vaapi` doesn't expose it, and
       `max_frame_size` doesn't cap a keyframe (docs/benchmark.md): needs our own libva
       encoder. Done meanwhile: no periodic keyframes (`--gop 0`), only requested ones.
-- [ ] Input as datagrams, each repeating the last few events (no head-of-line blocking).
+- [x] Input as datagrams, each repeating the last few events (no head-of-line blocking):
+      sequence-numbered, deduplicated on the server, the last one repeated at 5/20/60 ms;
+      at 10% loss p95 30.7 → 10.0 ms key to encoded frame.
 - [ ] The overlay says whether the path is direct or relayed (Tailscale DERP): a relay adds
       more latency than everything above saves.
 

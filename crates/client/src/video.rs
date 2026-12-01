@@ -12,7 +12,8 @@ use std::time::{Duration, Instant};
 
 use glidecast_net::{self as net, Identity, KnownServers, Pin, quinn};
 use glidecast_proto::wire::{
-    self, Assembled, ClientStats, ClockSync, Msg, Reassembler, StreamKind, button,
+    self, Assembled, ClientStats, ClockSync, InputSender, Msg, Reassembler, StreamKind, button,
+    feature,
 };
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
@@ -265,13 +266,7 @@ impl Net {
             "0.0.0.0:0"
         };
         let socket = net::udp_socket(bind.parse().unwrap()).map_err(s)?;
-        let mut ep = quinn::Endpoint::new(
-            quinn::EndpointConfig::default(),
-            None,
-            socket,
-            Arc::new(quinn::TokioRuntime),
-        )
-        .map_err(s)?;
+        let mut ep = net::client_endpoint(socket).map_err(s)?;
         let id = Identity {
             cert: self.id.cert.clone(),
             key: self.id.key.clone_key(),
@@ -296,10 +291,17 @@ impl Net {
         send.write_all(&[StreamKind::Control as u8])
             .await
             .map_err(s)?;
+        // Input as datagrams unless GLIDECAST_INPUT_STREAM=1 (to compare).
+        let features = if std::env::var_os("GLIDECAST_INPUT_STREAM").is_some() {
+            0
+        } else {
+            feature::INPUT_DATAGRAMS
+        };
         let hello = Msg::Hello {
             version: wire::VERSION,
             codecs: decode::codecs(),
             name: hostname(),
+            features,
         };
         net::write_msg(&mut send, &hello).await.map_err(s)?;
         let mut input_stream = conn.open_uni().await.map_err(s)?;
@@ -308,14 +310,18 @@ impl Net {
             .await
             .map_err(s)?;
 
-        let (mut width, mut height, mut codec) = (0, 0, 0);
+        let (mut width, mut height, mut codec, mut datagrams) = (0, 0, 0, false);
         while codec == 0 {
             match net::read_msg(&mut recv).await.map_err(s)? {
                 Some(Msg::Welcome {
                     width: w,
                     height: h,
+                    features: f,
                     ..
-                }) => (width, height) = (w, h),
+                }) => {
+                    (width, height) = (w, h);
+                    datagrams = f & features & feature::INPUT_DATAGRAMS != 0;
+                }
                 Some(Msg::StreamStart { codec: c, .. }) => codec = c,
                 Some(Msg::Error { message }) => return Err(message),
                 Some(_) => {}
@@ -343,6 +349,10 @@ impl Net {
         let mut expire = tokio::time::interval(Duration::from_millis(50));
         let mut ping = tokio::time::interval(Duration::from_millis(500));
         let mut report = tokio::time::interval(Duration::from_secs(1));
+        // Input datagrams: the newest events, and when to send them again (after the last
+        // event of a burst, a few times, so that losing the last datagram loses nothing).
+        let mut inputs = InputSender::default();
+        let mut repeat: Option<(tokio::time::Instant, usize)> = None;
         loop {
             // Whatever is decodable now goes to the decoder; a loss asks for a keyframe.
             let wait = self.clock.lock().unwrap().rtt_us().unwrap_or(50_000) * 2 + 60_000;
@@ -396,7 +406,33 @@ impl Net {
                     None => return Ok(()),
                 },
                 Some(m) = input.recv() => {
-                    net::write_msg(&mut input_stream, &m).await.map_err(s)?;
+                    let max = conn.max_datagram_size().filter(|_| datagrams);
+                    let Some(max) = max else {
+                        net::write_msg(&mut input_stream, &m).await.map_err(s)?;
+                        continue;
+                    };
+                    // Everything queued goes in one datagram.
+                    inputs.push(&m);
+                    while let Ok(m) = input.try_recv() {
+                        inputs.push(&m);
+                    }
+                    if let Some(d) = inputs.datagram(max) {
+                        let _ = conn.send_datagram(d.into());
+                    }
+                    repeat = Some((tokio::time::Instant::now(), 0));
+                }
+                _ = async {
+                    match repeat {
+                        Some((t, n)) => tokio::time::sleep_until(t + INPUT_REPEATS[n]).await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if let (Some(max), Some((t, n))) = (conn.max_datagram_size(), repeat) {
+                        if let Some(d) = inputs.datagram(max) {
+                            let _ = conn.send_datagram(d.into());
+                        }
+                        repeat = (n + 1 < INPUT_REPEATS.len()).then_some((t, n + 1));
+                    }
                 }
                 Some(()) = key_rx.recv() => {
                     asked = Some(Instant::now());
@@ -438,6 +474,14 @@ impl Net {
         }
     }
 }
+
+/// After the last input datagram of a burst, it is sent again at these delays: a lost one
+/// (say, the last key's release) arrives a few milliseconds late instead of never.
+const INPUT_REPEATS: [Duration; 3] = [
+    Duration::from_millis(5),
+    Duration::from_millis(20),
+    Duration::from_millis(60),
+];
 
 /// A reliable frame stream's news, for the reassembler.
 enum Reliable {

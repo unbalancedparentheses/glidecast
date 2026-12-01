@@ -69,13 +69,7 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         "0.0.0.0:0"
     };
     let socket = net::udp_socket(bind.parse().unwrap()).map_err(|e| e.to_string())?;
-    let mut ep = quinn::Endpoint::new(
-        quinn::EndpointConfig::default(),
-        None,
-        socket,
-        Arc::new(quinn::TokioRuntime),
-    )
-    .map_err(|e| e.to_string())?;
+    let mut ep = net::client_endpoint(socket).map_err(|e| e.to_string())?;
     ep.set_default_client_config(net::client_config(id, pin.clone()).map_err(|e| e.to_string())?);
     let conn = ep
         .connect(target, net::SERVER_NAME)
@@ -94,6 +88,12 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         version: wire::VERSION,
         codecs: wire::codec::HEVC | wire::codec::H264,
         name: "probe".into(),
+        // Input datagrams unless GLIDECAST_INPUT_STREAM=1, as the client.
+        features: if std::env::var_os("GLIDECAST_INPUT_STREAM").is_some() {
+            0
+        } else {
+            wire::feature::INPUT_DATAGRAMS
+        },
     };
     net::write_msg(&mut send, &hello)
         .await
@@ -104,6 +104,8 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     let mut typing = std::env::var("GLIDECAST_PROBE_TYPE").ok();
+    let mut datagrams = false;
+    let inputs = Arc::new(std::sync::Mutex::new(wire::InputSender::default()));
     let mut size = (0u32, 0u32);
     let mut file = out.map(|p| std::fs::File::create(p).unwrap());
     let mut clock = ClockSync::default();
@@ -163,9 +165,13 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                     && first.is_some_and(|f| f.elapsed() > Duration::from_secs(2))
                     && let Some(sym) = b.next()
                 {
-                    for down in [true, false] {
-                        let m = Msg::Key { keysym: sym, evdev: 0, down };
-                        net::write_msg(&mut input, &m).await.map_err(|e| e.to_string())?;
+                    let keys = [true, false].map(|down| Msg::Key { keysym: sym, evdev: 0, down });
+                    if datagrams {
+                        send_datagrams(&conn, &inputs, &keys);
+                    } else {
+                        for m in &keys {
+                            net::write_msg(&mut input, m).await.map_err(|e| e.to_string())?;
+                        }
                     }
                 }
                 if bench.as_ref().is_some_and(KeyBench::done) {
@@ -181,7 +187,11 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                     clock.sample(client_us, server_us, now_us(start));
                 }
                 Some(Msg::ServerStats(s)) => eprintln!("probe: server {s:?}"),
-                Some(Msg::Welcome { width, height, .. }) => size = (width, height),
+                Some(Msg::Welcome { width, height, features, .. }) => {
+                    size = (width, height);
+                    datagrams = features & wire::feature::INPUT_DATAGRAMS != 0;
+                    eprintln!("probe: input as {}", if datagrams { "datagrams" } else { "a stream" });
+                }
                 Some(Msg::Error { message }) => return Err(message),
                 Some(m) => eprintln!("probe: {m:?}"),
                 None => return Err("the server closed control".into()),
@@ -229,6 +239,34 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         b.report();
     }
     Ok(())
+}
+
+/// Input as the client sends it: one datagram with the newest events, repeated after 5, 20
+/// and 60 ms.
+fn send_datagrams(
+    conn: &quinn::Connection,
+    inputs: &Arc<std::sync::Mutex<wire::InputSender>>,
+    msgs: &[Msg],
+) {
+    let Some(max) = conn.max_datagram_size() else {
+        return;
+    };
+    let d = {
+        let mut i = inputs.lock().unwrap();
+        for m in msgs {
+            i.push(m);
+        }
+        i.datagram(max)
+    };
+    let Some(d) = d else { return };
+    let _ = conn.send_datagram(d.clone().into());
+    let conn = conn.clone();
+    tokio::spawn(async move {
+        for ms in [5, 15, 40] {
+            tokio::time::sleep(Duration::from_millis(ms)).await;
+            let _ = conn.send_datagram(d.clone().into());
+        }
+    });
 }
 
 /// `GLIDECAST_PROBE_KEYS`: keys sent one at a time, each timed to the next frame received.
