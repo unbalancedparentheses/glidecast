@@ -89,7 +89,7 @@ niri actions run.
 | | |
 |---|---|
 | pinch | zoom around the pointer |
-| two-finger scroll | pans while zoomed in (⌥/Alt sends it to the desktop instead); fitted, it scrolls the desktop |
+| two-finger scroll | scrolls the desktop, fitted or zoomed onto a window (⌥/Alt pans); zoomed anywhere else, pans (⌥/Alt scrolls the desktop) |
 | two-finger double tap | zoom onto the window under the pointer; again, back to the whole desktop |
 | ⌃⌥ (Ctrl+Alt) 0 / 1 / = / - | fit, one desktop pixel per point, zoom in, out |
 | ⌃⌥F · ⌃⌥B · ⌃⌥S · ⌃⌥Q | follow niri's focus while zoomed on a window · the bar · stats · quit |

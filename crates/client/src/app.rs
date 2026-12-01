@@ -2,8 +2,8 @@
 //! keyboard going back to the desktop.
 //!
 //!   pinch                  zoom around the pointer
-//!   two-finger scroll      pans while zoomed in (Alt/⌥ sends it to the desktop instead); at
-//!                          the fitted size it scrolls the desktop
+//!   two-finger scroll      scrolls the desktop, fitted or zoomed onto a window (Alt/⌥ pans);
+//!                          zoomed anywhere else, pans (Alt/⌥ scrolls the desktop)
 //!   two-finger double tap  zoom onto the window under the pointer (it gets a click, so niri
 //!                          focuses it and centres its column); again: back to the whole desktop
 //!   Ctrl+Alt (⌃⌥) 0 fit · 1 one desktop pixel per point · = / - zoom · F follow focus on/off
@@ -427,9 +427,14 @@ impl App {
             }
             MouseScrollDelta::LineDelta(x, y) => (f64::from(x), f64::from(y), false),
         };
-        if self.vp.at.scale > self.vp.fit_scale() * 1.01 && precise && !self.mods.alt_key() {
+        // Zoomed onto a window, it already fills the view: scrolling is for what's in it (a
+        // terminal's scrollback), and ⌥ pans. Zoomed anywhere else, scrolling pans, and ⌥
+        // sends it to the desktop.
+        let on_window = matches!(self.mode, Mode::Window(_));
+        let zoomed = self.vp.at.scale > self.vp.fit_scale() * 1.01;
+        if zoomed && precise && on_window == self.mods.alt_key() {
             self.animation = None;
-            if let Mode::Window(_) = self.mode {
+            if on_window {
                 self.mode = Mode::Free;
             }
             self.vp.at = self.vp.panned(dx, dy);
