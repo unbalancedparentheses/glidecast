@@ -53,26 +53,65 @@ Everything is measured against these targets:
       is mapped and uploaded, and VideoToolbox's ~8 ms per frame is most of video's latency).
 - [ ] Replace VNC as the default (after measuring on the home LAN).
 
+## Phase 3½: the latency pipeline
+
+What game streaming does (Parsec, Moonlight, GeForce Now): the stages overlap instead of
+adding up.
+
+- [ ] Real-time decode, IOSurface straight into Metal (above).
+- [ ] 120 Hz on ProMotion; each frame presented the moment it's decoded.
+- [ ] Capture timed to the compositor's frames, not to a timer of ours.
+- [ ] Slices: each frame encoded, sent and decoded in pieces, overlapping.
+- [ ] Intra refresh instead of keyframes: no frame is ever big.
+- [ ] Input as datagrams, each repeating the last few events (no head-of-line blocking).
+- [ ] The overlay says whether the path is direct or relayed (Tailscale DERP): a relay adds
+      more latency than everything above saves.
+
 ## Phase 4: the viewport
 
 - [ ] Client sends its viewport (region + scale); server crops and scales on the GPU to the
       client's pixel size.
 - [ ] Overview stream of the whole desktop; local zoom/pan instant, refined by the viewport.
+- [ ] A client cache of every workspace and window's last picture (as RDP caches bitmaps):
+      going back to one is instant, and only what changed since is sent.
 - [x] Damage-driven: no frame when nothing changed (wlr-screencopy `copy_with_damage`).
 
 ## Phase 5: sharp text
 
 - [ ] Regions still for ~150 ms resent losslessly (zstd tiles) over the video.
+- [ ] Mixed coding, as RDP's graphics pipeline does: text and UI regions lossless, moving
+      regions as video, chosen per region from damage history.
+- [ ] Screen-content coding: AV1 (palette, intra block copy; the RX 9060 XT encodes it, Apple
+      Silicon M3+ decodes it) measured against HEVC on terminals and editors.
 
 ## Phase 6: hostile networks
 
 - [ ] Delay-based rate control (GCC-style). Today: pacing with loss-driven AIMD, capture
       held back while the link drains.
-- [ ] FEC on video datagrams; reference-frame invalidation instead of keyframes on loss.
+- [ ] ECN / L4S: the network marks congestion before queues build (quinn and Apple support it).
+- [ ] Loss recovery by RTT, as WebRTC does: retransmit what's lost (NACK) when the round trip
+      is short, FEC when it's long.
+- [ ] Long-term reference frames: after a loss, the next frame builds on one the client
+      acknowledged, instead of a keyframe (Zoom, NVIDIA's reference-frame invalidation).
+- [ ] Temporal layers (SVC): frames can be dropped under pressure without breaking the ones
+      after them.
+- [ ] State, not a stream (mosh's SSP): after a loss, send the newest picture, never a stale one.
 - [ ] Degrade overview first, then viewport fps, then resolution.
 - [ ] Survive Wi-Fi changes and sleep (QUIC connection migration).
 
-## Phase 7: window-manager native
+## Phase 7: prediction
+
+Show on the client what will very likely happen, then correct it when the real picture
+arrives; away from home, this is what makes it feel local.
+
+- [ ] Typing: draw the typed character at the cursor, in the terminal's font, at once (mosh's
+      local echo), for terminals that are at a prompt or in an editor.
+- [ ] Scrolling: move the picture already there at once; fill in the revealed lines as they
+      arrive.
+- [ ] niri's actions (focus a column, switch workspace, move a window): played locally from
+      the cache and niri's geometry, the real frames replacing them.
+
+## Phase 8: window-manager native
 
 - [ ] Viewport follows focus.
 - [ ] Per-window streams, including windows scrolled off-screen; pin a remote window as its
@@ -80,14 +119,14 @@ Everything is measured against these targets:
 - [ ] Attention-aware bitrate: focused window and cursor area first.
 - [ ] Warm a workspace's stream on hover.
 
-## Phase 8: beyond niri, beyond GPUs
+## Phase 9: beyond niri, beyond GPUs
 
 - [ ] Software encode (x264 zerolatency / OpenH264) and a lossless tile mode for weak hosts.
 - [ ] Adapters: sway/i3, Hyprland, KDE (KWin over D-Bus), GNOME (Shell extension).
 - [ ] Input through libei (GNOME, KDE).
 - [ ] Headless virtual outputs.
 
-## Phase 9: public release
+## Phase 10: public release
 
 - [ ] Protocol spec (`docs/protocol.md`), packaging (Nix, Homebrew), docs, demo.
 
