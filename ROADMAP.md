@@ -116,7 +116,10 @@ adding up.
 - [ ] State, not a stream (mosh's SSP): after a loss, send the newest picture, never a stale one. Done
       for a link that falls behind: capture skips to the newest picture (logged).
 - [ ] Degrade overview first, then viewport fps, then resolution.
-- [ ] Survive Wi-Fi changes and sleep (QUIC connection migration).
+- [x] Survive Wi-Fi changes and sleep: QUIC keep-alive and migration (a fresh socket on
+      waking), and when the connection dies the client keeps its picture, dimmed, and
+      reconnects with backoff forever; the server hands a reconnecting client its warm
+      pipeline. Not yet tried across a real Wi-Fi change or lid close.
 
 ## Phase 7: prediction
 

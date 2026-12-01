@@ -42,7 +42,8 @@ pub struct Sender {
     dry: bool,
     /// The last pointer position and buttons sent: only changes go out.
     last: Mutex<(f32, f32, u8)>,
-    size: AtomicU32,
+    /// The desktop's size (width << 16 | height), updated on a reconnect.
+    size: Arc<AtomicU32>,
 }
 
 impl Sender {
@@ -105,6 +106,12 @@ impl Sender {
     }
 }
 
+/// The connection's state, for the window: up, or down and being retried (why it went down).
+pub enum Link {
+    Up,
+    Down(String),
+}
+
 pub struct Connection {
     pub sender: Arc<Sender>,
     pub width: usize,
@@ -118,13 +125,16 @@ pub struct Connection {
 
 /// Connect to the server at `addr` (host:port), trusting `fingerprint` or what
 /// `known_servers` says (else the first one seen, remembered). Returns once the server has
-/// said hello; frames then arrive in the slot, with `wake` after each, and `closed` once.
+/// said hello; frames then arrive in the slot, with `wake` after each. When the connection
+/// drops it is made again, for as long as it takes, with `on_link` told; `closed` (once)
+/// only when it can't ever work (refused, a server that isn't the pinned one).
 pub fn connect(
     addr: &str,
     fingerprint: Option<String>,
     dry: bool,
-    wake: impl Fn() + Send + 'static,
+    wake: impl Fn() + Send + Sync + 'static,
     on_niri: impl Fn(String) + Send + Sync + 'static,
+    on_link: impl Fn(Link) + Send + Sync + 'static,
     closed: impl FnOnce(String) + Send + 'static,
 ) -> Result<Connection, String> {
     let dir = net::config_dir();
@@ -143,6 +153,7 @@ pub fn connect(
     let slot: Slot = Arc::default();
     let stats = Arc::new(Stats::new("video"));
     let clock = Arc::new(Mutex::new(ClockSync::default()));
+    let size = Arc::new(AtomicU32::new(0));
     let net_side = Net {
         addr: addr.to_string(),
         id,
@@ -150,6 +161,10 @@ pub fn connect(
         slot: slot.clone(),
         stats: stats.clone(),
         clock: clock.clone(),
+        size: size.clone(),
+        wake: Arc::new(wake),
+        on_niri: Arc::new(on_niri),
+        on_link: Arc::new(on_link),
     };
     thread::Builder::new()
         .name("network".into())
@@ -158,7 +173,7 @@ pub fn connect(
                 .enable_all()
                 .build()
                 .unwrap();
-            let why = rt.block_on(net_side.run(in_rx, ready_tx, Box::new(wake), Arc::new(on_niri)));
+            let why = rt.block_on(net_side.run(in_rx, ready_tx));
             closed(why);
         })
         .unwrap();
@@ -187,7 +202,7 @@ pub fn connect(
         tx: in_tx,
         dry,
         last: Mutex::new((-1.0, -1.0, 0)),
-        size: AtomicU32::new(((width as u32) << 16) | height as u32),
+        size,
     });
     Ok(Connection {
         sender,
@@ -204,6 +219,7 @@ pub fn connect(
 type Ready = mpsc::Sender<Result<(usize, usize, bool), String>>;
 
 type OnNiri = Arc<dyn Fn(String) + Send + Sync>;
+type Wake = Arc<dyn Fn() + Send + Sync>;
 
 struct Net {
     addr: String,
@@ -212,6 +228,56 @@ struct Net {
     slot: Slot,
     stats: Arc<Mutex<Stats>>,
     clock: Arc<Mutex<ClockSync>>,
+    size: Arc<AtomicU32>,
+    wake: Wake,
+    on_niri: OnNiri,
+    on_link: Arc<dyn Fn(Link) + Send + Sync>,
+}
+
+/// Waits between attempts to reconnect: quick at first, then every few seconds, forever.
+const RETRY: [Duration; 5] = [
+    Duration::from_millis(200),
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(3),
+];
+
+/// Reasons that no retry will fix.
+fn permanent(why: &str) -> bool {
+    [
+        "not authorized",
+        "protocol version",
+        "can't decode",
+        "certificate",
+        "fingerprint",
+    ]
+    .iter()
+    .any(|w| why.contains(w))
+}
+
+/// Notices the machine waking from sleep: the wall clock runs on during sleep, the monotonic
+/// clock (macOS: uptime) doesn't, so after a sleep the first is ahead.
+struct SleepWatch {
+    wall: std::time::SystemTime,
+    mono: Instant,
+}
+
+impl SleepWatch {
+    fn new() -> Self {
+        SleepWatch {
+            wall: std::time::SystemTime::now(),
+            mono: Instant::now(),
+        }
+    }
+
+    /// True once after a sleep of more than a few seconds.
+    fn woke(&mut self) -> bool {
+        let wall = self.wall.elapsed().unwrap_or_default();
+        let slept = wall.saturating_sub(self.mono.elapsed()) > Duration::from_secs(3);
+        *self = SleepWatch::new();
+        slept
+    }
 }
 
 fn s(e: impl std::fmt::Display) -> String {
@@ -229,33 +295,69 @@ fn closed_why(e: &quinn::ConnectionError) -> String {
 }
 
 impl Net {
-    async fn run(
-        self,
-        mut input: UnboundedReceiver<Msg>,
-        ready: Ready,
-        wake: Box<dyn Fn() + Send>,
-        on_niri: OnNiri,
-    ) -> String {
-        let conn = match self.connect().await {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = ready.send(Err(e.clone()));
-                return e;
+    /// Connect, and again whenever the connection drops, until the window goes (the input
+    /// channel closes) or the server refuses for good. The first failure is final: a wrong
+    /// address should fail at once, not retry forever.
+    async fn run(mut self, mut input: UnboundedReceiver<Msg>, ready: Ready) -> String {
+        let mut up_once = false;
+        let mut attempt = 0;
+        loop {
+            let why = match self.connect().await {
+                Ok((ep, conn)) => {
+                    attempt = 0;
+                    if up_once {
+                        eprintln!("glidecast: connected again");
+                        (self.on_link)(Link::Up);
+                    }
+                    let r = self.session(&ep, &conn, &mut input, &ready).await;
+                    up_once = true;
+                    // The certificate seen is the one to insist on from now on.
+                    if self.pin.expected.is_none() {
+                        let seen = self.pin.seen.lock().unwrap().clone();
+                        self.pin = Arc::new(Pin {
+                            expected: seen,
+                            ..Default::default()
+                        });
+                    }
+                    let why = match r {
+                        Ok(()) => "the server closed the connection".to_string(),
+                        Err(e) => conn.close_reason().map_or(e, |r| closed_why(&r)),
+                    };
+                    conn.close(0u32.into(), b"reconnecting");
+                    why
+                }
+                Err(e) => e,
+            };
+            if !up_once || permanent(&why) {
+                let _ = ready.send(Err(why.clone()));
+                return why;
             }
-        };
-        match self.session(&conn, &mut input, &ready, wake, on_niri).await {
-            Ok(()) => "the server closed the connection".into(),
-            Err(e) => {
-                let e = conn.close_reason().map_or(e, |r| closed_why(&r));
-                let _ = ready.send(Err(e.clone()));
-                e
+            if input.is_closed() {
+                return why;
+            }
+            if attempt == 0 {
+                eprintln!("glidecast: connection lost ({why}); reconnecting");
+            }
+            (self.on_link)(Link::Down(why));
+            // Wait, quick at first; at once on waking from sleep. Input meanwhile is dropped:
+            // clicks and keys from before the outage mustn't land after it.
+            let wait = RETRY[attempt.min(RETRY.len() - 1)];
+            attempt += 1;
+            let (start, mut watch) = (Instant::now(), SleepWatch::new());
+            while start.elapsed() < wait {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                while input.try_recv().is_ok() {}
+                if watch.woke() {
+                    eprintln!("glidecast: woke from sleep; reconnecting now");
+                    break;
+                }
             }
         }
     }
 
     /// Every address the name resolves to, IPv4 first (a server bound to one address
     /// answers on that family only), until one answers.
-    async fn connect(&self) -> Result<quinn::Connection, String> {
+    async fn connect(&self) -> Result<(quinn::Endpoint, quinn::Connection), String> {
         let mut addrs: Vec<_> = tokio::net::lookup_host(&self.addr)
             .await
             .map_err(|e| format!("{}: {e}", self.addr))?
@@ -272,7 +374,10 @@ impl Net {
         Err(why)
     }
 
-    async fn connect_to(&self, target: std::net::SocketAddr) -> Result<quinn::Connection, String> {
+    async fn connect_to(
+        &self,
+        target: std::net::SocketAddr,
+    ) -> Result<(quinn::Endpoint, quinn::Connection), String> {
         let bind = if target.is_ipv6() {
             "[::]:0"
         } else {
@@ -287,7 +392,7 @@ impl Net {
         ep.set_default_client_config(net::client_config(id, self.pin.clone()).map_err(s)?);
         let connecting = ep.connect(target, net::SERVER_NAME).map_err(s)?;
         match tokio::time::timeout(Duration::from_secs(4), connecting).await {
-            Ok(Ok(c)) => Ok(c),
+            Ok(Ok(c)) => Ok((ep, c)),
             Ok(Err(e)) => Err(format!("{} ({target}): {}", self.addr, closed_why(&e))),
             Err(_) => Err(format!("{} ({target}): no answer", self.addr)),
         }
@@ -295,12 +400,12 @@ impl Net {
 
     async fn session(
         &self,
+        ep: &quinn::Endpoint,
         conn: &quinn::Connection,
         input: &mut UnboundedReceiver<Msg>,
         ready: &Ready,
-        wake: Box<dyn Fn() + Send>,
-        on_niri: OnNiri,
     ) -> Result<(), String> {
+        let on_niri = self.on_niri.clone();
         let (mut send, mut recv) = conn.open_bi().await.map_err(s)?;
         send.write_all(&[StreamKind::Control as u8])
             .await
@@ -346,13 +451,15 @@ impl Net {
                 None => return Err("the server ended the session".into()),
             }
         }
+        self.size
+            .store((width << 16) | (height & 0xFFFF), Ordering::Relaxed);
         let _ = ready.send(Ok((width as usize, height as usize, wm)));
 
         // Decoding on its own thread: frames in, pictures to the slot.
         let (frames_tx, frames_rx) = mpsc::channel::<(wire::Frame, u64)>();
         let (key_tx, mut key_rx) = unbounded_channel();
         {
-            let (slot, stats) = (self.slot.clone(), self.stats.clone());
+            let (slot, stats, wake) = (self.slot.clone(), self.stats.clone(), self.wake.clone());
             thread::Builder::new()
                 .name("decode".into())
                 .spawn(move || decode_loop(codec, frames_rx, slot, stats, wake, key_tx))
@@ -371,6 +478,13 @@ impl Net {
         // event of a burst, a few times, so that losing the last datagram loses nothing).
         let mut inputs = InputSender::default();
         let mut repeat: Option<(tokio::time::Instant, usize)> = None;
+        // A dead path shows as silence (pongs come every 500 ms): give up on it after a few
+        // seconds, well before QUIC's idle timeout, and at once after waking from sleep if
+        // moving to a fresh socket (QUIC migration) brings nothing back.
+        let mut heard = Instant::now();
+        let mut watch = SleepWatch::new();
+        let mut woke: Option<Instant> = None;
+        let mut check = tokio::time::interval(Duration::from_millis(250));
         loop {
             // Whatever is decodable now goes to the decoder; a loss asks for a keyframe.
             let wait = self.clock.lock().unwrap().rtt_us().unwrap_or(50_000) * 2 + 60_000;
@@ -392,8 +506,27 @@ impl Net {
                 }
             }
             tokio::select! {
+                _ = check.tick() => {
+                    if watch.woke() {
+                        eprintln!("glidecast: woke from sleep; trying a fresh socket");
+                        woke = Some(Instant::now());
+                        let bind = if conn.remote_address().is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+                        if let Ok(sock) = net::udp_socket(bind.parse().unwrap()) {
+                            let _ = ep.rebind(sock);
+                        }
+                        let m = Msg::Ping { client_us: now_us() };
+                        net::write_msg(&mut send, &m).await.map_err(s)?;
+                    }
+                    if woke.is_some_and(|w| heard < w && w.elapsed() > Duration::from_secs(2)) {
+                        return Err("nothing from the server after waking from sleep".into());
+                    }
+                    if heard.elapsed() > Duration::from_secs(5) {
+                        return Err("nothing from the server for 5 s".into());
+                    }
+                }
                 d = conn.read_datagram() => {
                     let d = d.map_err(|e| closed_why(&e))?;
+                    heard = Instant::now();
                     self.stats.lock().unwrap().received(d.len());
                     if let Err(e) = reasm.push(&d, now_us()) {
                         eprintln!("glidecast: bad datagram: {e}");
@@ -413,6 +546,7 @@ impl Net {
                 }
                 m = net::read_msg(&mut recv) => match m.map_err(s)? {
                     Some(Msg::Pong { client_us, server_us }) => {
+                        heard = Instant::now();
                         let mut c = self.clock.lock().unwrap();
                         c.sample(client_us, server_us, now_us());
                         self.stats.lock().unwrap().rtt_us = c.rtt_us();
@@ -552,7 +686,7 @@ fn decode_loop(
     frames: mpsc::Receiver<(wire::Frame, u64)>,
     slot: Slot,
     stats: Arc<Mutex<Stats>>,
-    wake: Box<dyn Fn() + Send>,
+    wake: Wake,
     key: UnboundedSender<()>,
 ) {
     let mut dec = match Decoder::new(codec) {

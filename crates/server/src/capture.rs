@@ -150,6 +150,10 @@ pub struct Capturer {
     last: Option<(usize, u64, u64)>,
 }
 
+// Wayland objects and mapped buffers, used by one thread at a time: moved to another only
+// between sessions (a warm pipeline handed to the next client), never shared.
+unsafe impl Send for Capturer {}
+
 pub enum Next<'a> {
     Frame(Frame<'a>),
     Idle,
@@ -334,6 +338,25 @@ impl Capturer {
     /// The last frame captured, again (its buffer is not written until the copy after next).
     pub fn last(&self) -> Option<Frame<'_>> {
         self.last.map(|(i, c, r)| self.frame(i, c, r))
+    }
+
+    /// The next frame now, whatever the damage: for a client that has nothing to show yet
+    /// (connected, or asking for a keyframe) while the screen is still. A copy already filled
+    /// is kept (it is recent); one still waiting for damage is replaced by a plain copy,
+    /// which the compositor fills with its next frame.
+    pub fn capture_now(&mut self, stop: &dyn Fn() -> bool) -> Result<()> {
+        self.queue
+            .dispatch_pending(&mut self.state)
+            .map_err(|e| e.to_string())?;
+        if self.in_flight.is_some() && (self.state.frame.ready.is_some() || self.state.frame.failed)
+        {
+            return Ok(());
+        }
+        if let Some((frame, _)) = self.in_flight.take() {
+            frame.destroy();
+        }
+        self.request(stop, false)?;
+        Ok(())
     }
 
     /// Forget the copy waiting (it may hold a picture from a while ago, captured while we

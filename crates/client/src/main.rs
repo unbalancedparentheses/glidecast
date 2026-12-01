@@ -92,6 +92,14 @@ fn main() {
     {
         use winit::platform::macos::EventLoopBuilderExtMacOS;
         builder.with_default_menu(false);
+        // A benchmark runs beside whatever the user is doing: no Dock icon, no menu bar, and
+        // never made the active app (its window would take the keyboard).
+        if bench.is_some() {
+            use winit::platform::macos::ActivationPolicy;
+            builder
+                .with_activation_policy(ActivationPolicy::Accessory)
+                .with_activate_ignoring_other_apps(false);
+        }
     }
     let event_loop = builder.build().expect("an event loop");
     let proxy = event_loop.create_proxy();
@@ -120,6 +128,10 @@ fn main() {
                     if let Some(ev) = niri::Event::parse(&line) {
                         let _ = niri_events.lock().unwrap().send_event(UserEvent::Niri(ev));
                     }
+                },
+                {
+                    let link = std::sync::Mutex::new(proxy.clone());
+                    move |l| drop(link.lock().unwrap().send_event(UserEvent::Link(l)))
                 },
                 move |why| drop(closed.send_event(UserEvent::Closed(why))),
             )

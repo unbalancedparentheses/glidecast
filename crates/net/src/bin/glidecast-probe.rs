@@ -137,6 +137,12 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         loop {
             match reasm.poll(now_us(start), 200_000) {
                 Assembled::Frame(f) => {
+                    if first.is_none() {
+                        println!(
+                            "probe: first frame {} ms after starting",
+                            start.elapsed().as_millis()
+                        );
+                    }
                     first.get_or_insert(Instant::now());
                     frames += 1;
                     bytes += f.data.len() as u64;

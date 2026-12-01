@@ -15,7 +15,7 @@ use crate::decode::{Nv12, Picture};
 use crate::zrle::Area;
 
 const SHADER: &str = r"
-struct U { rect: vec4<f32>, step: vec2<f32>, taps: i32, pad: i32 };
+struct U { rect: vec4<f32>, step: vec2<f32>, taps: i32, bright: f32 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var t: texture_2d<f32>;
 @group(0) @binding(2) var s: sampler;
@@ -33,7 +33,7 @@ struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 @fragment fn fmain(i: V) -> @location(0) vec4<f32> {
     let n = u.taps;
     if n <= 1 {
-        return vec4<f32>(textureSampleLevel(t, s, i.uv, 0.0).rgb, 1.0);
+        return vec4<f32>(textureSampleLevel(t, s, i.uv, 0.0).rgb * u.bright, 1.0);
     }
     var acc = vec3<f32>(0.0);
     for (var a = 0; a < n; a++) {
@@ -42,7 +42,7 @@ struct V { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
             acc += textureSampleLevel(t, s, i.uv + off * u.step, 0.0).rgb;
         }
     }
-    return vec4<f32>(acc / f32(n * n), 1.0);
+    return vec4<f32>(acc / f32(n * n) * u.bright, 1.0);
 }
 ";
 
@@ -105,7 +105,8 @@ struct Uniforms {
     rect: [f32; 4],
     step: [f32; 2],
     taps: i32,
-    pad: i32,
+    /// Multiplies the colour: 1, or less to dim (the desktop while reconnecting).
+    bright: f32,
 }
 
 /// Where and how to draw one quad: its corners in normalised device coordinates (left, top,
@@ -117,6 +118,8 @@ pub struct Draw {
     pub step: [f32; 2],
     pub taps: i32,
     pub nearest: bool,
+    /// 1 as it is, less to dim it.
+    pub bright: f32,
 }
 
 struct Quad {
@@ -749,7 +752,7 @@ impl Renderer {
                     rect: d.rect,
                     step: d.step,
                     taps: d.taps,
-                    pad: 0,
+                    bright: d.bright,
                 };
                 self.queue.write_buffer(buf, 0, bytemuck::bytes_of(&u));
                 pass.set_bind_group(0, if d.nearest { &q.nearest } else { &q.linear }, &[]);

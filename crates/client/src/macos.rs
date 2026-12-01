@@ -162,3 +162,21 @@ impl Drop for Refresh {
         self.link.invalidate();
     }
 }
+
+/// Fully transparent and click-through, but still on screen as far as the compositor goes
+/// (frames are presented and timed as usual): `--bench`'s window, so it can't be mistaken
+/// for the viewer or catch the user's clicks.
+pub fn invisible(window: &winit::window::Window) {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let Ok(h) = window.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::AppKit(h) = h.as_raw() else {
+        return;
+    };
+    let view: &NSView = unsafe { h.ns_view.cast().as_ref() };
+    if let Some(w) = view.window() {
+        w.setAlphaValue(0.0);
+        w.setIgnoresMouseEvents(true);
+    }
+}

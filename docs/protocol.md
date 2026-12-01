@@ -65,6 +65,31 @@ compositor it captures.
 
 One client at a time: a new client replaces the current one.
 
+The first frame goes out at once, whatever the damage (a plain copy, not one that waits for
+the screen to change), and so does a frame for each new `KeyframeRequest`: a client with
+nothing to show doesn't wait for the desktop to move.
+
+### Losing the connection
+
+QUIC keeps the connection alive (a keep-alive every 2 s, closed after 10 s of silence) and
+lets the client's address change under it (migration: a new Wi-Fi network, a relayed path
+becoming direct). When it dies anyway (sleep, a long outage, the server restarted), the
+client keeps its window and last picture, dimmed, says "reconnecting… N s" and why, and
+connects again: after 0.2, 0.5, 1 and 2 s, then every 3 s, for as long as it takes. It
+treats 5 s without a pong (pings go every 500 ms) as dead, without waiting for QUIC's idle
+timeout. On waking from sleep (the wall clock jumped ahead of the monotonic one) it moves to
+a fresh socket at once (explicit migration) and reconnects if nothing comes back within
+2 s; a client already retrying retries at once. A new session starts as the first did
+(Hello, Welcome with the desktop's size, a keyframe), and the niri event stream starts over
+with niri's full state. Input made while disconnected is dropped, not replayed, and keys and
+buttons held are forgotten (the server's virtual keyboard and pointer go with the old
+session). Only the first connection failing, or a refusal that retrying can't fix (not
+authorized, another protocol version, a certificate that isn't the pinned one), ends the
+client.
+
+The server keeps the capture and encode pipeline of a session that ended for 60 s, and
+hands it to the next client, with a keyframe, instead of starting it again.
+
 ## Messages on streams
 
 Each message is `u32 length` (of what follows), `u8 type`, then the body. Strings are a

@@ -513,6 +513,31 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
 type Ready = tokio::sync::oneshot::Sender<Result<(u32, u32, String), String>>;
 
 /// The video thread: capture, encode, send, until the session stops.
+/// The capture and encode pipeline the last session left, and when: the next client within
+/// [`WARM_FOR`] (a reconnect) takes it over instead of starting the compositor connection,
+/// buffers and encoder again.
+struct Warm {
+    cap: Capturer,
+    enc: Encoder,
+    since: Instant,
+}
+
+static WARM: Mutex<Option<Warm>> = Mutex::new(None);
+const WARM_FOR: Duration = Duration::from_secs(60);
+
+/// Keep the pipeline for the next client; drop it after a while if none comes.
+fn keep_warm(cap: Capturer, enc: Encoder) {
+    let since = Instant::now();
+    *WARM.lock().unwrap() = Some(Warm { cap, enc, since });
+    thread::spawn(move || {
+        thread::sleep(WARM_FOR);
+        let mut w = WARM.lock().unwrap();
+        if w.as_ref().is_some_and(|w| w.since == since) {
+            *w = None;
+        }
+    });
+}
+
 fn video(
     conn: quinn::Connection,
     shared: Arc<Shared>,
@@ -520,7 +545,28 @@ fn video(
     ready: Ready,
     rt: tokio::runtime::Handle,
 ) {
+    let warm = WARM
+        .lock()
+        .unwrap()
+        .take()
+        .filter(|w| w.since.elapsed() < WARM_FOR);
     let started = (|| {
+        if let Some(Warm {
+            mut cap,
+            mut enc,
+            since,
+        }) = warm
+        {
+            let (w, h) = cap.size()?;
+            enc.set_bitrate(config.settings.bitrate_kbps);
+            enc.request_keyframe();
+            eprintln!(
+                "glidecast-server: capturing {} ({w}x{h}) again, the pipeline kept from {} ms ago",
+                cap.output_name,
+                since.elapsed().as_millis()
+            );
+            return Ok((cap, enc, w, h));
+        }
         let mut cap = Capturer::new(
             config.output.as_deref(),
             config.device.as_deref(),
@@ -544,6 +590,13 @@ fn video(
         }
     };
     let _ = ready.send(Ok((w, h, cap.output_name.clone())));
+    // Whether the pipeline is still good for the next client when this one goes.
+    let mut healthy = true;
+    // The first frame, and one for each new keyframe request, is captured at once, not when
+    // something on the screen next changes: a client with nothing to show mustn't wait for
+    // the desktop to move.
+    let mut want_now = true;
+    let mut asked_before = false;
 
     let stop = || shared.stop.load(Ordering::Relaxed);
     let pacer = Pacer::new(conn.clone(), config.rate, config.max_rate);
@@ -591,9 +644,21 @@ fn video(
             Some(Err(e)) => {
                 eprintln!("glidecast-server: capture: {e}");
                 conn.close(2u32.into(), format!("capture: {e}").as_bytes());
+                healthy = false;
                 break;
             }
         };
+        let asked = shared.keyframe.load(Ordering::Relaxed);
+        if want_now || (asked && !asked_before) {
+            want_now = false;
+            if let Err(e) = cap.capture_now(&stop) {
+                eprintln!("glidecast-server: capture: {e}");
+                conn.close(2u32.into(), format!("capture: {e}").as_bytes());
+                healthy = false;
+                break;
+            }
+        }
+        asked_before = asked;
         if did {
             skipped += 1;
             if last_skip_log.elapsed() > Duration::from_secs(5) {
@@ -628,6 +693,7 @@ fn video(
             Err(e) => {
                 eprintln!("glidecast-server: capture: {e}");
                 conn.close(2u32.into(), format!("capture: {e}").as_bytes());
+                healthy = false;
                 break;
             }
         };
@@ -655,6 +721,7 @@ fn video(
             Err(e) => {
                 eprintln!("glidecast-server: encode: {e}");
                 conn.close(2u32.into(), format!("encode: {e}").as_bytes());
+                healthy = false;
                 break;
             }
         };
@@ -721,4 +788,7 @@ fn video(
         }
     }
     pacer.stop();
+    if healthy {
+        keep_warm(cap, enc);
+    }
 }

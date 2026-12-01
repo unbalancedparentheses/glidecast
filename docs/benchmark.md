@@ -302,3 +302,31 @@ intervals or more, the server drops that copy and asks for the screen as it is (
 without damage, which also catches an animation that ended meanwhile), and logs it. Tested
 at 3840×2160 with pacing capped at 1 Mbit/s: `the link is behind (725 ms held back):
 skipping to the newest picture`.
+
+## Reconnecting, and the first frame (2026-12-01)
+
+A client and a server of my own (headless sway, port 7421; not the user's service), on an
+8 ms path that evening: the server frozen (SIGSTOP) for 8 s, resumed, then killed and
+started again 4 s later, while the client typed 60 keys. The client said `connection lost
+(nothing from the server for 5 s); reconnecting` and `connected again` both times, carried
+on typing, and lost the 5 keys sent while it was down (dropped on purpose, not replayed);
+on the first reconnect the server reused the pipeline (`capturing HEADLESS-1 again, the
+pipeline kept from 3 ms ago`).
+
+First frame, a probe connecting to a still screen (from start to its first frame):
+
+| | niri, 5120×1440 (live, view-only) | sway, 1920×1080 |
+|---|---|---|
+| before (0911bf7) | 71–109 ms | 16–36 ms |
+| after, a new pipeline | 39 ms | 33 ms |
+| after, the pipeline kept from the last client | **10–13 ms** | 7 ms |
+
+(The screen in those runs wasn't perfectly still, so the old server's copy didn't wait long;
+on a really still niri desktop it waited until something changed, seconds, which the
+plain first copy fixes.)
+
+Benchmark windows on the Mac (`--bench`) no longer take the keyboard: the app runs as an
+accessory (no Dock icon, no menu bar), is never activated, and its window is transparent and
+click-through (it still draws and presents, so the timings hold; `presentedTime` isn't
+reported for it, so key to glass needs a normal window). Checked: the frontmost app was the
+same before, during and after each run.

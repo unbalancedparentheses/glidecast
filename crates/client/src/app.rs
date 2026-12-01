@@ -47,6 +47,8 @@ pub enum UserEvent {
     /// The connection ended, and why.
     Closed(String),
     Niri(niri::Event),
+    /// The video connection went down (being retried) or came back.
+    Link(video::Link),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -246,6 +248,8 @@ pub struct App {
     /// Scrolling not yet sent as whole wheel clicks.
     wheel: (f64, f64),
     title: String,
+    /// The connection is down since then, and why: the picture is dimmed, a note says so.
+    link_down: Option<(Instant, String)>,
     /// macOS: the display at 120 Hz while there is activity.
     #[cfg(target_os = "macos")]
     refresh: Option<crate::macos::Refresh>,
@@ -290,6 +294,7 @@ impl App {
             mods: ModifiersState::empty(),
             wheel: (0.0, 0.0),
             title: title.into(),
+            link_down: None,
             #[cfg(target_os = "macos")]
             refresh: None,
         }
@@ -685,23 +690,32 @@ impl App {
             step: [(per / self.vp.desk.w) as f32, (per / self.vp.desk.h) as f32],
             taps: per.ceil().clamp(1.0, 6.0) as i32,
             nearest: per <= 0.5,
+            bright: if self.link_down.is_some() { 0.35 } else { 1.0 },
         };
         let bar = self.bar_shown.then(|| Draw {
             rect: ndc(0.0, f64::from(top), wf, hf),
             step: [0.0; 2],
             taps: 1,
             nearest: true,
+            bright: 1.0,
         });
-        // The stats overlay, top left, repainted twice a second.
-        if self.stats_shown {
+        // The stats overlay, top left, repainted twice a second; or, while the connection is
+        // down, a note of it in the middle.
+        if self.stats_shown || self.link_down.is_some() {
             let due = self
                 .stats_painted
                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
             if due {
-                let lines = {
-                    let mut st = self.stats.lock().unwrap();
-                    st.tick();
-                    st.lines()
+                let lines = match &self.link_down {
+                    Some((since, why)) => vec![
+                        format!("reconnecting… {} s", since.elapsed().as_secs()),
+                        why.clone(),
+                    ],
+                    None => {
+                        let mut st = self.stats.lock().unwrap();
+                        st.tick();
+                        st.lines()
+                    }
                 };
                 let (img, size) = self.bar.panel(&lines, s);
                 self.renderer
@@ -719,12 +733,22 @@ impl App {
             .unwrap()
             .overlay_size()
             .map(|(ow, oh)| {
-                let m = (10.0 * s).round();
+                let (ow, oh) = (f64::from(ow), f64::from(oh));
+                let (x, y) = if self.link_down.is_some() {
+                    (
+                        ((wf - ow) / 2.0).round(),
+                        ((f64::from(top) - oh) / 2.0).round(),
+                    )
+                } else {
+                    let m = (10.0 * s).round();
+                    (m, m)
+                };
                 Draw {
-                    rect: ndc(m, m, m + f64::from(ow), m + f64::from(oh)),
+                    rect: ndc(x, y, x + ow, y + oh),
                     step: [0.0; 2],
                     taps: 1,
                     nearest: true,
+                    bright: 1.0,
                 }
             });
         let glass = self.renderer.as_mut().unwrap().render(desk, bar, overlay);
@@ -824,6 +848,11 @@ impl App {
             .with_inner_size(LogicalSize::new(w, h))
             .with_position(LogicalPosition::new(area.x + 20.0, area.y + 20.0));
         let window = Arc::new(event_loop.create_window(attrs).expect("a window"));
+        // A benchmark's window draws all the same, but nobody sees or clicks it.
+        #[cfg(target_os = "macos")]
+        if self.bench.is_some() {
+            crate::macos::invisible(&window);
+        }
         // GLIDECAST_PROMOTION=0: leave the refresh rate to the system (to compare).
         #[cfg(target_os = "macos")]
         if std::env::var_os("GLIDECAST_PROMOTION").is_none_or(|v| v != "0") {
@@ -895,6 +924,25 @@ impl ApplicationHandler<UserEvent> for App {
                 event_loop.exit();
             }
             UserEvent::Niri(ev) => self.niri_event(ev),
+            UserEvent::Link(video::Link::Down(why)) => {
+                if self.link_down.is_none() {
+                    // What was held is released on the server when its session ends; here it
+                    // is forgotten without sending anything (nothing would arrive).
+                    self.keys_down.clear();
+                    self.buttons = 0;
+                    self.link_down = Some((Instant::now(), why));
+                } else if let Some(d) = &mut self.link_down {
+                    d.1 = why;
+                }
+                self.stats_painted = None;
+                self.redraw();
+            }
+            UserEvent::Link(video::Link::Up) => {
+                self.link_down = None;
+                self.stats_painted = None;
+                self.pointer(); // where the pointer is now
+                self.redraw();
+            }
         }
     }
 
@@ -981,7 +1029,7 @@ impl ApplicationHandler<UserEvent> for App {
             Some(t) => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
             None => event_loop.set_control_flow(ControlFlow::Wait),
         }
-        if self.stats_shown {
+        if self.stats_shown || self.link_down.is_some() {
             // Keep the overlay's numbers fresh even when nothing else is drawn.
             let at = self
                 .stats_painted
