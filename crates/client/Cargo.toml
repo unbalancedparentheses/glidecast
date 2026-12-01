@@ -27,11 +27,13 @@ winit = "0.30.13"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder", "NSScreen"] }
-objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSString"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSApplication", "NSMenu", "NSMenuItem", "NSResponder", "NSScreen", "NSView", "objc2-quartz-core"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSGeometry", "NSObject", "NSRunLoop", "NSString"] }
 objc2-core-foundation = "0.3"
 objc2-core-media = "0.3"
 objc2-core-video = { version = "0.3", features = ["objc2-io-surface"] }
 objc2-io-surface = "0.3"
-objc2-metal = { version = "0.3", features = ["objc2-io-surface"] }
+objc2-metal = { version = "0.3", features = ["objc2-io-surface", "block2"] }
+objc2-quartz-core = { version = "0.3", features = ["objc2-metal", "objc2-core-foundation"] }
+block2 = "0.6"
 objc2-video-toolbox = "0.3"

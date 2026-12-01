@@ -61,7 +61,10 @@ adding up.
 
 - [x] Real-time decode, IOSurface straight into Metal (above). What is left is the
       decoder's own wake-up after a pause (~1.9 ms over a busy decoder's 1.4 ms).
-- [ ] 120 Hz on ProMotion; each frame presented the moment it's decoded.
+- [x] 120 Hz on ProMotion (a display link asking for it around activity); each frame
+      presented the moment it's decoded. The client now measures when frames reach the panel
+      (`presentedTime`): the Mac's compositing is 6–11 ms of every frame. The link's effect
+      on an otherwise idle Mac is not measured yet.
 - [ ] Capture timed to the compositor's frames, not to a timer of ours.
 - [ ] Slices: each frame encoded, sent and decoded in pieces, overlapping.
 - [ ] Intra refresh instead of keyframes: no frame is ever big.

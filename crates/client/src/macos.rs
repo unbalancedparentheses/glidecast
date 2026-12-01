@@ -1,9 +1,15 @@
 //! The Mac's own bits, where winit has no API.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use glidecast_proto::Rect;
-use objc2::{MainThreadMarker, MainThreadOnly, sel};
-use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem, NSScreen};
-use objc2_foundation::ns_string;
+use objc2::rc::Retained;
+use objc2::runtime::NSObjectProtocol;
+use objc2::{AllocAnyThread, DefinedClass, MainThreadMarker, MainThreadOnly, define_class, sel};
+use objc2_app_kit::{NSApplication, NSMenu, NSMenuItem, NSScreen, NSView};
+use objc2_foundation::{NSObject, NSRunLoop, NSRunLoopCommonModes, ns_string};
+use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 
 /// A menu with nothing on ⌘: those keys belong to niri (they go to the desktop as Super).
 /// winit's default menu (built with `with_default_menu(false)` off) would take ⌘Q, ⌘H, ⌘W.
@@ -39,4 +45,120 @@ pub fn visible_area() -> Option<Rect> {
         vis.size.width,
         vis.size.height,
     ))
+}
+
+/// When `drawable` is on the screen, its time (as `stats::now_us`) goes into `glass`.
+/// Call before presenting it.
+pub fn on_screen(
+    drawable: &objc2::runtime::ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>,
+    glass: crate::render::Glass,
+) {
+    use objc2_metal::MTLDrawable;
+    use std::sync::atomic::Ordering;
+    let block = block2::RcBlock::new(
+        move |d: std::ptr::NonNull<objc2::runtime::ProtocolObject<dyn MTLDrawable>>| {
+            // presentedTime is on CACurrentMediaTime's clock; 0 if it never was shown.
+            let shown = unsafe { d.as_ref() }.presentedTime();
+            if shown > 0.0 {
+                let ago = objc2_quartz_core::CACurrentMediaTime() - shown;
+                let t = crate::stats::now_us().saturating_sub((ago.max(0.0) * 1e6) as u64);
+                glass.store(t.max(1), Ordering::Relaxed);
+            }
+        },
+    );
+    unsafe { drawable.addPresentedHandler(&*block as *const _ as *mut _) };
+}
+
+/// ProMotion: a display link on the window asking for 120 Hz while something is happening
+/// (input going out, pictures coming in), so that the screen is refreshing at its fastest
+/// when an answer arrives and a picture presented at once waits at most ~8 ms for scan-out,
+/// not 16 ms or more. Paused after a quiet second: an idle viewer doesn't hold the panel at
+/// 120 Hz. Nothing is drawn on its ticks; pictures are still drawn the moment they decode.
+pub struct Refresh {
+    link: Retained<CADisplayLink>,
+    tick: Arc<Tick>,
+}
+
+#[derive(Default)]
+pub struct Tick {
+    /// The last activity (`stats::now_us`).
+    active: AtomicU64,
+    /// The link's period in µs, as last measured: the rate the display runs at for us.
+    period_us: AtomicU64,
+}
+
+/// How long the link keeps asking for 120 Hz after the last activity.
+const QUIET_US: u64 = 1_000_000;
+
+define_class!(
+    // SAFETY: NSObject has no subclassing requirements; Ticker has no Drop.
+    #[unsafe(super(NSObject))]
+    #[name = "GlidecastTicker"]
+    #[ivars = Arc<Tick>]
+    struct Ticker;
+
+    impl Ticker {
+        #[unsafe(method(tick:))]
+        fn tick(&self, link: &CADisplayLink) {
+            let t = self.ivars();
+            let period = link.targetTimestamp() - link.timestamp();
+            if period > 0.0 {
+                t.period_us.store((period * 1e6) as u64, Ordering::Relaxed);
+            }
+            let quiet = crate::stats::now_us().saturating_sub(t.active.load(Ordering::Relaxed));
+            if quiet > QUIET_US {
+                link.setPaused(true);
+            }
+        }
+    }
+);
+
+impl Refresh {
+    /// For `window`'s view; None before macOS 14 or without a view.
+    pub fn new(window: &winit::window::Window) -> Option<Refresh> {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let RawWindowHandle::AppKit(h) = window.window_handle().ok()?.as_raw() else {
+            return None;
+        };
+        let view: &NSView = unsafe { h.ns_view.cast().as_ref() };
+        if !view.respondsToSelector(sel!(displayLinkWithTarget:selector:)) {
+            return None;
+        }
+        let tick = Arc::new(Tick::default());
+        let target: Retained<Ticker> = {
+            let t = Ticker::alloc().set_ivars(tick.clone());
+            unsafe { objc2::msg_send![super(t), init] }
+        };
+        let link = unsafe { view.displayLinkWithTarget_selector(&target, sel!(tick:)) };
+        link.setPreferredFrameRateRange(CAFrameRateRange {
+            minimum: 80.0,
+            maximum: 120.0,
+            preferred: 120.0,
+        });
+        link.setPaused(true);
+        unsafe { link.addToRunLoop_forMode(&NSRunLoop::mainRunLoop(), NSRunLoopCommonModes) };
+        Some(Refresh { link, tick })
+    }
+
+    /// Something happened: ask for 120 Hz (again) for the next second.
+    pub fn wake(&self) {
+        self.tick
+            .active
+            .store(crate::stats::now_us(), Ordering::Relaxed);
+        if self.link.isPaused() {
+            self.link.setPaused(false);
+        }
+    }
+
+    /// The display's refresh rate while the link runs, as measured.
+    pub fn hz(&self) -> Option<f64> {
+        let p = self.tick.period_us.load(Ordering::Relaxed);
+        (p > 0).then(|| 1e6 / p as f64)
+    }
+}
+
+impl Drop for Refresh {
+    fn drop(&mut self) {
+        self.link.invalidate();
+    }
 }

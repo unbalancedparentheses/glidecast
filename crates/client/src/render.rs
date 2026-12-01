@@ -142,7 +142,15 @@ pub struct Renderer {
     overlay: Option<Quad>,
     overlay_uniforms: wgpu::Buffer,
     yuv: Yuv,
+    /// macOS: the window's CAMetalLayer, whose drawables we acquire and present ourselves
+    /// (wgpu configures it), to learn when each frame reached the screen.
+    #[cfg(target_os = "macos")]
+    layer: Option<objc2::rc::Retained<objc2_quartz_core::CAMetalLayer>>,
 }
+
+/// When a presented frame was on the screen (`stats::now_us`), 0 until then (or if it never
+/// was). Filled in by the system after the fact; macOS only.
+pub type Glass = Arc<std::sync::atomic::AtomicU64>;
 
 /// The video path's pipeline, and its textures once a picture has come.
 struct Yuv {
@@ -302,7 +310,12 @@ impl Renderer {
             })
         };
         let yuv = Yuv::new(&device);
+        #[cfg(target_os = "macos")]
+        let layer = unsafe { surface.as_hal::<wgpu::hal::api::Metal>() }
+            .map(|s| s.render_layer().lock().clone());
         Renderer {
+            #[cfg(target_os = "macos")]
+            layer,
             overlay: None,
             overlay_uniforms: uniforms(),
             yuv,
@@ -606,23 +619,114 @@ impl Renderer {
         self.overlay.as_ref().map(|q| q.size)
     }
 
-    pub fn render(&mut self, desk: Draw, bar: Option<Draw>, overlay: Option<Draw>) {
+    /// Draw and present; on macOS, also when it reaches the screen.
+    pub fn render(
+        &mut self,
+        desk: Draw,
+        bar: Option<Draw>,
+        overlay: Option<Draw>,
+    ) -> Option<Glass> {
+        #[cfg(target_os = "macos")]
+        if self.layer.is_some() {
+            return self.render_metal(desk, bar, overlay);
+        }
         let frame = match self.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(f)
             | wgpu::CurrentSurfaceTexture::Suboptimal(f) => f,
             wgpu::CurrentSurfaceTexture::Outdated | wgpu::CurrentSurfaceTexture::Lost => {
                 self.surface.configure(&self.device, &self.config);
-                return;
+                return None;
             }
-            _ => return,
+            _ => return None,
         };
         let target = frame.texture.create_view(&Default::default());
+        self.draw(&target, desk, bar, overlay);
+        self.queue.present(frame);
+        None
+    }
+
+    /// macOS: the layer's next drawable as a wgpu render target, drawn into, then presented
+    /// with a handler that notes when it was on the screen (`presentedTime`). The command
+    /// buffer that presents goes on wgpu's own queue after wgpu's, so it runs after the draw,
+    /// as wgpu's own present would.
+    #[cfg(target_os = "macos")]
+    fn render_metal(
+        &mut self,
+        desk: Draw,
+        bar: Option<Draw>,
+        overlay: Option<Draw>,
+    ) -> Option<Glass> {
+        use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLTexture, MTLTextureType};
+        use wgpu::hal::api::Metal;
+        objc2::rc::autoreleasepool(|_| {
+            let drawable = self.layer.as_ref()?.nextDrawable()?;
+            let raw = objc2_quartz_core::CAMetalDrawable::texture(&*drawable);
+            let (w, h) = (raw.width() as u32, raw.height() as u32);
+            let hal = unsafe {
+                wgpu::hal::metal::Device::texture_from_raw(
+                    raw,
+                    self.config.format,
+                    MTLTextureType::Type2D,
+                    1,
+                    1,
+                    wgpu::hal::CopyExtent {
+                        width: w,
+                        height: h,
+                        depth: 1,
+                    },
+                    None,
+                )
+            };
+            let desc = wgpu::TextureDescriptor {
+                label: Some("drawable"),
+                size: wgpu::Extent3d {
+                    width: w,
+                    height: h,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: self.config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                view_formats: &[],
+            };
+            let texture = unsafe {
+                self.device.create_texture_from_hal::<Metal>(
+                    hal,
+                    &desc,
+                    wgpu::TextureUses::UNINITIALIZED,
+                )
+            };
+            self.draw(
+                &texture.create_view(&Default::default()),
+                desk,
+                bar,
+                overlay,
+            );
+            let glass = Glass::default();
+            let queue = unsafe { self.queue.as_hal::<Metal>() }?;
+            let cb = queue.as_raw().commandBuffer()?;
+            crate::macos::on_screen(&drawable, glass.clone());
+            cb.presentDrawable(objc2::runtime::ProtocolObject::from_ref(&*drawable));
+            cb.commit();
+            Some(glass)
+        })
+    }
+
+    fn draw(
+        &self,
+        target: &wgpu::TextureView,
+        desk: Draw,
+        bar: Option<Draw>,
+        overlay: Option<Draw>,
+    ) {
         let mut enc = self.device.create_command_encoder(&Default::default());
         {
             let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
                 label: None,
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target,
+                    view: target,
                     depth_slice: None,
                     resolve_target: None,
                     ops: wgpu::Operations {
@@ -653,7 +757,6 @@ impl Renderer {
             }
         }
         self.queue.submit([enc.finish()]);
-        self.queue.present(frame);
     }
 }
 

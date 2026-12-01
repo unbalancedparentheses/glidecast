@@ -19,6 +19,11 @@
   `GLIDECAST_RECORD=FILE`, decoded by each of the platform's decoders one every 700 ms
   (`GLIDECAST_GAP_MS`), as typing feeds them: no window, no network, the same frames for
   each decoder.
+- **Key to glass** (macOS): the client presents its own drawables (wgpu still draws into
+  them) with a handler that reports `presentedTime`, when the frame was put on the panel.
+  The bench prints key to glass and presented to on screen (the Mac's compositor and the
+  panel's refresh). Only the panel's own response time is left out. It needs the window
+  visible: frames of an occluded window are never presented (time 0) and are left out.
 - **Capture to screen** (the overlay, ⌃⌥S): for video, the compositor's presentation time of
   the captured frame (server clock) to the moment the client presents it (client clock),
   through a clock offset estimated from ping round trips (docs/protocol.md). It covers
@@ -103,3 +108,29 @@ What stays: a frame after a pause decodes in ~3.3 ms against ~1.4 ms when the de
 busy. That is the hardware decoder waking up; the `RealTime` property does not change it
 (3.29 vs 3.28 ms with and without, 300 ms apart). The earlier ~8 ms figure was ffmpeg's
 path measured on the live 5120×1440 desktop, mapping included.
+
+### 2. 120 Hz on ProMotion, every frame presented the moment it is decoded
+
+Already so before this step: a decoded picture is drawn at once (a user event, not a
+redraw request), into a layer with display sync off (wgpu's Immediate mode on Metal). What
+is new: a `CADisplayLink` on the window's view asking for 120 Hz (`preferredFrameRateRange`
+80–120, preferred 120) from the moment input goes out or a picture comes in until a second
+after the last one, so the panel is at its fastest refresh when the answer arrives; it
+reports 120 Hz while running. Nothing is drawn on its ticks. `GLIDECAST_PROMOTION=0` turns
+it off, to compare.
+
+The measurement that would show it, presented to on screen (from `presentedTime`), 20 keys
+each, alternating (the path that hour: ~40 ms round trip):
+
+| | link off | link on |
+|---|---|---|
+| presented to on screen, p50 | 5.7 ms, 10.7 ms | 6.1 ms, 9.1 ms |
+| presented to on screen, p95 | 15.1 ms, 34.4 ms | 37.7 ms, 36.4 ms |
+
+No difference: the Mac was in use the whole time (the window was occluded and shown again
+during the runs), and with the user's own activity on screen the panel was already running
+at 120 Hz. The link matters when nothing else on the Mac is moving and ProMotion has
+dropped the refresh rate; that case needs the Mac left alone during a run and is not
+measured yet. Kept because it costs nothing when idle and cannot add latency. One finding
+from the new measurement: the Mac's own compositing (present to on screen) is 6–11 ms at
+the median, as much as decode and capture together.

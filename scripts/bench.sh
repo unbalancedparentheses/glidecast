@@ -90,5 +90,5 @@ if [ "${ONLY:-vnc}" = vnc ]; then
 fi
 if [ "${ONLY:-video}" = video ]; then
   "$CLIENT" --video "$ADDR:$PORT" --fingerprint "$FP" --bench "$N" 2>&1 \
-    | grep -E '^bench|glidecast:' || echo "video: no result"
+    | grep -E "${GREP:-^bench|glidecast:}" || echo "video: no result"
 fi

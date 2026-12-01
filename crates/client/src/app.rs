@@ -34,7 +34,7 @@ use winit::window::{Theme, Window, WindowId};
 use crate::bar::{self, Bar, Target};
 use crate::keys::{self, Shortcut};
 use crate::niri::{self, Niri};
-use crate::render::{Draw, Renderer};
+use crate::render::{Draw, Glass, Renderer};
 use crate::rfb::{self, Pending, Update};
 use crate::stats::{Stats, now_us};
 use crate::video;
@@ -114,6 +114,11 @@ pub struct Bench {
     /// Per answered key: the server's part (capture to sent), the client's (frame arrived to
     /// decoded, decoded to presented), ms. Video only.
     parts: Vec<[f64; 3]>,
+    /// Per answered key: when it was sent and presented, and when that frame was on the
+    /// screen (macOS; filled in later by the system).
+    glass: Vec<(u64, u64, Glass)>,
+    /// The display's refresh rate as answers arrived (macOS, while asking for 120 Hz).
+    hz: Vec<f64>,
     missed: u32,
 }
 
@@ -137,6 +142,8 @@ impl Bench {
             turn: 0,
             samples: vec![],
             parts: vec![],
+            glass: vec![],
+            hz: vec![],
             missed: 0,
         }
     }
@@ -158,6 +165,37 @@ impl Bench {
             p(0.0),
             p(1.0)
         );
+        // Key to glass: to the frame being on the screen (scan-out started), so the panel's
+        // own response is all that is left out.
+        let mut on: Vec<f64> = vec![];
+        let mut after: Vec<f64> = vec![];
+        for (sent, presented, g) in &self.glass {
+            let g = g.load(std::sync::atomic::Ordering::Relaxed);
+            if g > 0 {
+                on.push(g.saturating_sub(*sent) as f64 / 1000.0);
+                after.push(g.saturating_sub(*presented) as f64 / 1000.0);
+            }
+        }
+        if !on.is_empty() {
+            on.sort_by(f64::total_cmp);
+            after.sort_by(f64::total_cmp);
+            let q = |v: &[f64], x: f64| v[((v.len() - 1) as f64 * x).round() as usize];
+            println!(
+                "bench {backend}: key to glass, {} samples: p50 {:.1} ms, p95 {:.1} ms; presented to on screen: p50 {:.1} ms, p95 {:.1} ms",
+                on.len(),
+                q(&on, 0.5),
+                q(&on, 0.95),
+                q(&after, 0.5),
+                q(&after, 0.95)
+            );
+        }
+        if !self.hz.is_empty() {
+            self.hz.sort_by(f64::total_cmp);
+            println!(
+                "bench {backend}: display refresh while answering: median {:.0} Hz",
+                self.hz[self.hz.len() / 2]
+            );
+        }
         if !self.parts.is_empty() {
             let med = |i: usize| {
                 let mut v: Vec<f64> = self.parts.iter().map(|p| p[i]).collect();
@@ -206,6 +244,9 @@ pub struct App {
     /// Scrolling not yet sent as whole wheel clicks.
     wheel: (f64, f64),
     title: String,
+    /// macOS: the display at 120 Hz while there is activity.
+    #[cfg(target_os = "macos")]
+    refresh: Option<crate::macos::Refresh>,
 }
 
 impl App {
@@ -246,7 +287,28 @@ impl App {
             mods: ModifiersState::empty(),
             wheel: (0.0, 0.0),
             title: TITLE.into(),
+            #[cfg(target_os = "macos")]
+            refresh: None,
         }
+    }
+
+    /// Something is happening (input out, a picture in): an answer is coming, so the display
+    /// should be at its fastest refresh (ProMotion) when it does.
+    fn active(&self) {
+        #[cfg(target_os = "macos")]
+        if let Some(r) = &self.refresh {
+            r.wake();
+        }
+    }
+
+    fn send_key(&self, keysym: u32, down: bool) {
+        self.active();
+        self.remote.key(keysym, down);
+    }
+
+    fn send_pointer(&self, x: f64, y: f64, buttons: u8) {
+        self.active();
+        self.remote.pointer(x, y, buttons);
     }
 
     fn redraw(&self) {
@@ -425,12 +487,12 @@ impl App {
 
     fn pointer(&self) {
         let p = self.vp.to_desk(self.cursor);
-        self.remote.pointer(p.x, p.y, self.buttons);
+        self.send_pointer(p.x, p.y, self.buttons);
     }
 
     fn click(&self, mask: u8, at: Point) {
-        self.remote.pointer(at.x, at.y, self.buttons | mask);
-        self.remote.pointer(at.x, at.y, self.buttons);
+        self.send_pointer(at.x, at.y, self.buttons | mask);
+        self.send_pointer(at.x, at.y, self.buttons);
     }
 
     fn scroll(&mut self, delta: MouseScrollDelta) {
@@ -503,11 +565,11 @@ impl App {
                 if let Some(c) = code {
                     self.keys_down.insert(c, sym);
                 }
-                self.remote.key(sym, true);
+                self.send_key(sym, true);
             }
             ElementState::Released => {
                 if let Some(sym) = code.and_then(|c| self.keys_down.remove(&c)) {
-                    self.remote.key(sym, false);
+                    self.send_key(sym, false);
                 }
             }
         }
@@ -515,8 +577,8 @@ impl App {
 
     /// Let go of everything held, so leaving the window doesn't leave Super stuck down there.
     fn release_all(&mut self) {
-        for (_, sym) in self.keys_down.drain() {
-            self.remote.key(sym, false);
+        for (_, sym) in std::mem::take(&mut self.keys_down) {
+            self.send_key(sym, false);
         }
         if self.buttons != 0 {
             self.buttons = 0;
@@ -652,9 +714,10 @@ impl App {
                     nearest: true,
                 }
             });
-        self.renderer.as_mut().unwrap().render(desk, bar, overlay);
+        let glass = self.renderer.as_mut().unwrap().render(desk, bar, overlay);
 
         if fresh {
+            self.active();
             let latency = captured.and_then(|c| {
                 let Remote::Video { clock, .. } = &self.remote else {
                     return None;
@@ -670,6 +733,15 @@ impl App {
                 && let Some(t) = b.sent.take()
             {
                 let ms = t.elapsed().as_secs_f64() * 1000.0;
+                #[cfg(target_os = "macos")]
+                if let Some(hz) = self.refresh.as_ref().and_then(|r| r.hz()) {
+                    b.hz.push(hz);
+                }
+                if let Some(g) = glass {
+                    let now = now_us();
+                    b.glass
+                        .push((now.saturating_sub(t.elapsed().as_micros() as u64), now, g));
+                }
                 if std::env::var_os("GLIDECAST_VERBOSE").is_some() {
                     eprintln!(
                         "bench: {ms:.1} ms (capture to screen {:?} ms)",
@@ -718,8 +790,8 @@ impl App {
         let sym = b.keys[b.turn % b.keys.len()];
         b.turn += 1;
         b.sent = Some(now);
-        self.remote.key(sym, true);
-        self.remote.key(sym, false);
+        self.send_key(sym, true);
+        self.send_key(sym, false);
         true
     }
 
@@ -733,6 +805,11 @@ impl App {
             .with_inner_size(LogicalSize::new(w, h))
             .with_position(LogicalPosition::new(area.x + 20.0, area.y + 20.0));
         let window = Arc::new(event_loop.create_window(attrs).expect("a window"));
+        // GLIDECAST_PROMOTION=0: leave the refresh rate to the system (to compare).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("GLIDECAST_PROMOTION").is_none_or(|v| v != "0") {
+            self.refresh = crate::macos::Refresh::new(&window);
+        }
         let video = matches!(self.remote, Remote::Video { .. });
         let mut renderer = Renderer::new(event_loop, window.clone(), video);
         renderer.set_desk_size(self.vp.desk.w as usize, self.vp.desk.h as usize);
