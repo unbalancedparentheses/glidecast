@@ -226,6 +226,8 @@ struct Shared {
     /// The client reported a loss (pacing slows down).
     loss: AtomicBool,
     keyframe: AtomicBool,
+    /// The client asked for a keyframe of the overview (stream 1).
+    overview_key: AtomicBool,
     bitrate: AtomicU32,
     stats: Mutex<Accum>,
     /// The client's latest viewport (source x, y, w, h; pixels w, h), not yet applied.
@@ -344,6 +346,8 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         config.settings.max_fps = config.settings.max_fps.min(u32::from(refresh_hz));
     }
 
+    // An overview stream, if the client takes one.
+    let overview = features & wire::feature::OVERVIEW != 0;
     // The capture side starts here: the output's size answers the Hello.
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     // The video thread's announcements (a new viewport's StreamStart) for the control stream.
@@ -353,7 +357,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         let rt = tokio::runtime::Handle::current();
         thread::Builder::new()
             .name("video".into())
-            .spawn(move || video(conn, shared, config, ready_tx, rt, starts_tx))
+            .spawn(move || video(conn, shared, config, ready_tx, rt, starts_tx, overview))
             .unwrap()
     };
     let (width, height, output) = ready_rx.await.map_err(|_| "capture failed to start")??;
@@ -361,7 +365,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
     let niri = (features & wire::feature::WINDOW_MANAGER != 0)
         .then(crate::wm::socket)
         .flatten();
-    let features = features & wire::feature::INPUT_DATAGRAMS
+    let features = features & (wire::feature::INPUT_DATAGRAMS | wire::feature::OVERVIEW)
         | if niri.is_some() {
             wire::feature::WINDOW_MANAGER
         } else {
@@ -472,8 +476,12 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                         break Err(e.to_string());
                     }
                 }
-                Ok(Some(Msg::KeyframeRequest { loss })) => {
-                    shared.keyframe.store(true, Ordering::Relaxed);
+                Ok(Some(Msg::KeyframeRequest { loss, stream })) => {
+                    if stream == wire::STREAM_OVERVIEW {
+                        shared.overview_key.store(true, Ordering::Relaxed);
+                    } else {
+                        shared.keyframe.store(true, Ordering::Relaxed);
+                    }
                     if loss {
                         shared.loss.store(true, Ordering::Relaxed);
                     }
@@ -572,6 +580,7 @@ fn video(
     ready: Ready,
     rt: tokio::runtime::Handle,
     starts: tokio::sync::mpsc::UnboundedSender<Msg>,
+    overview_ok: bool,
 ) {
     let warm = WARM
         .lock()
@@ -659,6 +668,15 @@ fn video(
     // Times capture skipped to the newest picture because the link was behind.
     let mut skipped = 0u64;
     let mut last_skip_log = Instant::now() - Duration::from_secs(60);
+    // The overview (stream 1), made when the view first leaves the whole desktop.
+    let mut ov: Option<Overview> = None;
+    let out = Out {
+        conn: conn.clone(),
+        pacer: pacer.clone(),
+        rt: rt.clone(),
+        unacked: unacked.clone(),
+        reliable: config.reliable,
+    };
     while !stop() {
         if shared.loss.swap(false, Ordering::Relaxed) {
             pacer.loss();
@@ -724,6 +742,19 @@ fn video(
                 from_frame: id,
             });
             want_now = true;
+            // Part of the desktop: the overview shows the rest (from a keyframe, at once).
+            let part = source[0] > 0 || source[1] > 0 || sw < w || sh < h;
+            if overview_ok && part && ov.is_none() {
+                ov = Overview::new(&cap.render_node, (w, h), config.settings);
+            }
+            if let Some(o) = &mut ov
+                && o.active != part
+            {
+                o.active = part;
+                if part {
+                    o.start(&starts, config.settings.codec.wire(), (w, h));
+                }
+            }
         }
         let asked = shared.keyframe.load(Ordering::Relaxed);
         if want_now || (asked && !asked_before) {
@@ -751,11 +782,30 @@ fn video(
         if !wait.is_zero() {
             thread::sleep(wait);
         }
-        let until = (refine > 0).then(|| encoded_at + still);
+        let refine_at = (refine > 0).then(|| encoded_at + still);
+        // The overview's next turn, if the screen changed since its last frame (or the client
+        // asked for a keyframe of it).
+        if let Some(o) = &mut ov
+            && shared.overview_key.load(Ordering::Relaxed)
+        {
+            o.dirty = true;
+        }
+        let ov_at = ov.as_ref().and_then(Overview::due_at);
+        let until = match (refine_at, ov_at) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (a, b) => a.or(b),
+        };
         let (frame, refining) = match cap.next(&stop, until) {
             Ok(Next::Frame(f)) => {
                 refine = config.refine;
                 (f, false)
+            }
+            Ok(Next::Idle) if refine_at.is_none_or(|t| Instant::now() < t) => {
+                // Only the overview's turn: the screen went still since its last frame.
+                if let (Some(o), Some(f)) = (&mut ov, cap.last()) {
+                    o.send(&f, &out, &shared, max);
+                }
+                continue;
             }
             Ok(Next::Idle) => {
                 // Not `last`: a refinement must not hold back the next capture.
@@ -843,32 +893,7 @@ fn video(
                 server_us: (now_us() - frame.capture_us) as u32,
             };
             id = id.wrapping_add(1);
-            let reliable = match config.reliable {
-                Reliable::None => false,
-                Reliable::Keyframes => p.keyframe,
-                Reliable::All => true,
-            };
-            if reliable {
-                let mut bytes = vec![StreamKind::Frame as u8];
-                head.count = 1;
-                head.write(&mut bytes);
-                bytes.extend_from_slice(&p.data);
-                let (conn, unacked) = (conn.clone(), unacked.clone());
-                let n = bytes.len() as u64;
-                unacked.fetch_add(n, Ordering::Relaxed);
-                rt.spawn(async move {
-                    if let Ok(mut s) = conn.open_uni().await
-                        && s.write_all(&bytes).await.is_ok()
-                        && s.finish().is_ok()
-                    {
-                        // Resolves once the client has acknowledged all of it.
-                        let _ = s.stopped().await;
-                    }
-                    unacked.fetch_sub(n, Ordering::Relaxed);
-                });
-            } else {
-                pacer.send(wire::fragments(head, &p.data, max));
-            }
+            out.send(&mut head, &p, max);
             if p.keyframe {
                 key_sent = Some(Instant::now());
                 key_settle = pacer.backlog_time() + Duration::from_millis(300);
@@ -884,9 +909,176 @@ fn video(
             s.rate = pacer.rate();
             s.target = u64::from(encoding) * 1000;
         }
+        // The overview's turn, if it is due: from the same capture, after the main picture
+        // has gone (it never delays that).
+        if let Some(o) = &mut ov {
+            if !refining {
+                o.dirty = true;
+            }
+            if o.due_at().is_some_and(|t| t <= Instant::now()) {
+                o.send(&frame, &out, &shared, max);
+            }
+        }
     }
     pacer.stop();
     if healthy {
         keep_warm(cap, enc);
+    }
+}
+
+/// Where encoded frames go: datagrams through the pacer, or a reliable stream each.
+struct Out {
+    conn: quinn::Connection,
+    pacer: Arc<Pacer>,
+    rt: tokio::runtime::Handle,
+    /// Bytes of reliable frames sent and not yet acknowledged.
+    unacked: Arc<AtomicU64>,
+    reliable: Reliable,
+}
+
+impl Out {
+    fn send(&self, head: &mut Fragment, p: &crate::encode::Packet, max: usize) {
+        let reliable = match self.reliable {
+            Reliable::None => false,
+            Reliable::Keyframes => p.keyframe,
+            Reliable::All => true,
+        };
+        if reliable {
+            let mut bytes = vec![StreamKind::Frame as u8];
+            head.count = 1;
+            head.write(&mut bytes);
+            bytes.extend_from_slice(&p.data);
+            let (conn, unacked) = (self.conn.clone(), self.unacked.clone());
+            let n = bytes.len() as u64;
+            unacked.fetch_add(n, Ordering::Relaxed);
+            self.rt.spawn(async move {
+                if let Ok(mut s) = conn.open_uni().await
+                    && s.write_all(&bytes).await.is_ok()
+                    && s.finish().is_ok()
+                {
+                    // Resolves once the client has acknowledged all of it.
+                    let _ = s.stopped().await;
+                }
+                unacked.fetch_sub(n, Ordering::Relaxed);
+            });
+        } else {
+            self.pacer.send(wire::fragments(*head, &p.data, max));
+        }
+    }
+}
+
+/// The overview (stream 1): the whole desktop, about 1280×360 at 5120×1440, at most
+/// [`OVERVIEW_FPS`] frames a second, ~[`OVERVIEW_KBPS`], while the main stream shows only
+/// part of it. The client draws it under the main picture, so zooming out and panning show
+/// the rest of the desktop as it is now (if blurred), not as it was when the view left it.
+struct Overview {
+    enc: Encoder,
+    id: u32,
+    size: (u32, u32),
+    active: bool,
+    /// The screen changed since the overview's last frame.
+    dirty: bool,
+    last: Instant,
+}
+
+const OVERVIEW_FPS: u32 = 10;
+const OVERVIEW_KBPS: u32 = 1000;
+/// About 1280×360's worth of pixels, and at most half the desktop's size each way.
+const OVERVIEW_PIXELS: f64 = 1280.0 * 360.0;
+
+impl Overview {
+    fn new(render_node: &str, (w, h): (u32, u32), main: Settings) -> Option<Overview> {
+        let settings = Settings {
+            bitrate_kbps: OVERVIEW_KBPS,
+            max_fps: OVERVIEW_FPS,
+            gop: 0,
+            ..main
+        };
+        let scale = (OVERVIEW_PIXELS / (f64::from(w) * f64::from(h)))
+            .sqrt()
+            .min(0.5);
+        let size = (
+            ((f64::from(w) * scale) as u32).max(64) & !1,
+            ((f64::from(h) * scale) as u32).max(64) & !1,
+        );
+        match Encoder::new(render_node, settings) {
+            Ok(mut enc) => {
+                enc.set_view(Some(crate::encode::View {
+                    crop: [0, 0, w, h],
+                    out: size,
+                }));
+                eprintln!(
+                    "glidecast-server: overview at {}x{}, {} fps, {} kbit/s",
+                    size.0, size.1, OVERVIEW_FPS, OVERVIEW_KBPS
+                );
+                Some(Overview {
+                    enc,
+                    id: 0,
+                    size,
+                    active: false,
+                    dirty: false,
+                    last: Instant::now(),
+                })
+            }
+            Err(e) => {
+                eprintln!("glidecast-server: no overview: {e}");
+                None
+            }
+        }
+    }
+
+    /// (Again) on: from a keyframe, announced, with a frame at the next chance.
+    fn start(
+        &mut self,
+        starts: &tokio::sync::mpsc::UnboundedSender<Msg>,
+        codec: u8,
+        desk: (u32, u32),
+    ) {
+        self.enc.request_keyframe();
+        self.dirty = true;
+        self.last = Instant::now() - Duration::from_secs(1);
+        let _ = starts.send(Msg::StreamStart {
+            stream: wire::STREAM_OVERVIEW,
+            codec,
+            width: self.size.0,
+            height: self.size.1,
+            source: [0, 0, desk.0, desk.1],
+            from_frame: self.id,
+        });
+    }
+
+    /// When its next frame is due, if one is.
+    fn due_at(&self) -> Option<Instant> {
+        (self.active && self.dirty).then(|| self.last + Duration::from_secs(1) / OVERVIEW_FPS)
+    }
+
+    fn send(&mut self, frame: &crate::capture::Frame, out: &Out, shared: &Shared, max: usize) {
+        if shared.overview_key.swap(false, Ordering::Relaxed) {
+            self.enc.request_keyframe();
+        }
+        self.dirty = false;
+        self.last = Instant::now();
+        let packets = match self.enc.encode(frame) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("glidecast-server: overview: {e}");
+                self.active = false;
+                return;
+            }
+        };
+        for p in packets {
+            let mut head = Fragment {
+                flags: if p.keyframe { KEYFRAME } else { 0 },
+                stream: wire::STREAM_OVERVIEW,
+                frame: self.id,
+                index: 0,
+                count: 0,
+                capture_us: frame.capture_us,
+                server_us: (now_us() - frame.capture_us) as u32,
+            };
+            self.id = self.id.wrapping_add(1);
+            out.send(&mut head, &p, max);
+            shared.stats.lock().unwrap().bytes += p.data.len() as u32;
+        }
     }
 }

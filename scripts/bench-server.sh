@@ -16,6 +16,9 @@
 #   CMD='...' scripts/bench-server.sh           what the terminal runs (default cat); e.g.
 #                                               text scrolling all the time, for bitrates
 #   GAP=125 scripts/bench-server.sh             the next key 125 ms after an answer (300)
+#   OVERVIEW=1 scripts/bench-server.sh          take the overview stream too (phase 4)
+#   ZOOMOUT=5,3376,950 VIEW=... scripts/bench-server.sh  5 s after VIEW, ask for the whole
+#                                               desktop at 3376×950 and time its first picture
 #
 # The probe, and unless REV says otherwise the server, are built from this working tree,
 # copied to the desktop. Environment: DESKTOP (ssh name, default desktop), SIZE (sway's
@@ -33,7 +36,7 @@ SERVER=$FLAKE
 ssh "$DESKTOP" N="$N" FILL="${FILL:-}" FLAKE="$FLAKE" SERVER="$SERVER" KEYS="${KEYS:-78,ff08}" \
   SIZE="${SIZE:-1920x1080}" GAP="${GAP:-300}" SERVER_ARGS="'${SERVER_ARGS:-}'" \
   GLIDECAST_ENCODER_OPTS="'${ENCODER_OPTS:-}'" LOSS="${LOSS:-0}" \
-  INPUT_STREAM="${INPUT_STREAM:-}" VIEW="${VIEW:-}" CMD="'${CMD:-cat}'" bash -s <<'REMOTE'
+  INPUT_STREAM="${INPUT_STREAM:-}" VIEW="${VIEW:-}" OVERVIEW="${OVERVIEW:-}" ZOOMOUT="${ZOOMOUT:-}" CMD="'${CMD:-cat}'" bash -s <<'REMOTE'
 set -e
 FLAKE=path:$HOME/${FLAKE#path:}
 case $SERVER in path:*) SERVER=$FLAKE ;; esac
@@ -74,9 +77,10 @@ if [ -n "$FILL" ]; then
     "$dir/probe/bin/glidecast-probe" 127.0.0.1:7422 8 >/dev/null 2>&1 || true
 fi
 [ -n "$INPUT_STREAM" ] && export GLIDECAST_INPUT_STREAM=1
-GLIDECAST_PROBE_VIEW=$VIEW GLIDECAST_LOSS=$LOSS GLIDECAST_FINGERPRINT=$fp GLIDECAST_PROBE_KEYS=$N GLIDECAST_BENCH_KEYS=$KEYS GLIDECAST_PROBE_GAP_MS=$GAP timeout 300 \
-  "$dir/probe/bin/glidecast-probe" 127.0.0.1:7422 280 "$dir/out.hevc" 2> probe.log | grep -E "^probe keys|^frames"
+[ -n "$OVERVIEW" ] && export GLIDECAST_PROBE_OVERVIEW=1
+GLIDECAST_PROBE_ZOOMOUT=$ZOOMOUT GLIDECAST_PROBE_VIEW=$VIEW GLIDECAST_LOSS=$LOSS GLIDECAST_FINGERPRINT=$fp GLIDECAST_PROBE_KEYS=$N GLIDECAST_BENCH_KEYS=$KEYS GLIDECAST_PROBE_GAP_MS=$GAP timeout 300 \
+  "$dir/probe/bin/glidecast-probe" 127.0.0.1:7422 280 "$dir/out.hevc" 2> probe.log | grep -E "^probe keys|^frames|^overview|^probe zoom"
 echo "keyframes: $(grep -c '^probe: keyframe' probe.log) $(grep '^probe: keyframe' probe.log | tr '\n' ' ')"
 grep -E 'encode_us' probe.log | tail -2 || true
-grep -E 'input as|lost \(beyond|skipping|capturing' probe.log server.log || true
+grep -E 'input as|lost \(beyond|skipping|capturing|overview' probe.log server.log || true
 REMOTE

@@ -91,6 +91,7 @@ pub enum Remote {
         slot: video::Slot,
         clock: Arc<Mutex<ClockSync>>,
         regions: video::Regions,
+        overview: video::Slot,
     },
 }
 
@@ -260,6 +261,9 @@ pub struct App {
     sent_view_at: Option<Instant>,
     /// The connection is down since then, and why: the picture is dimmed, a note says so.
     link_down: Option<(Instant, String)>,
+    /// Video: the last main picture and where it went, drawn again over each overview
+    /// picture (the overview is the whole desktop, blurred; the viewport stays sharp).
+    last_main: Option<(crate::decode::Picture, [u32; 4])>,
     /// macOS: the display at 120 Hz while there is activity.
     #[cfg(target_os = "macos")]
     refresh: Option<crate::macos::Refresh>,
@@ -306,6 +310,7 @@ impl App {
             strip: 0.0,
             title: title.into(),
             link_down: None,
+            last_main: None,
             sent_view: None,
             sent_view_at: None,
             #[cfg(target_os = "macos")]
@@ -667,20 +672,33 @@ impl App {
                     }
                 }
             }
-            Remote::Video { slot, regions, .. } => {
+            Remote::Video {
+                slot,
+                regions,
+                overview,
+                ..
+            } => {
+                let whole = [0, 0, self.vp.desk.w as u32, self.vp.desk.h as u32];
                 let shown = slot.lock().unwrap().take();
+                // The overview first, the whole desktop; then the viewport's picture over it:
+                // the new one, or else the last again.
+                if let Some(o) = overview.lock().unwrap().take() {
+                    let at = video::region_of(regions, o.stream, o.frame).unwrap_or(whole);
+                    renderer.picture(&o.picture, at);
+                    if shown.is_none()
+                        && let Some((p, at)) = &self.last_main
+                    {
+                        renderer.picture(p, *at);
+                    }
+                }
                 if let Some(sh) = shown {
                     // Into its part of the desktop (the viewport it was sent for).
-                    let at = video::region_of(regions, sh.stream, sh.frame).unwrap_or([
-                        0,
-                        0,
-                        self.vp.desk.w as u32,
-                        self.vp.desk.h as u32,
-                    ]);
+                    let at = video::region_of(regions, sh.stream, sh.frame).unwrap_or(whole);
                     renderer.picture(&sh.picture, at);
                     fresh = true;
                     captured = sh.capture_us;
                     parts = Some((sh.server_us, sh.arrived_us, sh.decoded_us));
+                    self.last_main = Some((sh.picture, at));
                 }
             }
         }

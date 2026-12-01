@@ -149,6 +149,9 @@ pub struct Connection {
     /// niri goes through the server (its events come to `on_niri`), not over ssh.
     pub wm: bool,
     pub regions: Regions,
+    /// The newest overview picture not yet drawn (stream 1: the whole desktop, small, while
+    /// the main stream shows part of it).
+    pub overview: Slot,
 }
 
 /// Connect to the server at `addr` (host:port), trusting `fingerprint` or what
@@ -179,6 +182,7 @@ pub fn connect(
     let (in_tx, in_rx) = unbounded_channel();
     let (ready_tx, ready_rx) = mpsc::channel();
     let slot: Slot = Arc::default();
+    let overview: Slot = Arc::default();
     let stats = Arc::new(Stats::new("video"));
     let clock = Arc::new(Mutex::new(ClockSync::default()));
     let size = Arc::new(AtomicU32::new(0));
@@ -188,6 +192,7 @@ pub fn connect(
         id,
         pin: pin.clone(),
         slot: slot.clone(),
+        overview: overview.clone(),
         stats: stats.clone(),
         clock: clock.clone(),
         size: size.clone(),
@@ -246,6 +251,7 @@ pub fn connect(
         clock,
         wm,
         regions,
+        overview,
     })
 }
 
@@ -260,6 +266,7 @@ struct Net {
     id: Identity,
     pin: Arc<Pin>,
     slot: Slot,
+    overview: Slot,
     stats: Arc<Mutex<Stats>>,
     clock: Arc<Mutex<ClockSync>>,
     size: Arc<AtomicU32>,
@@ -455,7 +462,11 @@ impl Net {
             .map_err(s)?;
         // Input as datagrams unless GLIDECAST_INPUT_STREAM=1 (to compare).
         // niri through the server unless GLIDECAST_NIRI_SSH=1 (to compare).
-        let mut features = feature::INPUT_DATAGRAMS | feature::WINDOW_MANAGER;
+        // The overview unless GLIDECAST_OVERVIEW=0.
+        let mut features = feature::INPUT_DATAGRAMS | feature::WINDOW_MANAGER | feature::OVERVIEW;
+        if std::env::var_os("GLIDECAST_OVERVIEW").is_some_and(|v| v == "0") {
+            features &= !feature::OVERVIEW;
+        }
         if std::env::var_os("GLIDECAST_INPUT_STREAM").is_some() {
             features &= !feature::INPUT_DATAGRAMS;
         }
@@ -513,22 +524,34 @@ impl Net {
         }
         self.welcomed.store(true, Ordering::Relaxed);
 
-        // Decoding on its own thread: frames in, pictures to the slot.
-        let (frames_tx, frames_rx) = mpsc::channel::<(wire::Frame, u64)>();
+        // Decoding on threads of their own, one per stream: frames in, pictures to the slots.
         let (key_tx, mut key_rx) = unbounded_channel();
-        {
-            let (slot, stats, wake) = (self.slot.clone(), self.stats.clone(), self.wake.clone());
+        let decoder = |stream: u16, slot: &Slot| {
+            let (tx, rx) = mpsc::channel::<(wire::Frame, u64)>();
+            let (slot, stats, wake, key) = (
+                slot.clone(),
+                self.stats.clone(),
+                self.wake.clone(),
+                key_tx.clone(),
+            );
             thread::Builder::new()
-                .name("decode".into())
-                .spawn(move || decode_loop(codec, frames_rx, slot, stats, wake, key_tx))
+                .name(format!("decode {stream}"))
+                .spawn(move || decode_loop(codec, stream, rx, slot, stats, wake, key))
                 .unwrap();
-        }
+            tx
+        };
+        let frames_tx = [
+            decoder(wire::STREAM_MAIN, &self.slot),
+            decoder(wire::STREAM_OVERVIEW, &self.overview),
+        ];
+        drop(key_tx);
 
-        let mut reasm = Reassembler::default();
+        // Per stream: frames put back together, and when a keyframe was last asked for.
+        let mut reasm = [Reassembler::default(), Reassembler::default()];
         // Frames sent reliably come on streams of their own, read by tasks of their own.
         let (whole_tx, mut whole_rx) = unbounded_channel::<Reliable>();
         // Keyframe requests: at once on a loss, then again each second while still waiting.
-        let mut asked = Some(Instant::now()); // the first frame is a keyframe anyway
+        let mut asked = [Some(Instant::now()); 2]; // the first frame is a keyframe anyway
         let mut expire = tokio::time::interval(Duration::from_millis(50));
         let mut ping = tokio::time::interval(Duration::from_millis(500));
         let mut report = tokio::time::interval(Duration::from_secs(1));
@@ -546,21 +569,28 @@ impl Net {
         loop {
             // Whatever is decodable now goes to the decoder; a loss asks for a keyframe.
             let wait = self.clock.lock().unwrap().rtt_us().unwrap_or(50_000) * 2 + 60_000;
-            loop {
-                match reasm.poll(now_us(), wait) {
-                    Assembled::Frame(f) => {
-                        self.stats.lock().unwrap().frame_in();
-                        if frames_tx.send((f, now_us())).is_err() {
-                            return Err("the decoder stopped".into());
+            for (stream, reasm) in reasm.iter_mut().enumerate() {
+                loop {
+                    match reasm.poll(now_us(), wait) {
+                        Assembled::Frame(f) => {
+                            if stream == 0 {
+                                self.stats.lock().unwrap().frame_in();
+                            }
+                            if frames_tx[stream].send((f, now_us())).is_err() {
+                                return Err("the decoder stopped".into());
+                            }
                         }
+                        Assembled::Lost => {
+                            self.stats.lock().unwrap().lost();
+                            asked[stream] = Some(Instant::now());
+                            let m = Msg::KeyframeRequest {
+                                loss: true,
+                                stream: stream as u16,
+                            };
+                            net::write_msg(&mut send, &m).await.map_err(s)?;
+                        }
+                        Assembled::Pending => break,
                     }
-                    Assembled::Lost => {
-                        self.stats.lock().unwrap().lost();
-                        asked = Some(Instant::now());
-                        let m = Msg::KeyframeRequest { loss: true };
-                        net::write_msg(&mut send, &m).await.map_err(s)?;
-                    }
-                    Assembled::Pending => break,
                 }
             }
             tokio::select! {
@@ -586,16 +616,23 @@ impl Net {
                     let d = d.map_err(|e| closed_why(&e))?;
                     heard = Instant::now();
                     self.stats.lock().unwrap().received(d.len());
+                    // Bytes 2-3 of a video datagram: its stream.
+                    let stream = d.get(2..4).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+                    let Some(reasm) = reasm.get_mut(usize::from(stream)) else {
+                        continue;
+                    };
                     if let Err(e) = reasm.push(&d, now_us()) {
                         eprintln!("glidecast: bad datagram: {e}");
                     }
                 }
                 Some(r) = whole_rx.recv() => match r {
-                    Reliable::Coming(id) => reasm.coming(id),
-                    Reliable::Failed(id) => reasm.not_coming(id),
+                    Reliable::Coming(st, id) => if let Some(r) = reasm.get_mut(usize::from(st)) { r.coming(id) },
+                    Reliable::Failed(st, id) => if let Some(r) = reasm.get_mut(usize::from(st)) { r.not_coming(id) },
                     Reliable::Frame(f) => {
                         self.stats.lock().unwrap().received(f.data.len());
-                        reasm.push_frame(f, now_us());
+                        if let Some(r) = reasm.get_mut(usize::from(f.head.stream)) {
+                            r.push_frame(f, now_us());
+                        }
                     }
                 },
                 uni = conn.accept_uni() => {
@@ -654,22 +691,24 @@ impl Net {
                         repeat = (n + 1 < INPUT_REPEATS.len()).then_some((t, n + 1));
                     }
                 }
-                Some(()) = key_rx.recv() => {
-                    asked = Some(Instant::now());
-                    let m = Msg::KeyframeRequest { loss: false };
+                Some(stream) = key_rx.recv() => {
+                    asked[usize::from(stream)] = Some(Instant::now());
+                    let m = Msg::KeyframeRequest { loss: false, stream };
                     net::write_msg(&mut send, &m).await.map_err(s)?;
                 }
                 _ = expire.tick() => {
                     // (The poll above decides losses by time, so it runs on this tick too.)
                     // Still nothing decodable (a keyframe lost whole, or slow to come): ask
                     // again now and then, without calling it a loss.
-                    if reasm.broken()
-                        && reasm.in_flight() == 0
-                        && asked.is_none_or(|t| t.elapsed() > Duration::from_secs(2))
-                    {
-                        asked = Some(Instant::now());
-                        let m = Msg::KeyframeRequest { loss: false };
-                        net::write_msg(&mut send, &m).await.map_err(s)?;
+                    for (stream, r) in reasm.iter().enumerate() {
+                        if r.broken()
+                            && r.in_flight() == 0
+                            && asked[stream].is_none_or(|t| t.elapsed() > Duration::from_secs(2))
+                        {
+                            asked[stream] = Some(Instant::now());
+                            let m = Msg::KeyframeRequest { loss: false, stream: stream as u16 };
+                            net::write_msg(&mut send, &m).await.map_err(s)?;
+                        }
                     }
                 }
                 _ = ping.tick() => {
@@ -705,8 +744,9 @@ const INPUT_REPEATS: [Duration; 3] = [
 
 /// A reliable frame stream's news, for the reassembler.
 enum Reliable {
-    Coming(u32),
-    Failed(u32),
+    /// (stream, frame id)
+    Coming(u16, u32),
+    Failed(u16, u32),
     Frame(wire::Frame),
 }
 
@@ -739,34 +779,42 @@ async fn read_frame(mut r: quinn::RecvStream, tx: UnboundedSender<Reliable>) {
     let Ok((head, _)) = wire::Fragment::read(&start) else {
         return;
     };
-    let _ = tx.send(Reliable::Coming(head.frame));
+    let _ = tx.send(Reliable::Coming(head.stream, head.frame));
     match r.read_to_end(64 << 20).await {
         Ok(data) => drop(tx.send(Reliable::Frame(wire::Frame { head, data }))),
-        Err(_) => drop(tx.send(Reliable::Failed(head.frame))),
+        Err(_) => drop(tx.send(Reliable::Failed(head.stream, head.frame))),
     }
 }
 
 fn decode_loop(
     codec: u8,
+    stream: u16,
     frames: mpsc::Receiver<(wire::Frame, u64)>,
     slot: Slot,
     stats: Arc<Mutex<Stats>>,
     wake: Wake,
-    key: UnboundedSender<()>,
+    key: UnboundedSender<u16>,
 ) {
+    // The overview's frames count for neither the frame rate nor decode times.
+    let main = stream == wire::STREAM_MAIN;
     let mut dec = match Decoder::new(codec) {
         Ok(d) => d,
         Err(e) => return eprintln!("glidecast: {e}"),
     };
-    stats.lock().unwrap().hardware = dec.hardware();
+    if main {
+        stats.lock().unwrap().hardware = dec.hardware();
+    }
     // GLIDECAST_RECORD=FILE: the frames as they came, for `--decode-bench`.
-    let mut record = std::env::var_os("GLIDECAST_RECORD").and_then(|p| {
-        let mut f = std::fs::File::create(p).ok()?;
-        std::io::Write::write_all(&mut f, &[codec]).ok()?;
-        Some(f)
-    });
+    let mut record = std::env::var_os("GLIDECAST_RECORD")
+        .filter(|_| main)
+        .and_then(|p| {
+            let mut f = std::fs::File::create(p).ok()?;
+            std::io::Write::write_all(&mut f, &[codec]).ok()?;
+            Some(f)
+        });
     // After a decoder error, nothing but a keyframe decodes cleanly.
     let mut need_key = false;
+    let mut shown_any = false;
     while let Ok((f, arrived_us)) = frames.recv() {
         if need_key && !f.head.keyframe() {
             continue;
@@ -780,6 +828,10 @@ fn decode_loop(
         match dec.decode(&f.data) {
             Ok(Some(p)) => {
                 need_key = false;
+                if !main && !shown_any {
+                    shown_any = true;
+                    eprintln!("glidecast: the overview is on");
+                }
                 let us = t.elapsed().as_micros() as u32;
                 let capture = (!f.head.refine()).then_some(f.head.capture_us);
                 let shown = Shown {
@@ -792,19 +844,20 @@ fn decode_loop(
                     frame: f.head.frame,
                 };
                 let old = slot.lock().unwrap().replace(shown);
-                let mut st = stats.lock().unwrap();
-                st.decoded(us);
-                if old.is_some() {
-                    st.skipped();
+                if main {
+                    let mut st = stats.lock().unwrap();
+                    st.decoded(us);
+                    if old.is_some() {
+                        st.skipped();
+                    }
                 }
-                drop(st);
                 wake();
             }
             Ok(None) => {}
             Err(e) => {
                 eprintln!("glidecast: {e}");
                 need_key = true;
-                let _ = key.send(());
+                let _ = key.send(stream);
             }
         }
     }

@@ -13,7 +13,10 @@
 //! network in between when run on the server's machine (scripts/bench-server.sh).
 //! With GLIDECAST_PROBE_NIRI=N it asks niri for its version N times through the server,
 //! one at a time, and times each answer (a read-only request: what a bar click costs before
-//! niri acts on it). Its identity is the client's (`client.cert.der`), so a server that
+//! niri acts on it). GLIDECAST_PROBE_OVERVIEW=1 takes the overview stream too (counted
+//! apart); GLIDECAST_PROBE_ZOOMOUT=SECS,PW,PH, SECS after the viewport (GLIDECAST_PROBE_VIEW)
+//! went, asks for the whole desktop at PW×PH and times its first picture, and says how old
+//! the overview was then (what a client shows meanwhile). Its identity is the client's (`client.cert.der`), so a server that
 //! admits the GUI client admits it too.
 
 use std::io::Write as _;
@@ -96,7 +99,12 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
             0
         } else {
             wire::feature::INPUT_DATAGRAMS
-        } | wire::feature::WINDOW_MANAGER,
+        } | wire::feature::WINDOW_MANAGER
+            | if std::env::var_os("GLIDECAST_PROBE_OVERVIEW").is_some() {
+                wire::feature::OVERVIEW
+            } else {
+                0
+            },
         refresh_hz: 0,
     };
     net::write_msg(&mut send, &hello)
@@ -129,6 +137,18 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
             height: n[5],
         })
     });
+    let mut zoomout = std::env::var("GLIDECAST_PROBE_ZOOMOUT").ok().and_then(|v| {
+        let n: Vec<u32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+        (n.len() == 3).then(|| (Duration::from_secs(n[0].into()), n[1], n[2]))
+    });
+    let mut view_sent: Option<Instant> = None;
+    // The zoom-out sent (when), and the first frame id of the whole desktop once announced.
+    let mut zoom_sent: Option<Instant> = None;
+    let mut zoom_from: Option<u32> = None;
+    // The overview: frames, bytes, and the last one's capture time and arrival.
+    let (mut ov_frames, mut ov_bytes, mut ov_keys) = (0u64, 0u64, 0u64);
+    let mut ov_last: Option<(u64, Instant)> = None;
+    let mut ov_reasm = Reassembler::default();
     let mut niri_sent: Option<Instant> = None;
     let mut niri_ms: Vec<f64> = vec![];
     let inputs = Arc::new(std::sync::Mutex::new(wire::InputSender::default()));
@@ -146,9 +166,30 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
     let end = tokio::time::sleep(Duration::from_secs(secs));
     tokio::pin!(end);
     let mut first = None;
-    let (whole_tx, mut whole_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (whole_tx, mut whole_rx) = tokio::sync::mpsc::unbounded_channel::<wire::Frame>();
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     loop {
+        // The overview's frames: counted, and the last one's age kept.
+        loop {
+            match ov_reasm.poll(now_us(start), 200_000) {
+                Assembled::Frame(f) => {
+                    ov_frames += 1;
+                    ov_bytes += f.data.len() as u64;
+                    ov_keys += f.head.keyframe() as u64;
+                    ov_last = Some((f.head.capture_us, Instant::now()));
+                }
+                Assembled::Lost => {
+                    let m = Msg::KeyframeRequest {
+                        loss: true,
+                        stream: wire::STREAM_OVERVIEW,
+                    };
+                    net::write_msg(&mut send, &m)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                }
+                Assembled::Pending => break,
+            }
+        }
         // Everything decodable now.
         loop {
             match reasm.poll(now_us(start), 200_000) {
@@ -162,6 +203,17 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                     first.get_or_insert(Instant::now());
                     frames += 1;
                     bytes += f.data.len() as u64;
+                    if let (Some(t), Some(from)) = (zoom_sent, zoom_from)
+                        && f.head.frame.wrapping_sub(from) < 1 << 31
+                    {
+                        println!(
+                            "probe zoom-out: the whole desktop {:.1} ms after asking ({} bytes, keyframe {})",
+                            t.elapsed().as_secs_f64() * 1000.0,
+                            f.data.len(),
+                            f.head.keyframe()
+                        );
+                        zoom_sent = None;
+                    }
                     keys += f.head.keyframe() as u64;
                     if f.head.keyframe() {
                         let late = clock.offset().map(|off| {
@@ -189,9 +241,15 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                 }
                 Assembled::Lost => {
                     lost += 1;
-                    net::write_msg(&mut send, &Msg::KeyframeRequest { loss: true })
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    net::write_msg(
+                        &mut send,
+                        &Msg::KeyframeRequest {
+                            loss: true,
+                            stream: 0,
+                        },
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
                 }
                 Assembled::Pending => break,
             }
@@ -219,12 +277,30 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                     && let Some(m) = view.take()
                 {
                     net::write_msg(&mut send, &m).await.map_err(|e| e.to_string())?;
+                    view_sent = Some(Instant::now());
+                }
+                if let (Some(v), Some((after, pw, ph))) = (view_sent, zoomout)
+                    && v.elapsed() > after
+                {
+                    zoomout = None;
+                    zoom_sent = Some(Instant::now());
+                    let age = match (ov_last, clock.offset()) {
+                        (Some((cap, at)), Some(off)) => format!(
+                            "the overview's last picture captured {} ms ago (received {} ms ago)",
+                            (now_us(start) as i64 + off - cap as i64) / 1000,
+                            at.elapsed().as_millis()
+                        ),
+                        _ => "no overview".into(),
+                    };
+                    println!("probe zoom-out: asking for the whole desktop; {age}");
+                    let m = Msg::Viewport { source: [0, 0, size.0, size.1], width: pw, height: ph };
+                    net::write_msg(&mut send, &m).await.map_err(|e| e.to_string())?;
                 }
                 if let Some(every) = keyframe_every
                     && keyframe_asked.elapsed() > every
                 {
                     keyframe_asked = Instant::now();
-                    let m = Msg::KeyframeRequest { loss: false };
+                    let m = Msg::KeyframeRequest { loss: false, stream: 0 };
                     net::write_msg(&mut send, &m).await.map_err(|e| e.to_string())?;
                 }
                 if niri_left > 0 && niri_sent.is_none() && first.is_some() {
@@ -246,6 +322,11 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                     clock.sample(client_us, server_us, now_us(start));
                 }
                 Some(Msg::ServerStats(s)) => eprintln!("probe: server {s:?}"),
+                Some(Msg::StreamStart { stream: 0, source, from_frame, .. })
+                    if zoom_sent.is_some() && source == [0, 0, size.0, size.1] =>
+                {
+                    zoom_from = Some(from_frame);
+                }
                 Some(Msg::NiriReply(r)) => {
                     if let Some(t) = niri_sent.take() {
                         niri_ms.push(t.elapsed().as_secs_f64() * 1000.0);
@@ -265,9 +346,19 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
             },
             d = conn.read_datagram() => {
                 let d = d.map_err(|e| e.to_string())?;
-                reasm.push(&d, now_us(start)).map_err(|e| e.to_string())?;
+                if d.get(2..4) == Some(&wire::STREAM_OVERVIEW.to_le_bytes()[..]) {
+                    ov_reasm.push(&d, now_us(start)).map_err(|e| e.to_string())?;
+                } else {
+                    reasm.push(&d, now_us(start)).map_err(|e| e.to_string())?;
+                }
             }
-            Some(f) = whole_rx.recv() => reasm.push_frame(f, now_us(start)),
+            Some(f) = whole_rx.recv() => {
+                if f.head.stream == wire::STREAM_OVERVIEW {
+                    ov_reasm.push_frame(f, now_us(start));
+                } else {
+                    reasm.push_frame(f, now_us(start));
+                }
+            }
             uni = conn.accept_uni() => {
                 let mut r = uni.map_err(|e| e.to_string())?;
                 let tx = whole_tx.clone();
@@ -302,6 +393,13 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         pct(0.95),
         lat.last(),
     );
+    if ov_frames > 0 {
+        println!(
+            "overview: frames {ov_frames} ({:.1}/s), keyframes {ov_keys}, {:.2} Mbit/s",
+            ov_frames as f64 / dur,
+            ov_bytes as f64 * 8.0 / dur / 1e6
+        );
+    }
     if let Some(b) = bench {
         b.report();
     }

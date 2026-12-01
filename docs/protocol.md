@@ -50,7 +50,7 @@ Each stream begins with one byte, its kind. Reserved kinds: 4 viewport updates (
 Features are agreed in the handshake: `Hello.features` is what the client can do,
 `Welcome.features` what the server will do of it. Bit 1: input as datagrams. Bit 2: niri
 through the server (below); the server sets it only if it finds niri's socket for the
-compositor it captures.
+compositor it captures. Bit 4: the overview stream (video stream 1, below).
 
 ### Session
 
@@ -100,7 +100,7 @@ addition can append fields); an unknown type is an error. Messages are at most 1
 |---|---|---|---|
 | 1 | Hello | u16 version, u8 codecs (bits: 1 H.264, 2 HEVC, 4 AV1), str name, u8 features (bits: 1 input datagrams, 2 niri; absent is 0), u16 refresh_hz (the client's display; 0 or absent: unknown) | c → s |
 | 2 | Ping | u64 client_us | c → s |
-| 3 | KeyframeRequest | u8 loss (1: something was lost, so slow down; 0: nothing decodable yet) | c → s |
+| 3 | KeyframeRequest | u8 loss (1: something was lost, so slow down; 0: nothing decodable yet), u16 stream (absent: 0) | c → s |
 | 4 | Config | u32 bitrate_kbps, u16 max_fps (0 = unchanged) | c → s |
 | 5 | ClientStats | u32 frames, u32 lost, u32 latency_us (median), u32 decode_us | c → s |
 | 6 | Viewport | u32 source x, y, w, h (desktop pixels), u32 width, height (the pixels it is shown with) | c → s |
@@ -136,6 +136,18 @@ travel as datagrams) and the region they show can't get out of step. A new crop 
 the server keeps its size for changes under a tenth (panning, small zooms). It sends a frame
 of the new region at once, damaged or not. The client draws each picture into its region of
 a desktop-sized texture; what lies outside keeps its last picture.
+
+**The overview** (feature bit 4). While the viewport is not the whole desktop, the server
+sends a second video stream, number 1: the whole desktop scaled to about 1280×360 pixels'
+worth (at most half size each way), at most 10 frames a second, at ~1 Mbit/s, from its own
+encoder and the same captures, each frame after the main picture's and only when the screen
+changed since the last. It starts with a keyframe and a `StreamStart` for stream 1 when the
+view first leaves the whole desktop, and stops when it is the whole desktop again. Stream 1
+has its own frame ids, losses and keyframe requests (`KeyframeRequest.stream`). The client
+draws each overview picture into the whole desktop texture and the last main picture over
+it again, so the viewport stays sharp while what lies outside is at most ~100 ms old:
+zooming out or panning shows the desktop as it is now (blurred until the main stream's
+picture of the new view arrives), not as it was when the view left it.
 
 The cursor stream exists for compositors that can capture the cursor on its own (the
 ext-image-copy-capture cursor session). niri 26.04 can't, so today's server sends neither

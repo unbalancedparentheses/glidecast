@@ -103,7 +103,16 @@ pub mod feature {
     /// [`super::StreamKind::WindowManager`]), not over ssh. The server offers it only when
     /// it finds its compositor's niri socket.
     pub const WINDOW_MANAGER: u8 = 2;
+    /// A second, small and slow video stream of the whole desktop ([`STREAM_OVERVIEW`]),
+    /// while the main one shows only part of it.
+    pub const OVERVIEW: u8 = 4;
 }
+
+/// The main picture's stream: the client's viewport.
+pub const STREAM_MAIN: u16 = 0;
+/// The overview: the whole desktop, small, a few frames a second, sent only while the main
+/// stream shows part of it (`feature::OVERVIEW`).
+pub const STREAM_OVERVIEW: u16 = 1;
 
 /// Fragment flags.
 pub const KEYFRAME: u8 = 1;
@@ -466,6 +475,8 @@ pub enum Msg {
     /// slows down), not just because the client has nothing to decode yet.
     KeyframeRequest {
         loss: bool,
+        /// Which video stream (a later addition: absent is 0, the main one).
+        stream: u16,
     },
     /// Change the encoding: 0 leaves a field as it is.
     Config {
@@ -610,7 +621,10 @@ impl Msg {
                 put16(&mut w, *refresh_hz);
             }
             Msg::Ping { client_us } => put64(&mut w, *client_us),
-            Msg::KeyframeRequest { loss } => w.push(*loss as u8),
+            Msg::KeyframeRequest { loss, stream } => {
+                w.push(*loss as u8);
+                put16(&mut w, *stream);
+            }
             Msg::Config {
                 bitrate_kbps,
                 max_fps,
@@ -763,7 +777,10 @@ impl Msg {
             2 => Msg::Ping {
                 client_us: r.u64()?,
             },
-            3 => Msg::KeyframeRequest { loss: r.u8()? != 0 },
+            3 => Msg::KeyframeRequest {
+                loss: r.u8()? != 0,
+                stream: r.u16().unwrap_or(0),
+            },
             4 => Msg::Config {
                 bitrate_kbps: r.u32()?,
                 max_fps: r.u16()?,
@@ -1074,7 +1091,10 @@ mod tests {
             refresh_hz: 120,
         });
         roundtrip(Msg::Ping { client_us: 1 << 40 });
-        roundtrip(Msg::KeyframeRequest { loss: true });
+        roundtrip(Msg::KeyframeRequest {
+            loss: true,
+            stream: 1,
+        });
         roundtrip(Msg::Config {
             bitrate_kbps: 20_000,
             max_fps: 60,

@@ -144,6 +144,7 @@ fn main() {
                 slot: c.slot,
                 clock: c.clock,
                 regions: c.regions,
+                overview: c.overview,
             };
             (remote, c.stats, (c.width, c.height))
         }

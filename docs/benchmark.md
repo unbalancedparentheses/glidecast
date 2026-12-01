@@ -411,3 +411,27 @@ are all small and the keyframe a size change costs dominates. Checked on the Mac
 
 Click to photon for a bar click is niri's part (46 ms through the server, above) plus one
 frame; the viewport shortens that frame by the encode saved (2–3 ms at 5120×1440).
+
+## Phase 4: the overview stream (2026-12-01)
+
+While the client shows part of the desktop, the server also sends the whole of it, small
+and slow (stream 1: 1280×360 at 5120×1440, at most 10 fps, 1 Mbit/s VBR, its own VAAPI
+encoder, from the same captures, after each main frame; docs/protocol.md). The client draws
+it into the desktop texture and the viewport's last picture over it again.
+
+Server benchmark at 5120×1440, the terminal printing random text all over the screen all the
+time, the probe zoomed onto 1920×1440 of it (sent at 1:1), keys 30 ms apart; 3 s after the
+viewport it asks for the whole desktop at 3376×950 (`ZOOMOUT=3,3376,950`):
+
+| | main stream | overview | key to encoded frame, p50 / p95 | outside the viewport at the zoom-out |
+|---|---|---|---|---|
+| no overview (before) | 11.6 Mbit/s | — | 3.93 / 9.06 ms | as old as the zoom-in (3 s here; any age) |
+| overview | 11.3 Mbit/s | **0.40 Mbit/s**, 8.7 fps while on, one 1280×360 keyframe | 4.05 / 8.78 ms | **55 ms old** |
+
+The overview costs nothing measurable on the main stream's latency (it is encoded after the
+main frame has gone) and ~0.4 Mbit/s with text changing everywhere (nothing when the screen
+is still). Zooming out, the whole desktop's own picture still needs the encoder restarted at
+the new size, a keyframe (548 KB here): 25 ms on loopback, but ~220 ms at 20 Mbit/s;
+meanwhile the client now shows the desktop as it was ≤~100 ms ago instead of as it was
+when it zoomed in. Checked on the Mac client (zoomed, `GLIDECAST_BENCH_VIEW`): both streams
+decode and draw; typing p50 16.3 ms key to screen over the WAN path, as before.

@@ -90,7 +90,10 @@ adding up.
 - [x] Client sends its viewport (region + scale); server crops and scales on the GPU to the
       client's pixel size (VAAPI crop + scale before encode, no copies). Fitted at the Mac's
       size: half the bitrate and encode of the full 5120×1440 (docs/benchmark.md).
-- [ ] Overview stream of the whole desktop; local zoom/pan instant, refined by the viewport.
+- [x] Overview stream of the whole desktop (stream 1: ~1280×360, ≤10 fps, ~1 Mbit/s, only
+      while the view is part of the desktop), drawn under the viewport's picture: zooming out
+      and panning show what lies outside as it is now (≤~100 ms old), blurred until the
+      viewport's own picture comes. ~0.4 Mbit/s measured with text changing all over.
 - [ ] A client cache of every workspace and window's last picture (as RDP caches bitmaps):
       going back to one is instant, and only what changed since is sent.
 - [x] Damage-driven: no frame when nothing changed (wlr-screencopy `copy_with_damage`).
