@@ -221,11 +221,19 @@ as datagrams instead; the input stream is still opened, and used when a datagram
 
 Every event gets the next sequence number (from 0, wrapping). Each datagram carries the
 newest events that fit, up to 16, so a lost datagram's events come again in the next. After
-the last event of a burst the same datagram is sent again 5, 20 and 60 ms later, so losing
-the last one (a key's release) costs milliseconds, not a stuck key. The server applies
+the last event of a burst the same datagram is sent again 5, 20, 60, 150, 400 and 1000 ms
+later, so losing the last one (a key's release) costs milliseconds, and a link that drops
+out for up to a second still delivers it, not a stuck key. The server applies
 events in sequence order, each once: those numbered at or after the next it expects
 (wrapping comparison), skipping repeats and late arrivals. Events older than the 16 a
 datagram can hold, all of whose datagrams were lost, are gone; the server counts them.
+
+**Held keys.** The compositor repeats a key for as long as it is down, so the server never
+leaves one down for a client that is gone: when a session ends (closed, timed out, replaced
+by a reconnecting client) it releases every key and button it pressed, and while keys are
+held it lets go of them if nothing at all (pings come every 500 ms) has come from the client
+for 1.2 s. A busy compositor (its socket full, EAGAIN) is waited for: what it hasn't read yet
+stays buffered rather than ending input (`scripts/test-input.sh`).
 
 ## Clock offset and latency
 

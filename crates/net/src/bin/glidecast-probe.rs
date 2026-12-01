@@ -16,7 +16,9 @@
 //! niri acts on it). GLIDECAST_PROBE_OVERVIEW=1 takes the overview stream too (counted
 //! apart); GLIDECAST_PROBE_ZOOMOUT=SECS,PW,PH, SECS after the viewport (GLIDECAST_PROBE_VIEW)
 //! went, asks for the whole desktop at PW×PH and times its first picture, and says how old
-//! the overview was then (what a client shows meanwhile). Its identity is the client's (`client.cert.der`), so a server that
+//! the overview was then (what a client shows meanwhile). GLIDECAST_PROBE_HOLD=KEYSYM (hex),
+//! once the picture is up, presses that key and vanishes without releasing it or closing
+//! (a client that died mid-press: scripts/test-input.sh). Its identity is the client's (`client.cert.der`), so a server that
 //! admits the GUI client admits it too.
 
 use std::io::Write as _;
@@ -233,7 +235,28 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                         lat.push(now_us(start) as i64 + off - f.head.capture_us as i64);
                     }
                     if let Some(text) = typing.take() {
-                        type_text(&mut input, size, &text).await?;
+                        let dg = datagrams.then_some((&conn, &inputs));
+                        type_text(&mut input, dg, size, &text).await?;
+                    }
+                    if let Some(sym) = std::env::var("GLIDECAST_PROBE_HOLD")
+                        .ok()
+                        .and_then(|h| u32::from_str_radix(&h, 16).ok())
+                    {
+                        let down = Msg::Key {
+                            keysym: sym,
+                            evdev: 0,
+                            down: true,
+                        };
+                        if datagrams {
+                            send_datagrams(&conn, &inputs, &[down]);
+                        } else {
+                            net::write_msg(&mut input, &down)
+                                .await
+                                .map_err(|e| e.to_string())?;
+                        }
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        println!("probe: holding {sym:#x} and vanishing");
+                        std::process::exit(0);
                     }
                     if let Some(file) = &mut file {
                         file.write_all(&f.data).unwrap();
@@ -535,7 +558,17 @@ impl KeyBench {
 }
 
 /// Click the middle of the desktop, then type `text`.
-async fn type_text(s: &mut quinn::SendStream, size: (u32, u32), text: &str) -> Result<(), String> {
+/// Click the middle and type `text`: on the input stream, or as datagrams the way the client
+/// sends them (each event at once, with the repeats), a few ms apart.
+async fn type_text(
+    s: &mut quinn::SendStream,
+    dgrams: Option<(
+        &quinn::Connection,
+        &Arc<std::sync::Mutex<wire::InputSender>>,
+    )>,
+    size: (u32, u32),
+    text: &str,
+) -> Result<(), String> {
     use glidecast_proto::wire::button;
     let (x, y) = (size.0 as f32 / 2.0, size.1 as f32 / 2.0);
     let mut msgs = vec![
@@ -584,6 +617,11 @@ async fn type_text(s: &mut quinn::SendStream, size: (u32, u32), text: &str) -> R
         }
     }
     for m in msgs {
+        if let Some((conn, inputs)) = dgrams {
+            send_datagrams(conn, inputs, std::slice::from_ref(&m));
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            continue;
+        }
         net::write_msg(s, &m).await.map_err(|e| e.to_string())?;
     }
     eprintln!("probe: typed {text:?}");

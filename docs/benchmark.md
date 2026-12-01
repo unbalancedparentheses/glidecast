@@ -435,3 +435,26 @@ the new size, a keyframe (548 KB here): 25 ms on loopback, but ~220 ms at 20 Mbi
 meanwhile the client now shows the desktop as it was ≤~100 ms ago instead of as it was
 when it zoomed in. Checked on the Mac client (zoomed, `GLIDECAST_BENCH_VIEW`): both streams
 decode and draw; typing p50 16.3 ms key to screen over the WAN path, as before.
+
+## Input that goes wrong (2026-12-01)
+
+Seen on the live desktop: typing stopped working, and before that a command was entered a
+dozen times, as if Enter were held and niri repeating it; and a session ended with "capture:
+Io error: Resource temporarily unavailable". The cause of both: a Wayland socket is
+non-blocking, and when the compositor is slow to read for a moment, a flush returns EAGAIN.
+Capture took that as fatal (the session ended); the input thread stopped on it, with key
+releases still unsent, so niri kept the key down and repeated it, and nothing typed reached
+it after that. Now EAGAIN is waited out (`wl.rs`) in capture and input, input reads what the
+compositor sends it (it never did), and held keys are let go when the client goes silent.
+
+`scripts/test-input.sh` (headless sway, the server on loopback):
+
+| | 807bdde | now |
+|---|---|---|
+| 20 lines typed as datagrams, 10% of the client's packets lost | exact | exact |
+| a client dies holding `x` (no release, no close) | **243 repeats** (until QUIC's 10 s idle timeout) | **19** (let go after 1.2 s of silence) |
+| the same, and a new client connects at once | 1 | 1 |
+
+The EAGAIN itself needs the compositor to stall; it isn't reproduced here, the code path is
+plain. The client now also repeats its last input datagram up to a second later (was 60 ms),
+so a Wi-Fi blip can't eat a key release either.

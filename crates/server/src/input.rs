@@ -10,12 +10,14 @@
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::os::fd::AsFd;
-use std::sync::mpsc::Receiver;
-use std::time::Instant;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 use glidecast_proto::wire::Msg;
 use wayland_client::protocol::{wl_output, wl_pointer, wl_registry, wl_seat};
-use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, delegate_noop};
+use wayland_client::{Connection, Dispatch, EventQueue, Proxy, QueueHandle, delegate_noop};
 use wayland_protocols_misc::zwp_virtual_keyboard_v1::client::{
     zwp_virtual_keyboard_manager_v1::ZwpVirtualKeyboardManagerV1,
     zwp_virtual_keyboard_v1::ZwpVirtualKeyboardV1,
@@ -92,6 +94,10 @@ struct Globals {
 /// A virtual pointer and keyboard on the compositor.
 pub struct Injector {
     conn: Connection,
+    /// Our queue, read now and then: a client that never reads what the compositor sends it
+    /// (output and seat changes) fills its socket until the compositor gives up on it.
+    queue: EventQueue<Globals>,
+    globals: Globals,
     pointer: ZwlrVirtualPointerV1,
     keyboard: ZwpVirtualKeyboardV1,
     keymap: Keymap,
@@ -119,9 +125,15 @@ impl Injector {
         };
         queue.roundtrip(&mut g).map_err(|e| e.to_string())?;
         queue.roundtrip(&mut g).map_err(|e| e.to_string())?;
-        let seat = g.seat.ok_or("no seat")?;
-        let pm = g.pointer.ok_or("the compositor has no virtual pointer")?;
-        let km = g.keyboard.ok_or("the compositor has no virtual keyboard")?;
+        let seat = g.seat.clone().ok_or("no seat")?;
+        let pm = g
+            .pointer
+            .clone()
+            .ok_or("the compositor has no virtual pointer")?;
+        let km = g
+            .keyboard
+            .clone()
+            .ok_or("the compositor has no virtual keyboard")?;
         let out = g.output.iter().find(|o| o.1 == output).map(|o| &o.0);
         let pointer = if pm.version() >= 2 {
             pm.create_virtual_pointer_with_output(Some(&seat), out, &qh, ())
@@ -141,9 +153,11 @@ impl Injector {
         keyboard.keymap(1, f.as_fd(), text.len() as u32 + 1); // 1: XKB_V1
         let state = xkb::State::new(&keymap.keymap);
         let shift = 1 << keymap.keymap.mod_get_index(xkb::MOD_NAME_SHIFT);
-        conn.flush().map_err(|e| e.to_string())?;
+        crate::wl::flush(&conn, Duration::from_secs(2))?;
         Ok(Injector {
             conn,
+            queue,
+            globals: g,
             pointer,
             keyboard,
             keymap,
@@ -247,6 +261,11 @@ impl Injector {
         }
     }
 
+    /// Keys or buttons down.
+    fn holding(&self) -> bool {
+        !self.down.is_empty() || !self.buttons.is_empty()
+    }
+
     /// Let go of everything still held (the client went away mid-press).
     pub fn release_all(&mut self) {
         for sym in self.down.keys().copied().collect::<Vec<_>>() {
@@ -257,26 +276,64 @@ impl Injector {
                 .button(self.time(), b, wl_pointer::ButtonState::Released);
             self.pointer.frame();
         }
-        let _ = self.conn.flush();
+        let _ = crate::wl::flush(&self.conn, Duration::from_secs(2));
     }
 
-    /// Inject everything from `rx` until it closes.
-    pub fn run(mut self, rx: Receiver<Msg>) {
-        while let Ok(m) = rx.recv() {
-            self.handle(&m);
-            while let Ok(m) = rx.try_recv() {
-                self.handle(&m);
+    /// Inject everything from `rx` until it closes. `heard_us`: when the client was last
+    /// heard from (`clock::now_us`); with keys held and the client silent for [`STUCK`],
+    /// they are let go ([`stuck`]).
+    pub fn run(mut self, rx: Receiver<Msg>, heard_us: Arc<AtomicU64>) {
+        loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(m) => {
+                    self.handle(&m);
+                    while let Ok(m) = rx.try_recv() {
+                        self.handle(&m);
+                    }
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => break,
             }
-            if let Err(e) = self.conn.flush() {
+            let silent = crate::clock::now_us().saturating_sub(heard_us.load(Ordering::Relaxed));
+            if self.holding() && stuck(Duration::from_micros(silent)) {
+                eprintln!(
+                    "glidecast-server: input: keys held and nothing from the client for {} ms: letting go",
+                    silent / 1000
+                );
+                self.release_all();
+            }
+            // A busy compositor is waited for; what it hasn't read yet stays buffered and
+            // goes with the next flush. Only a broken connection ends input.
+            match crate::wl::try_flush(&self.conn, Duration::from_secs(1)) {
+                Ok(true) => {}
+                Ok(false) => eprintln!("glidecast-server: input: the compositor is slow to read"),
+                Err(e) => {
+                    eprintln!("glidecast-server: input: {e}");
+                    break;
+                }
+            }
+            if let Err(e) = crate::wl::read(&self.conn) {
                 eprintln!("glidecast-server: input: {e}");
                 break;
             }
+            let _ = self.queue.dispatch_pending(&mut self.globals);
         }
         self.release_all();
         self.pointer.destroy();
         self.keyboard.destroy();
-        let _ = self.conn.flush();
+        let _ = crate::wl::flush(&self.conn, Duration::from_secs(1));
     }
+}
+
+/// Keys held with nothing from the client for this long: it is gone (a live client pings
+/// every 500 ms, so this is two pings missed and then some), and so are its key releases.
+/// Letting go stops the compositor repeating a key forever. Holding a key down for longer is
+/// fine as long as the client is there.
+pub const STUCK: Duration = Duration::from_millis(1200);
+
+/// Whether keys held through `silent` (nothing heard from the client) are stuck.
+pub fn stuck(silent: Duration) -> bool {
+    silent >= STUCK
 }
 
 impl Dispatch<wl_registry::WlRegistry, ()> for Globals {
@@ -339,6 +396,14 @@ delegate_noop!(Globals: ignore ZwpVirtualKeyboardV1);
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_keys_go_when_the_client_does() {
+        // Pings every 500 ms: one late is not gone; two missed and then some is.
+        assert!(!stuck(Duration::from_millis(600)));
+        assert!(!stuck(Duration::from_millis(1100)));
+        assert!(stuck(Duration::from_millis(1300)));
+    }
 
     #[test]
     fn keysyms_to_keys() {

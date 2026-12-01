@@ -226,6 +226,8 @@ struct Shared {
     /// The client reported a loss (pacing slows down).
     loss: AtomicBool,
     keyframe: AtomicBool,
+    /// When the client was last heard from (`now_us`): its pings come every 500 ms.
+    heard_us: Arc<AtomicU64>,
     /// The client asked for a keyframe of the overview (stream 1).
     overview_key: AtomicBool,
     bitrate: AtomicU32,
@@ -399,12 +401,13 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         let (tx, rx) = mpsc::channel();
         if !config.view_only {
             let keymap = config.keymap.clone();
+            let heard = shared.heard_us.clone();
             // xkb's state isn't Send: everything input is made on its own thread.
             thread::spawn(move || {
                 let inj = Keymap::new(&keymap.0, &keymap.1)
                     .and_then(|km| Injector::new(&output, (width, height), km));
                 match inj {
-                    Ok(inj) => inj.run(rx),
+                    Ok(inj) => inj.run(rx, heard),
                     Err(e) => eprintln!("glidecast-server: input: {e}"),
                 }
             });
@@ -429,12 +432,14 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
             })
         };
         let conn = conn.clone();
+        let heard = shared.heard_us.clone();
         let datagrams = tokio::spawn(async move {
             let mut events = wire::InputReceiver::default();
             while let Ok(d) = conn.read_datagram().await {
                 if d.first() != Some(&wire::datagram::INPUT) {
                     continue;
                 }
+                heard.store(now_us(), Ordering::Relaxed);
                 match events.accept(&d) {
                     Ok(ms) => {
                         for m in ms {
@@ -467,9 +472,12 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
 
     // Control: pings, keyframe requests, config, stats both ways.
     let mut tick = tokio::time::interval(Duration::from_secs(1));
+    shared.heard_us.store(now_us(), Ordering::Relaxed);
     let result = loop {
         tokio::select! {
-            m = net::read_msg(&mut recv) => match m {
+            m = net::read_msg(&mut recv) => { if let Ok(Some(_)) = &m {
+                shared.heard_us.store(now_us(), Ordering::Relaxed);
+            } match m {
                 Ok(Some(Msg::Ping { client_us })) => {
                     let pong = Msg::Pong { client_us, server_us: now_us() };
                     if let Err(e) = net::write_msg(&mut send, &pong).await {
@@ -516,7 +524,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                 Ok(None) => break Ok(()),
                 Err(_) if conn.close_reason().is_some() => break Ok(()),
                 Err(e) => break Err(e.to_string()),
-            },
+            }},
             Some(m) = starts_rx.recv() => {
                 if let Err(e) = net::write_msg(&mut send, &m).await {
                     break Err(e.to_string());

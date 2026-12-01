@@ -735,11 +735,16 @@ impl Net {
 }
 
 /// After the last input datagram of a burst, it is sent again at these delays: a lost one
-/// (say, the last key's release) arrives a few milliseconds late instead of never.
-const INPUT_REPEATS: [Duration; 3] = [
+/// (say, the last key's release) arrives a few milliseconds late instead of never, and a
+/// blip of the link up to a second long (Wi-Fi roaming) doesn't leave a key held down on the
+/// desktop for the compositor to repeat. The server applies each event once.
+const INPUT_REPEATS: [Duration; 6] = [
     Duration::from_millis(5),
     Duration::from_millis(20),
     Duration::from_millis(60),
+    Duration::from_millis(150),
+    Duration::from_millis(400),
+    Duration::from_millis(1000),
 ];
 
 /// A reliable frame stream's news, for the reassembler.

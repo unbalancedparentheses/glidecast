@@ -132,7 +132,7 @@ struct State {
 }
 
 pub struct Capturer {
-    _conn: Connection,
+    conn: Connection,
     queue: EventQueue<State>,
     qh: QueueHandle<State>,
     state: State,
@@ -220,7 +220,7 @@ impl Capturer {
         };
         let use_shm = gbm.is_none();
         Ok(Capturer {
-            _conn: conn,
+            conn,
             queue,
             qh,
             state,
@@ -294,19 +294,27 @@ impl Capturer {
             if stop() || timeout.is_some_and(|t| start.elapsed() > t) {
                 return Ok(false);
             }
-            self.queue.flush().map_err(|e| e.to_string())?;
+            // A busy compositor (EAGAIN) is waited for, not an error.
+            crate::wl::flush(&self.conn, Duration::from_secs(5))?;
             let Some(guard) = self.queue.prepare_read() else {
                 continue;
             };
             let fd = guard.connection_fd();
             let mut fds = [PollFd::new(&fd, PollFlags::IN)];
-            let ready = poll(
+            let ready = match poll(
                 &mut fds,
                 Some(&rustix::time::Timespec::try_from(Duration::from_millis(100)).unwrap()),
-            )
-            .map_err(|e| e.to_string())?;
+            ) {
+                Ok(n) => n,
+                Err(rustix::io::Errno::INTR) => 0,
+                Err(e) => return Err(e.to_string()),
+            };
             if ready > 0 {
-                guard.read().map_err(|e| e.to_string())?;
+                match guard.read() {
+                    Ok(_) => {}
+                    Err(e) if crate::wl::would_block(&e) => {}
+                    Err(e) => return Err(e.to_string()),
+                }
             }
         }
     }

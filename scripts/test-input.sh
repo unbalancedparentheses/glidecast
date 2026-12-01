@@ -1,0 +1,93 @@
+#!/usr/bin/env bash
+# Input regression tests, on the desktop against a throwaway headless sway (foot running
+# `cat > typed.txt`; nothing reaches the real session), the server on loopback:
+#
+#   1. text typed as input datagrams, with LOSS (default 10%) of the client's packets lost,
+#      arrives exactly: nothing missing, nothing twice;
+#   2. a client that dies holding a key (no release, no close): the server lets go of it
+#      within STUCK (1.2 s), so the compositor repeats it a few times, not until QUIC's idle
+#      timeout (10 s, ~240 repeats) or for ever;
+#   3. the same, but another client connects at once (a reconnect): the old session's keys
+#      go with it, before the compositor starts repeating.
+#
+#   scripts/test-input.sh              this working tree's server
+#   REV=807bdde scripts/test-input.sh  an older one (from GitHub), to compare
+set -euo pipefail
+
+DESKTOP=${DESKTOP:-desktop}
+rsync -a --delete --exclude target --exclude result --exclude .git \
+  "$(git rev-parse --show-toplevel)/" "$DESKTOP:.cache/glidecast-bench-src/"
+FLAKE=path:.cache/glidecast-bench-src
+SERVER=$FLAKE
+[ -n "${REV:-}" ] && SERVER=github:unbalancedparentheses/glidecast/$REV
+
+ssh "$DESKTOP" FLAKE="$FLAKE" SERVER="$SERVER" LOSS="${LOSS:-0.1}" bash -s <<'REMOTE'
+set -e
+FLAKE=path:$HOME/${FLAKE#path:}
+case $SERVER in path:*) SERVER=$FLAKE ;; esac
+dir=~/.cache/glidecast-test-input; mkdir -p "$dir"; cd "$dir"
+stop() {
+  pkill -f '[g]lidecast-test-input/server/bin/glidecast-server' || true
+  pkill -f '[g]lidecast-test-input/sway.config' || true
+}
+trap stop EXIT
+rm -f typed.txt
+cat > sway.config <<C
+output HEADLESS-1 resolution 1280x720 bg #202830 solid_color
+default_border none
+exec foot sh -c 'cat > $dir/typed.txt'
+C
+export XDG_RUNTIME_DIR=/run/user/$(id -u) XDG_CONFIG_HOME=$dir
+gpu=$(ls /dev/dri/renderD* | head -1)
+nix build -o server "$SERVER#server" 2>/dev/null
+nix build -o probe "$FLAKE#server" 2>/dev/null
+nix build -o sway nixpkgs#sway 2>/dev/null
+nix build -o foot nixpkgs#foot 2>/dev/null
+before=$(ls "$XDG_RUNTIME_DIR" | grep -E '^wayland-[0-9]+$' || true)
+WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDER_DRM_DEVICE=$gpu WAYLAND_DISPLAY= \
+  PATH=$dir/foot/bin:$PATH SWAYSOCK=$XDG_RUNTIME_DIR/glidecast-test-input-sway.sock \
+  nohup timeout 300 "$dir/sway/bin/sway" -c "$dir/sway.config" > sway.log 2>&1 < /dev/null &
+sleep 3
+export WAYLAND_DISPLAY=$(comm -13 <(echo "$before") <(ls "$XDG_RUNTIME_DIR" | grep -E '^wayland-[0-9]+$') | head -1)
+"$dir/server/bin/glidecast-server" allow "$("$dir/probe/bin/glidecast-probe" --fingerprint-self)" test >/dev/null
+export GLIDECAST_FINGERPRINT=$("$dir/server/bin/glidecast-server" fingerprint)
+nohup timeout 280 "$dir/server/bin/glidecast-server" --listen 127.0.0.1:7423 > server.log 2>&1 < /dev/null &
+sleep 2
+probe() { timeout 60 "$dir/probe/bin/glidecast-probe" 127.0.0.1:7423 "$@" > /dev/null 2>> probe.log || true; }
+
+# 1. Text, as datagrams, through loss.
+text=$(for i in $(seq 1 20); do printf 'line %02d: The quick brown fox jumps over the lazy dog!\n' "$i"; done)
+GLIDECAST_LOSS=$LOSS GLIDECAST_PROBE_TYPE="$text"$'\n' probe 15
+sleep 1
+if [ "$(cat typed.txt)" = "$text" ]; then
+  echo "test 1 ok: 20 lines typed through ${LOSS} loss arrived exactly"
+else
+  echo "test 1 FAILED: typed text differs"; diff <(echo "$text") typed.txt | head -10
+fi
+
+# 2. A client that dies holding x.
+: > typed.txt
+GLIDECAST_PROBE_HOLD=78 probe 30
+sleep 12
+GLIDECAST_PROBE_TYPE=$'\n' probe 3
+sleep 1
+n=$(tr -cd x < typed.txt | wc -c)
+if [ "$n" -le 40 ]; then
+  echo "test 2 ok: a key held by a client that vanished repeated $n times"
+else
+  echo "test 2 FAILED: a key held by a client that vanished repeated $n times"
+fi
+
+# 3. A client that dies holding x, and a new one at once.
+: > typed.txt
+GLIDECAST_PROBE_HOLD=78 probe 30
+GLIDECAST_PROBE_TYPE=$'\n' probe 3
+sleep 1
+n=$(tr -cd x < typed.txt | wc -c)
+if [ "$n" -le 3 ]; then
+  echo "test 3 ok: replaced by a new client, the held key went at once ($n x)"
+else
+  echo "test 3 FAILED: replaced by a new client, the held key repeated $n times"
+fi
+grep -E 'letting go|input:' server.log || true
+REMOTE

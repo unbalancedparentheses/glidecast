@@ -38,6 +38,8 @@ mod pace;
 #[cfg(target_os = "linux")]
 mod session;
 #[cfg(target_os = "linux")]
+mod wl;
+#[cfg(target_os = "linux")]
 mod wm;
 
 #[cfg(target_os = "linux")]
