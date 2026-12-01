@@ -124,8 +124,10 @@ client drops everything up to the next keyframe and sends `KeyframeRequest`. Pha
 parity datagrams (kind 1) and reference-frame invalidation instead.
 
 Frames are damage-driven: the server sends one only when the screen changed, at most
-`max_fps` a second, so a still desktop costs nothing but keep-alives. A keyframe also comes
-every few seconds of activity, so a client that missed a `KeyframeRequest` recovers anyway.
+`max_fps` a second, so a still desktop costs nothing but keep-alives. Keyframes come only
+when the client asks: `KeyframeRequest` is on the reliable control stream, and a client with
+nothing decodable asks again every couple of seconds. (`--gop N` on the server adds a
+keyframe every N frames as well; each is a whole picture, so the default is none.)
 
 ## Clock offset and latency
 

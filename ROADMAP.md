@@ -69,8 +69,13 @@ adding up.
       (`copy_with_damage` always outstanding); the 60 fps cap was what held frames back
       (fast typing 8.9 → 3.4 ms key to encoded frame). Now 120 fps, and the next copy is
       requested before the current frame is encoded.
-- [ ] Slices: each frame encoded, sent and decoded in pieces, overlapping.
-- [ ] Intra refresh instead of keyframes: no frame is ever big.
+- [ ] Slices: each frame encoded, sent and decoded in pieces, overlapping. Not through
+      VAAPI: it returns the coded frame only when all of it is done (a 1080p frame takes
+      ~2 ms, 5120×1440 ~5 ms; that is all slicing could save).
+- [ ] Intra refresh instead of keyframes: no frame is ever big. The RX 9060 XT and Mesa
+      support rolling intra refresh, ffmpeg's `hevc_vaapi` doesn't expose it, and
+      `max_frame_size` doesn't cap a keyframe (docs/benchmark.md): needs our own libva
+      encoder. Done meanwhile: no periodic keyframes (`--gop 0`), only requested ones.
 - [ ] Input as datagrams, each repeating the last few events (no head-of-line blocking).
 - [ ] The overlay says whether the path is direct or relayed (Tailscale DERP): a relay adds
       more latency than everything above saves.

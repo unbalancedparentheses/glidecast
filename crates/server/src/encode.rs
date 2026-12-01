@@ -11,7 +11,11 @@
 //! writing the HEVC parameter sets and rate control ourselves.
 //!
 //! Low latency: no B-frames, `async_depth=1` (a packet comes out for every frame that goes
-//! in, not one frame later), a keyframe on request and otherwise every `gop` frames.
+//! in, not one frame later), the driver's default (fastest) quality preset, and keyframes only
+//! when a client asks (unless `gop` says otherwise): each one is a whole picture, hundreds
+//! of kilobytes at 5120×1440, a stall of a few hundred ms on a 10 Mbit/s link. Rolling intra
+//! refresh, which would spread one over many frames, the GPU has (VA_ENC_INTRA_REFRESH_*)
+//! but ffmpeg's VAAPI encoders don't expose; see docs/benchmark.md.
 
 use std::ffi::{CStr, CString};
 use std::ptr::{self, null_mut};
@@ -52,7 +56,7 @@ pub struct Settings {
     pub bitrate_kbps: u32,
     pub qp: u32,
     pub max_fps: u32,
-    /// Frames between unrequested keyframes.
+    /// Frames between unrequested keyframes; 0 for none.
     pub gop: u32,
 }
 
@@ -310,7 +314,7 @@ impl Encoder {
             c.pix_fmt = ff::AVPixelFormat::AV_PIX_FMT_VAAPI;
             c.sample_aspect_ratio = ff::AVRational { num: 1, den: 1 };
             c.max_b_frames = 0;
-            c.gop_size = s.gop as i32;
+            c.gop_size = if s.gop == 0 { 1 << 30 } else { s.gop as i32 };
             c.color_range = ff::AVColorRange::AVCOL_RANGE_JPEG;
             c.colorspace = ff::AVColorSpace::AVCOL_SPC_BT709;
             c.color_primaries = ff::AVColorPrimaries::AVCOL_PRI_BT709;
@@ -339,6 +343,13 @@ impl Encoder {
             } else {
                 set(c"rc_mode", "CQP");
                 set(c"qp", &s.qp.to_string());
+            }
+            // GLIDECAST_ENCODER_OPTS=k=v,k=v: more encoder options, for experiments.
+            if let Ok(extra) = std::env::var("GLIDECAST_ENCODER_OPTS") {
+                for kv in extra.split(',').filter(|kv| !kv.is_empty()) {
+                    let (k, v) = kv.split_once('=').unwrap_or((kv, "1"));
+                    set(&CString::new(k).unwrap(), v);
+                }
             }
             let e = ff::avcodec_open2(p.ctx, codec, &mut opts);
             ff::av_dict_free(&mut opts);

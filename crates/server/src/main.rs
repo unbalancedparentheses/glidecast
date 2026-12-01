@@ -13,8 +13,9 @@
 //!   --codec hevc|h264    (default hevc; H.264 on AMD stops at 4096 pixels wide)
 //!   --bitrate KBPS       variable bitrate (default 10000); 0 for constant quality
 //!   --qp N               the quality with --bitrate 0 (default 24)
-//!   --fps N              at most N frames a second (default 60)
-//!   --gop N              frames between unrequested keyframes (default 600)
+//!   --fps N              at most N frames a second (default 120)
+//!   --gop N              frames between unrequested keyframes (default 0: none, only when
+//!                        a client asks)
 //!   --rate MBPS          pacing to start at (default 10; it adapts to losses)
 //!   --max-rate MBPS      the most it paces up to (default 200)
 //!   --refine N           re-encode a still picture N times to sharpen it (default 3)

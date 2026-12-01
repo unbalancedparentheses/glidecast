@@ -9,6 +9,7 @@
 #   FILL=1 KEYS=ff0d scripts/bench-server.sh    a screen of text, scrolled a line per Enter
 #   REV=0911bf7 scripts/bench-server.sh         an older server (from GitHub), to compare
 #   SERVER_ARGS="--fps 60" scripts/bench-server.sh
+#   ENCODER_OPTS=max_frame_size=60000 ...      more ffmpeg encoder options (experiments)
 #   GAP=125 scripts/bench-server.sh             the next key 125 ms after an answer (300)
 #
 # The probe, and unless REV says otherwise the server, are built from this working tree,
@@ -25,7 +26,8 @@ SERVER=$FLAKE
 [ -n "${REV:-}" ] && SERVER=github:unbalancedparentheses/glidecast/$REV
 
 ssh "$DESKTOP" N="$N" FILL="${FILL:-}" FLAKE="$FLAKE" SERVER="$SERVER" KEYS="${KEYS:-78,ff08}" \
-  SIZE="${SIZE:-1920x1080}" GAP="${GAP:-300}" SERVER_ARGS="'${SERVER_ARGS:-}'" bash -s <<'REMOTE'
+  SIZE="${SIZE:-1920x1080}" GAP="${GAP:-300}" SERVER_ARGS="'${SERVER_ARGS:-}'" \
+  GLIDECAST_ENCODER_OPTS="'${ENCODER_OPTS:-}'" bash -s <<'REMOTE'
 set -e
 FLAKE=path:$HOME/${FLAKE#path:}
 case $SERVER in path:*) SERVER=$FLAKE ;; esac
@@ -40,7 +42,7 @@ output HEADLESS-1 resolution $SIZE@144Hz bg #202830 solid_color
 default_border none
 exec foot -o font=monospace:size=14 cat
 C
-export XDG_RUNTIME_DIR=/run/user/$(id -u) XDG_CONFIG_HOME=$dir
+export XDG_RUNTIME_DIR=/run/user/$(id -u) XDG_CONFIG_HOME=$dir GLIDECAST_ENCODER_OPTS
 gpu=$(ls /dev/dri/renderD* | head -1)
 nix build -o server "$SERVER#server" 2>/dev/null
 nix build -o probe "$FLAKE#server" 2>/dev/null
@@ -67,5 +69,6 @@ if [ -n "$FILL" ]; then
 fi
 GLIDECAST_FINGERPRINT=$fp GLIDECAST_PROBE_KEYS=$N GLIDECAST_BENCH_KEYS=$KEYS GLIDECAST_PROBE_GAP_MS=$GAP timeout 300 \
   "$dir/probe/bin/glidecast-probe" 127.0.0.1:7422 280 2> probe.log | grep '^probe keys'
-grep -E 'encode_us|keyframe' probe.log | tail -3 || true
+echo "keyframes: $(grep -c '^probe: keyframe' probe.log) $(grep '^probe: keyframe' probe.log | tr '\n' ' ')"
+grep -E 'encode_us' probe.log | tail -2 || true
 REMOTE

@@ -169,3 +169,49 @@ so asking for the next copy early and the refinement fix are neutral here (kept:
 out a wait that could happen, not one this benchmark hits). Typed slowly, nothing changes:
 3.4 ms from key to encoded frame received, of which ~2.1 ms is capture to sent (encode,
 mostly), the rest the key's injection and the compositor drawing it.
+
+### 4. The encoder: low-latency settings, no big keyframes
+
+What was already low latency: no B-frames, `async_depth=1` (a packet out for every frame in),
+`LOW_DELAY`, encode on the GPU's video engine straight from the dmabuf. Measured on the
+RX 9060 XT (VCN 5, Mesa radeonsi through ffmpeg's `hevc_vaapi`), with the server benchmark
+(1920×1080, a terminal full of text) and view-only on the live 5120×1440 desktop:
+
+| | keyframe | P-frame (typing) | encode |
+|---|---|---|---|
+| defaults, 1080p | 331 KB | ~600 B | 2.1 ms |
+| `compression_level=1` (VA quality level), 1080p | 170 KB | ~380 B | 2.4–2.7 ms |
+| `compression_level=7`, 1080p | 227 KB | ~420 B | 10.5 ms |
+| defaults, 5120×1440 (live, view-only) | 479 KB | | 4.2–5.2 ms |
+| `compression_level=1`, 5120×1440 | 479 KB | | 4.2–5.0 ms |
+| `max_frame_size=40000`, 1080p | 316 KB | | 2.4 ms |
+| `max_frame_size=15000`, 1080p | 197 KB | | 2.4 ms |
+| rate-control buffer 160 kbit (`bufsize`), 1080p | 263 KB | | 2.2 ms |
+
+- The driver's default preset is already its fastest; slower ones buy nothing that matters
+  here (at 5120×1440, nothing at all). Unchanged.
+- **Nothing caps a keyframe.** The driver advertises `VAConfigAttribMaxFrameSize`, but a
+  40 KB limit still gave a 316 KB keyframe; a tight rate-control buffer is not held to
+  either. A keyframe of the whole desktop is ~480 KB, ~0.4 s at 10 Mbit/s.
+- **Intra refresh is not reachable through ffmpeg.** The GPU and Mesa support it
+  (`vainfo -a`: `VAConfigAttribEncIntraRefresh` rolling row, rolling column, P-frame), which
+  would refresh a band of the picture per frame instead of sending a keyframe, but ffmpeg's
+  VAAPI encoders have no option for it (`ffmpeg -h encoder=hevc_vaapi`: no intra refresh), and
+  its `VAAPIEncodeContext` has no hook to add the `VAEncMiscParameterTypeRIR` buffer. Getting
+  it means our own libva encoder (writing the HEVC parameter sets and slice headers, and
+  rate control, ourselves; what this server avoided by using ffmpeg) or a patched ffmpeg.
+  Not done; ROADMAP keeps it.
+- **Slices as they are produced: not possible here.** `hevc_vaapi` can cut a frame into
+  slices, but VAAPI hands back the coded buffer only once the whole picture is encoded
+  (`vaSyncSurface`, then the buffer is mapped), so there is nothing to send early. With the
+  whole 1080p frame encoded in ~2 ms (5 ms at 5120×1440) the most slicing could save is about
+  that, and the client's decoder would need the same. Not done.
+
+What changed: **keyframes only when asked** (`--gop 0`, the new default; it was a keyframe
+every 600 frames of activity, every 5 s at 120 fps). Keyframe requests travel on the
+reliable control stream and keyframes on reliable streams, so the periodic ones were only
+insurance, and each was a whole picture: a stall of hundreds of milliseconds on a
+10 Mbit/s link, every few seconds of scrolling. 1500 keys of fast scrolling: 3 keyframes
+before, 1 (the first) after. In the benchmark the extra ones were of a blank screen
+(766 bytes), so the latency numbers don't move (p50 4.0 ms, max 14 ms either way); on a real
+desktop each would be ~480 KB.
