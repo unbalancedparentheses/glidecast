@@ -6,6 +6,9 @@
 //! on a Mac) has no key on the desktop's keymap. winit reports ⌘ as Super, so on the Mac ⌘
 //! is Super there too: niri's Mod, and ⌘ shortcuts are niri's.
 
+/// Super_L: niri's Mod (⌘ on the Mac).
+pub const SUPER: u32 = 0xFFEB;
+
 use winit::keyboard::{Key, KeyCode, ModifiersState};
 
 /// Keysyms for keys that don't type a character, and for the modifiers, left and right apart

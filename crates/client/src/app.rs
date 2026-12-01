@@ -3,7 +3,8 @@
 //!
 //!   pinch                  zoom around the pointer
 //!   two-finger scroll      scrolls the desktop, fitted or zoomed onto a window (Alt/⌥ pans);
-//!                          zoomed anywhere else, pans (Alt/⌥ scrolls the desktop)
+//!                          zoomed anywhere else, pans (Alt/⌥ scrolls the desktop). Fitted, a
+//!                          sideways swipe moves along niri's strip, a column at a time
 //!   two-finger double tap  zoom onto the window under the pointer (it gets a click, so niri
 //!                          focuses it and centres its column); again: back to the whole desktop
 //!   Ctrl+Alt (⌃⌥) 0 fit · 1 one desktop pixel per point · = / - zoom · F follow focus on/off
@@ -64,6 +65,9 @@ enum Mode {
 const ANIMATION: Duration = Duration::from_millis(220);
 /// After the double tap's click: by then niri has focused the window and said so.
 const FOCUS_SETTLE: Duration = Duration::from_millis(300);
+/// Points of a sideways trackpad swipe, fitted, per column of niri's strip.
+const STRIP_STEP: f64 = 60.0;
+
 const TITLE: &str = concat!("glidecast ", env!("GLIDECAST_VERSION"));
 /// `--bench`'s window, so nobody takes it for their viewer.
 const BENCH_TITLE: &str = "glidecast BENCHMARK — test desktop, closes itself";
@@ -247,6 +251,8 @@ pub struct App {
     mods: ModifiersState,
     /// Scrolling not yet sent as whole wheel clicks.
     wheel: (f64, f64),
+    /// A sideways swipe, fitted, not yet a whole column of niri's strip.
+    strip: f64,
     title: String,
     /// The connection is down since then, and why: the picture is dimmed, a note says so.
     link_down: Option<(Instant, String)>,
@@ -293,6 +299,7 @@ impl App {
             keys_down: HashMap::new(),
             mods: ModifiersState::empty(),
             wheel: (0.0, 0.0),
+            strip: 0.0,
             title: title.into(),
             link_down: None,
             #[cfg(target_os = "macos")]
@@ -538,6 +545,28 @@ impl App {
             self.redraw();
             return;
         }
+        // Fitted, a sideways swipe moves along niri's strip, as on niri's own touchpad: a
+        // column per STRIP_STEP points, sent as Mod + a sideways wheel click (niri.kdl binds
+        // Mod+WheelScrollLeft/Right to focus-column-left/right). Up and down still scroll the
+        // window under the pointer.
+        if !zoomed && precise && dx.abs() > dy.abs() {
+            self.strip += dx;
+            let at = self.vp.to_desk(self.cursor);
+            let held = self.mods.super_key();
+            while self.strip.abs() >= STRIP_STEP {
+                let left = self.strip > 0.0;
+                if !held {
+                    self.remote.key(keys::SUPER, true);
+                }
+                self.click(if left { 32 } else { 64 }, at);
+                if !held {
+                    self.remote.key(keys::SUPER, false);
+                }
+                self.strip -= if left { STRIP_STEP } else { -STRIP_STEP };
+            }
+            return;
+        }
+        self.strip = 0.0;
         // To the desktop as wheel clicks: a line each, or one per 12 points of a trackpad swipe.
         let k = if precise { 1.0 / 12.0 } else { 1.0 };
         self.wheel.0 += dx * k;
