@@ -330,3 +330,17 @@ accessory (no Dock icon, no menu bar), is never activated, and its window is tra
 click-through (it still draws and presents, so the timings hold; `presentedTime` isn't
 reported for it, so key to glass needs a normal window). Checked: the frontmost app was the
 same before, during and after each run.
+
+## 4:4:4 chroma: not on this GPU (2026-12-01)
+
+4:2:0 halves the colour resolution both ways, which is what smears coloured text and
+one-pixel coloured lines. 4:4:4 would need an encoder profile for it, and the desktop's
+GPU has none: `vainfo` on the RX 9060 XT (Mesa 26.3.1, radeonsi, gfx1200) lists, for
+encoding, `VAProfileHEVCMain`, `VAProfileHEVCMain10` and `VAProfileAV1Profile0`, all 4:2:0.
+There is no `VAProfileHEVCMain444` (HEVC Range Extensions) and no AV1 Profile 1 (AV1's
+4:4:4 profile); AMD's video encoders (VCN) don't encode 4:4:4 at all, so this is the
+hardware, not a missing driver option, and ffmpeg's `hevc_vaapi` has nothing to select.
+Whether VideoToolbox would decode it in hardware on the Mac doesn't matter while nothing
+can encode it. What fixes text instead is phase 5: still regions resent losslessly (in full
+colour) over the video. A software 4:4:4 encode (x265) of 5120×1440 would cost tens of
+milliseconds a frame, far past this work's budget.
