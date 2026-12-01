@@ -15,6 +15,13 @@
     (capture to handed to QUIC, from the frame's header), and the client's (frame complete
     to decoded, decoded to presented). Those two don't depend on the network, so they
     compare across days when the path changes.
+- **The server alone** (`scripts/bench-server.sh`): on the desktop, no window and no
+  network: a headless sway at 144 Hz (as the real desktop), the server on loopback, and
+  `glidecast-probe` typing into it (`GLIDECAST_PROBE_KEYS`), each key timed to the next
+  encoded frame received. That is input injection, the compositor, capture, encode and
+  sending: everything the server's changes move. `GAP` sets how long after an answer the
+  next key goes (300 ms; 5 ms is someone typing or scrolling fast), `REV` builds an older
+  server from GitHub to compare against.
 - **Decode alone** (`glidecast --decode-bench FILE`): the frames of a run recorded with
   `GLIDECAST_RECORD=FILE`, decoded by each of the platform's decoders one every 700 ms
   (`GLIDECAST_GAP_MS`), as typing feeds them: no window, no network, the same frames for
@@ -134,3 +141,31 @@ dropped the refresh rate; that case needs the Mac left alone during a run and is
 measured yet. Kept because it costs nothing when idle and cannot add latency. One finding
 from the new measurement: the Mac's own compositing (present to on screen) is 6–11 ms at
 the median, as much as decode and capture together.
+
+### 3. Capture timed to the compositor
+
+What the server did: capture was already driven by the compositor, not a timer. While the
+screen is still, a `copy_with_damage` request is outstanding and the compositor fills it
+with its next damaged frame. But two things held a ready frame back: the frame rate cap
+(`--fps`, 60) slept out the rest of 16.7 ms after every capture, and after every refinement
+too; and the next copy was requested only after the frame was encoded and sent.
+
+Now: the next copy is requested the moment a frame is ready, before it is encoded (a
+request is always waiting); a refinement no longer starts the cap's interval; and the cap
+is 120 fps, the client's refresh rate (it only limits; a still screen still sends nothing).
+The encoder's rate-control buffer stays the size it was at 60 fps.
+
+`scripts/bench-server.sh`, 1920×1080 at 144 Hz, 60 keys each:
+
+| | before (0911bf7) | after |
+|---|---|---|
+| typing, a key 300 ms after the last answer, p50 / p95 | 3.41 / 4.37 ms | 3.41 / 4.20 ms |
+| typing fast, 5 ms after the last answer, p50 / p95 | 8.93 / 9.79 ms | **3.40 / 4.09 ms** |
+| scrolling fast (Enter in a full terminal), 5 ms apart, p50 / p95 | 9.96 / 12.87 ms | **4.12 / 4.83 ms** |
+| typing fast, after, but `--fps 60` | | 8.94 / 9.84 ms |
+
+The whole gain is the cap: with `--fps 60` the new loop measures the same as the old one,
+so asking for the next copy early and the refinement fix are neutral here (kept: they take
+out a wait that could happen, not one this benchmark hits). Typed slowly, nothing changes:
+3.4 ms from key to encoded frame received, of which ~2.1 ms is capture to sent (encode,
+mostly), the rest the key's injection and the compositor drawing it.

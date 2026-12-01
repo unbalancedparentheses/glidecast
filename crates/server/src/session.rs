@@ -69,7 +69,7 @@ fn parse() -> Config {
             codec: Codec::Hevc,
             bitrate_kbps: 10_000,
             qp: 24,
-            max_fps: 60,
+            max_fps: 120,
             gop: 600,
         },
         shm: false,
@@ -487,7 +487,10 @@ fn video(
     let interval = Duration::from_secs(1) / config.settings.max_fps;
     // A refinement waits this long for the screen to stay still.
     let still = Duration::from_millis(120);
+    // The last capture (for the frame rate cap), and the last frame encoded, captured or
+    // refined (refinements wait for the screen to have been still since then).
     let mut last = Instant::now() - interval;
+    let mut encoded_at = Instant::now();
     let mut id: u32 = 0;
     let mut bitrate = config.settings.bitrate_kbps;
     let mut refine = 0;
@@ -516,15 +519,16 @@ fn video(
         if !wait.is_zero() {
             thread::sleep(wait);
         }
-        let until = (refine > 0).then(|| last + still);
+        let until = (refine > 0).then(|| encoded_at + still);
         let (frame, refining) = match cap.next(&stop, until) {
             Ok(Next::Frame(f)) => {
                 refine = config.refine;
                 (f, false)
             }
             Ok(Next::Idle) => {
+                // Not `last`: a refinement must not hold back the next capture.
                 refine -= 1;
-                last = Instant::now();
+                encoded_at = Instant::now();
                 match cap.last() {
                     Some(f) => (f, true),
                     None => continue,
@@ -539,6 +543,7 @@ fn video(
         };
         if !refining {
             last = Instant::now();
+            encoded_at = last;
         }
         let b = shared.bitrate.load(Ordering::Relaxed);
         if b != bitrate {

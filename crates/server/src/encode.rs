@@ -331,9 +331,10 @@ impl Encoder {
                 let b = i64::from(s.bitrate_kbps) * 1000;
                 c.bit_rate = b;
                 c.rc_max_rate = b * 3 / 2;
-                // About a frame and a half of buffer at the frame rate: bursts (a page
-                // scrolled) may run over the average, but not for long.
-                c.rc_buffer_size = (b * 3 / 2 / i64::from(s.max_fps.max(1))) as i32 * 4;
+                // About 100 ms at the peak rate (as before at 60 fps): bursts (a page scrolled) may run over the
+                // average, but not for long. (Not tied to max_fps, so raising the frame rate
+                // cap doesn't squeeze each frame.)
+                c.rc_buffer_size = (b * 3 / 2 / 60) as i32 * 4;
                 set(c"rc_mode", "VBR");
             } else {
                 set(c"rc_mode", "CQP");

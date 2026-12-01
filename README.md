@@ -67,7 +67,7 @@ The first connection trusts the server's fingerprint and remembers it (`known_se
 `--fingerprint` pins it instead. As a service: the flake's `homeManagerModules.default`
 (`services.glidecast-server`), a systemd user unit in the graphical session.
 
-Server options worth knowing: `--bitrate KBPS` (default 10000, variable), `--fps` (60),
+Server options worth knowing: `--bitrate KBPS` (default 10000, variable), `--fps` (120),
 `--reliable keyframes|all|none` (which frames go on reliable QUIC streams; `all` for lossy
 links), `--view-only`. `glidecast-probe HOST:PORT SECONDS` is a headless client for testing.
 

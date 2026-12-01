@@ -44,7 +44,7 @@ REMOTE
 trap stop EXIT
 
 FP=$(ssh "$DESKTOP" ADDR="$ADDR" PORT=$PORT VNC=$VNC FILL="${FILL:-}" FLAKE="$FLAKE" ME="$ME" \
-  SERVER_ARGS="${SERVER_ARGS:-}" bash -s <<'REMOTE'
+  SERVER_ARGS="'${SERVER_ARGS:-}'" bash -s <<'REMOTE'
 set -e
 case $FLAKE in path:/*) ;; path:*) FLAKE=path:$HOME/${FLAKE#path:} ;; esac
 dir=~/.cache/glidecast-bench; mkdir -p "$dir"; cd "$dir"

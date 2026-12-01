@@ -65,7 +65,10 @@ adding up.
       presented the moment it's decoded. The client now measures when frames reach the panel
       (`presentedTime`): the Mac's compositing is 6–11 ms of every frame. The link's effect
       on an otherwise idle Mac is not measured yet.
-- [ ] Capture timed to the compositor's frames, not to a timer of ours.
+- [x] Capture timed to the compositor's frames, not to a timer of ours: it already was
+      (`copy_with_damage` always outstanding); the 60 fps cap was what held frames back
+      (fast typing 8.9 → 3.4 ms key to encoded frame). Now 120 fps, and the next copy is
+      requested before the current frame is encoded.
 - [ ] Slices: each frame encoded, sent and decoded in pieces, overlapping.
 - [ ] Intra refresh instead of keyframes: no frame is ever big.
 - [ ] Input as datagrams, each repeating the last few events (no head-of-line blocking).

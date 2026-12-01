@@ -1,0 +1,71 @@
+#!/usr/bin/env bash
+# The server's side alone, on the desktop, with no window anywhere and no network: a throwaway
+# headless sway (foot running `cat`), glidecast-server on loopback, and glidecast-probe
+# typing into it, each key timed to the next encoded frame received (docs/benchmark.md).
+# That is input injection, the compositor, capture, encode and sending; what the server's
+# changes move. Everything is stopped at the end (and bounded by timeouts anyway).
+#
+#   scripts/bench-server.sh [N]                 N keys (default 60): x and BackSpace by turns
+#   FILL=1 KEYS=ff0d scripts/bench-server.sh    a screen of text, scrolled a line per Enter
+#   REV=0911bf7 scripts/bench-server.sh         an older server (from GitHub), to compare
+#   SERVER_ARGS="--fps 60" scripts/bench-server.sh
+#   GAP=125 scripts/bench-server.sh             the next key 125 ms after an answer (300)
+#
+# The probe, and unless REV says otherwise the server, are built from this working tree,
+# copied to the desktop. Environment: DESKTOP (ssh name, default desktop), SIZE (sway's
+# output, default 1920x1080).
+set -euo pipefail
+
+N=${1:-60}
+DESKTOP=${DESKTOP:-desktop}
+rsync -a --delete --exclude target --exclude result --exclude .git \
+  "$(git rev-parse --show-toplevel)/" "$DESKTOP:.cache/glidecast-bench-src/"
+FLAKE=path:.cache/glidecast-bench-src
+SERVER=$FLAKE
+[ -n "${REV:-}" ] && SERVER=github:unbalancedparentheses/glidecast/$REV
+
+ssh "$DESKTOP" N="$N" FILL="${FILL:-}" FLAKE="$FLAKE" SERVER="$SERVER" KEYS="${KEYS:-78,ff08}" \
+  SIZE="${SIZE:-1920x1080}" GAP="${GAP:-300}" SERVER_ARGS="'${SERVER_ARGS:-}'" bash -s <<'REMOTE'
+set -e
+FLAKE=path:$HOME/${FLAKE#path:}
+case $SERVER in path:*) SERVER=$FLAKE ;; esac
+dir=~/.cache/glidecast-bench-server; mkdir -p "$dir"; cd "$dir"
+stop() {
+  pkill -f '[g]lidecast-bench-server/server/bin/glidecast-server' || true
+  pkill -f '[g]lidecast-bench-server/sway.config' || true
+}
+trap stop EXIT
+cat > sway.config <<C
+output HEADLESS-1 resolution $SIZE@144Hz bg #202830 solid_color
+default_border none
+exec foot -o font=monospace:size=14 cat
+C
+export XDG_RUNTIME_DIR=/run/user/$(id -u) XDG_CONFIG_HOME=$dir
+gpu=$(ls /dev/dri/renderD* | head -1)
+nix build -o server "$SERVER#server" 2>/dev/null
+nix build -o probe "$FLAKE#server" 2>/dev/null
+nix build -o sway nixpkgs#sway 2>/dev/null
+nix build -o foot nixpkgs#foot 2>/dev/null
+before=$(ls "$XDG_RUNTIME_DIR" | grep -E '^wayland-[0-9]+$' || true)
+WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDER_DRM_DEVICE=$gpu WAYLAND_DISPLAY= \
+  PATH=$dir/foot/bin:$PATH SWAYSOCK=$XDG_RUNTIME_DIR/glidecast-bench-server-sway.sock \
+  nohup timeout 600 "$dir/sway/bin/sway" -c "$dir/sway.config" > sway.log 2>&1 < /dev/null &
+sleep 3
+export WAYLAND_DISPLAY=$(comm -13 <(echo "$before") <(ls "$XDG_RUNTIME_DIR" | grep -E '^wayland-[0-9]+$') | head -1)
+"$dir/server/bin/glidecast-server" allow "$("$dir/probe/bin/glidecast-probe" --fingerprint-self)" bench >/dev/null
+fp=$("$dir/server/bin/glidecast-server" fingerprint)
+# shellcheck disable=SC2086
+nohup timeout 590 "$dir/server/bin/glidecast-server" --listen 127.0.0.1:7422 $SERVER_ARGS \
+  > server.log 2>&1 < /dev/null &
+sleep 2
+if [ -n "$FILL" ]; then
+  text=$(for i in $(seq 1 70); do
+    printf '%03d the quick brown fox jumps over the lazy dog; pack my box with five dozen liquor jugs\n' "$i"
+  done)
+  GLIDECAST_FINGERPRINT=$fp GLIDECAST_PROBE_TYPE="$text" timeout 60 \
+    "$dir/probe/bin/glidecast-probe" 127.0.0.1:7422 8 >/dev/null 2>&1 || true
+fi
+GLIDECAST_FINGERPRINT=$fp GLIDECAST_PROBE_KEYS=$N GLIDECAST_BENCH_KEYS=$KEYS GLIDECAST_PROBE_GAP_MS=$GAP timeout 300 \
+  "$dir/probe/bin/glidecast-probe" 127.0.0.1:7422 280 2> probe.log | grep '^probe keys'
+grep -E 'encode_us|keyframe' probe.log | tail -3 || true
+REMOTE

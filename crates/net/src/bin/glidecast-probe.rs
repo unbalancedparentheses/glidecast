@@ -6,7 +6,11 @@
 //!
 //! It sends no input, unless GLIDECAST_PROBE_TYPE=TEXT: then, once the picture is up, it
 //! clicks the middle of the desktop and types TEXT (as keysyms, Shift where needed), for
-//! testing input against a throwaway compositor. Its identity is the client's (`client.cert.der`), so a server that
+//! testing input against a throwaway compositor. With GLIDECAST_PROBE_KEYS=N it then types N
+//! keys (x and BackSpace by turns, or the hex keysyms in GLIDECAST_BENCH_KEYS), one at a time
+//! 300 ms (GLIDECAST_PROBE_GAP_MS) after the last was answered, and times each from sending it to receiving the next
+//! frame (not a refinement): the server's whole path, input to encoded picture, with no
+//! network in between when run on the server's machine (scripts/bench-server.sh). Its identity is the client's (`client.cert.der`), so a server that
 //! admits the GUI client admits it too.
 
 use std::io::Write as _;
@@ -106,6 +110,10 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
     let mut reasm = Reassembler::default();
     let (mut frames, mut bytes, mut keys, mut lost) = (0u64, 0u64, 0u64, 0u64);
     let mut lat: Vec<i64> = vec![];
+    let mut bench = std::env::var("GLIDECAST_PROBE_KEYS")
+        .ok()
+        .and_then(|n| n.parse::<u32>().ok())
+        .map(KeyBench::new);
     let mut ping = tokio::time::interval(Duration::from_millis(250));
     let end = tokio::time::sleep(Duration::from_secs(secs));
     tokio::pin!(end);
@@ -123,6 +131,11 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                     keys += f.head.keyframe() as u64;
                     if f.head.keyframe() {
                         eprintln!("probe: keyframe {} bytes", f.data.len());
+                    }
+                    if let Some(b) = &mut bench
+                        && !f.head.refine()
+                    {
+                        b.answered(f.head.server_us);
                     }
                     if let Some(off) = clock.offset().filter(|_| !f.head.refine()) {
                         lat.push(now_us(start) as i64 + off - f.head.capture_us as i64);
@@ -145,7 +158,20 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         }
         tokio::select! {
             _ = &mut end => break,
-            _ = tick.tick() => {}
+            _ = tick.tick() => {
+                if let Some(b) = &mut bench
+                    && first.is_some_and(|f| f.elapsed() > Duration::from_secs(2))
+                    && let Some(sym) = b.next()
+                {
+                    for down in [true, false] {
+                        let m = Msg::Key { keysym: sym, evdev: 0, down };
+                        net::write_msg(&mut input, &m).await.map_err(|e| e.to_string())?;
+                    }
+                }
+                if bench.as_ref().is_some_and(KeyBench::done) {
+                    break;
+                }
+            }
             _ = ping.tick() => {
                 let m = Msg::Ping { client_us: now_us(start) };
                 net::write_msg(&mut send, &m).await.map_err(|e| e.to_string())?;
@@ -199,7 +225,99 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         pct(0.95),
         lat.last(),
     );
+    if let Some(b) = bench {
+        b.report();
+    }
     Ok(())
+}
+
+/// `GLIDECAST_PROBE_KEYS`: keys sent one at a time, each timed to the next frame received.
+struct KeyBench {
+    left: u32,
+    keys: Vec<u32>,
+    turn: usize,
+    sent: Option<Instant>,
+    next: Instant,
+    /// Key to frame received, and the server's own part of it (capture to sent), ms.
+    samples: Vec<(f64, f64)>,
+    missed: u32,
+}
+
+impl KeyBench {
+    fn new(n: u32) -> KeyBench {
+        let keys = std::env::var("GLIDECAST_BENCH_KEYS")
+            .ok()
+            .map(|v| {
+                v.split(',')
+                    .filter_map(|k| u32::from_str_radix(k.trim().trim_start_matches("0x"), 16).ok())
+                    .collect::<Vec<_>>()
+            })
+            .filter(|k| !k.is_empty())
+            .unwrap_or_else(|| vec![0x78, 0xFF08]);
+        KeyBench {
+            left: n,
+            keys,
+            turn: 0,
+            sent: None,
+            next: Instant::now(),
+            samples: vec![],
+            missed: 0,
+        }
+    }
+
+    /// The key to send now, if it is time.
+    fn next(&mut self) -> Option<u32> {
+        let now = Instant::now();
+        if self.sent.is_some_and(|t| now - t > Duration::from_secs(2)) {
+            self.missed += 1;
+            self.sent = None;
+        }
+        if self.sent.is_some() || now < self.next || self.left == 0 {
+            return None;
+        }
+        self.left -= 1;
+        self.sent = Some(now);
+        self.turn += 1;
+        Some(self.keys[(self.turn - 1) % self.keys.len()])
+    }
+
+    fn answered(&mut self, server_us: u32) {
+        if let Some(t) = self.sent.take() {
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            self.samples.push((ms, f64::from(server_us) / 1000.0));
+            let gap = std::env::var("GLIDECAST_PROBE_GAP_MS")
+                .ok()
+                .and_then(|g| g.parse().ok())
+                .unwrap_or(300);
+            self.next = Instant::now() + Duration::from_millis(gap);
+        }
+    }
+
+    fn done(&self) -> bool {
+        self.left == 0 && self.sent.is_none()
+    }
+
+    fn report(mut self) {
+        let mut server: Vec<f64> = self.samples.iter().map(|s| s.1).collect();
+        self.samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+        server.sort_by(f64::total_cmp);
+        let q = |v: &[f64], x: f64| {
+            v.get(((v.len().max(1) - 1) as f64 * x).round() as usize)
+                .copied()
+                .unwrap_or(f64::NAN)
+        };
+        let keys: Vec<f64> = self.samples.iter().map(|s| s.0).collect();
+        println!(
+            "probe keys: key to frame received, {} samples ({} missed): p50 {:.2} ms, p95 {:.2} ms, min {:.2}, max {:.2}; server capture to sent p50 {:.2} ms",
+            keys.len(),
+            self.missed,
+            q(&keys, 0.5),
+            q(&keys, 0.95),
+            q(&keys, 0.0),
+            q(&keys, 1.0),
+            q(&server, 0.5),
+        );
+    }
 }
 
 /// Click the middle of the desktop, then type `text`.

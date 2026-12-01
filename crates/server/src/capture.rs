@@ -6,7 +6,9 @@
 //! offers no dmabuf, or `--shm`, plain shared memory instead (one copy, uploaded by VAAPI).
 //!
 //! `copy_with_damage` makes the compositor hold the copy until something changed: a still
-//! desktop produces no frames. The cursor is left out of the picture (the client draws its own).
+//! desktop produces no frames. A copy is always requested (the next one as soon as a frame is
+//! ready), so a frame is captured the moment the compositor presents it: capture runs on the
+//! compositor's frames, not on a timer of ours. The cursor is left out of the picture (the client draws its own).
 
 use std::fs::File;
 use std::os::fd::{AsFd, AsRawFd, OwnedFd, RawFd};
@@ -320,6 +322,12 @@ impl Capturer {
             ready_us
         };
         self.last = Some((i, capture_us, ready_us));
+        // The next copy is asked for now, into the other buffer, before this one is encoded:
+        // the compositor always has a request waiting, and fills it with its very next
+        // damaged frame, whatever we are doing meanwhile.
+        if !self.request(stop)? {
+            return Ok(Next::Stopped);
+        }
         Ok(Next::Frame(self.frame(i, capture_us, ready_us)))
     }
 
