@@ -601,3 +601,28 @@ a terminal full of text.
   key-to-frame latency against 854f918 (one run read 10.4 ms p50 where the matrix's other
   runs read 5.7–6.2 ms; unchanged code paths, likely the live desktop's GPU load: to
   repeat).
+
+## Scroll detection (2026-12-02)
+
+`scripts/bench-server.sh` with lossless tiles, a terminal full of text (1920×1080), 40
+Enters each scrolling it a line; `SCROLL=0` is without scroll detection (3630ff2).
+
+| | tiles sent | tile bytes | last change → exact tiles, p50 | key to frame p50 |
+|---|---|---|---|---|
+| Enter every 300 ms, no scroll detection | 20 910 | 0.17 MB | 154 ms | 5.45 ms |
+| Enter every 300 ms, scroll detection | 16 125 (+4 785 kept by 11 moves) | 0.09 MB | 157 ms | 5.52 ms |
+| Enter every 60 ms, no scroll detection | 1 020 | 0.07 MB | 155 ms | 5.08 ms |
+| Enter every 60 ms, scroll detection | 1 020 (+2 871 kept by 9 moves) | 0.07 MB | **7 ms** | 5.16 ms |
+
+- Scrolling fast, text that scrolls stays exact: what was exact before moves with it at
+  once (7 ms from the last change to the screen being exact, against the 150 ms of stillness
+  tiles wait for), and only the lines scrolled in wait. Each move takes the server 3–6 ms
+  (reading the region and checking each kept tile); frames merge Enters (52 rows: two lines
+  a frame at 60 ms), and as the kept area shrinks (the new lines aren't tiles yet) the moves
+  stop below a quarter of the region.
+- Slower, the tile bytes halve (tiles kept need not be sent again), but only 11 of the 40
+  scrolls were moved: to look into (likely a move skipped when the tiles queue is full, it
+  is two passes deep, or frames whose damage isn't the whole terminal).
+- Exact in the end either way: the probe's copy of the client's tile texture against a
+  screenshot, 509 of 510 tiles pixel-exact in all four runs (the one that differs, the
+  bottom-left, differs without scroll detection too).
