@@ -8,7 +8,10 @@
 //! WAYLAND_DISPLAY), and only the requests in [`allowed`]: a client already types into the
 //! desktop, but `Spawn` and the like need not be one JSON message away.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use glidecast_net::{self as net, quinn};
 use glidecast_proto::wire::{Msg, StreamKind};
@@ -119,7 +122,14 @@ pub fn error(msg: &str) -> String {
 }
 
 /// niri's event stream to the client, a message per line, until either side ends.
-pub async fn events(path: PathBuf, conn: quinn::Connection) -> Result<(), String> {
+/// niri's events to the client, as they come. `track`: an output's name, and where to keep
+/// the id of the workspace active on it (the picture cache, feature::STASH).
+pub async fn events(
+    path: PathBuf,
+    conn: quinn::Connection,
+    track: Option<(String, Arc<AtomicU64>)>,
+) -> Result<(), String> {
+    let mut workspaces = Workspaces::default();
     let s = UnixStream::connect(&path)
         .await
         .map_err(|e| format!("niri: {e}"))?;
@@ -134,21 +144,82 @@ pub async fn events(path: PathBuf, conn: quinn::Connection) -> Result<(), String
     out.write_all(&[StreamKind::WindowManager as u8])
         .await
         .map_err(|e| e.to_string())?;
+    let mut out = Some(out);
     loop {
         line.clear();
         if s.read_line(&mut line).await.map_err(|e| e.to_string())? == 0 {
             return Err("niri closed its event stream".into());
         }
-        let m = Msg::NiriEvent(line.trim_end().to_string());
-        net::write_msg(&mut out, &m)
-            .await
-            .map_err(|e| e.to_string())?;
+        if let Some((output, active)) = &track
+            && let Some(id) = workspaces.event(line.trim_end(), output)
+        {
+            active.store(id, Ordering::Relaxed);
+        }
+        // A client that stopped reading them (the probe) doesn't stop the tracking.
+        if let Some(o) = &mut out {
+            let m = Msg::NiriEvent(line.trim_end().to_string());
+            if let Err(e) = net::write_msg(o, &m).await {
+                if track.is_none() {
+                    return Err(e.to_string());
+                }
+                out = None;
+            }
+        }
+    }
+}
+
+/// Which workspace is on which output, from niri's events.
+#[derive(Default)]
+struct Workspaces {
+    output_of: HashMap<u64, String>,
+}
+
+impl Workspaces {
+    /// An event line: the workspace now active on `output`, if it says.
+    fn event(&mut self, line: &str, output: &str) -> Option<u64> {
+        let v: serde_json::Value = serde_json::from_str(line).ok()?;
+        if let Some(list) = v["WorkspacesChanged"]["workspaces"].as_array() {
+            self.output_of.clear();
+            let mut active = None;
+            for w in list {
+                let (Some(id), Some(o)) = (w["id"].as_u64(), w["output"].as_str()) else {
+                    continue;
+                };
+                self.output_of.insert(id, o.to_string());
+                if o == output && w["is_active"].as_bool() == Some(true) {
+                    active = Some(id);
+                }
+            }
+            return active;
+        }
+        let id = v["WorkspaceActivated"]["id"].as_u64()?;
+        (self.output_of.get(&id).map(String::as_str) == Some(output)).then_some(id)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn follows_the_workspace_on_an_output() {
+        let mut w = Workspaces::default();
+        let changed = r#"{"WorkspacesChanged":{"workspaces":[
+            {"id":1,"idx":1,"name":null,"output":"DP-1","is_urgent":false,"is_active":true,"is_focused":true,"active_window_id":null},
+            {"id":2,"idx":2,"name":null,"output":"DP-1","is_urgent":false,"is_active":false,"is_focused":false,"active_window_id":null},
+            {"id":7,"idx":1,"name":null,"output":"HDMI-A-1","is_urgent":false,"is_active":true,"is_focused":false,"active_window_id":null}]}}"#;
+        assert_eq!(w.event(changed, "DP-1"), Some(1));
+        assert_eq!(
+            w.event(r#"{"WorkspaceActivated":{"id":2,"focused":true}}"#, "DP-1"),
+            Some(2)
+        );
+        // Another output's workspace, or another event: nothing.
+        assert_eq!(
+            w.event(r#"{"WorkspaceActivated":{"id":7,"focused":true}}"#, "DP-1"),
+            None
+        );
+        assert_eq!(w.event(r#"{"WindowFocusChanged":{"id":3}}"#, "DP-1"), None);
+    }
 
     #[test]
     fn only_some_requests() {

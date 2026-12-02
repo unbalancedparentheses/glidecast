@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 use glidecast_net::quinn;
 use glidecast_proto::scroll;
+use glidecast_proto::stash::Stashes;
 use glidecast_proto::tiles::{self, Damage, Grid, TILE};
 use glidecast_proto::wire::{Msg, StreamKind};
 
@@ -64,6 +65,12 @@ pub struct Tiles {
     /// What the client's tile texture holds (feature::SCROLL): every tile sent and every
     /// copy asked for, as the client applies them (B, G, R, X; empty without SCROLL).
     mirror: Vec<u8>,
+    /// Per tile: the mirror is what the client's texture has there (false where a batch
+    /// written into the mirror couldn't be sent, or a move brought such pixels).
+    trusted: Vec<bool>,
+    /// The workspaces left (feature::STASH): the mirror and its trust, as the client keeps
+    /// its texture for each.
+    stashes: Stashes<(Vec<u8>, Vec<bool>)>,
     /// The capture's pixels can't be read (another format): no tiles this session.
     pub broken: bool,
 }
@@ -101,6 +108,8 @@ impl Tiles {
             } else {
                 Vec::new()
             },
+            trusted: vec![false; grid.len()],
+            stashes: Stashes::default(),
             broken: false,
         }
     }
@@ -192,6 +201,20 @@ impl Tiles {
             }
         }
         if dy != 0 {
+            // What lands is trusted where all it came from was.
+            let dst = [src[0], dst_y, src[2], src[3]];
+            let landed: Vec<(usize, bool)> = self
+                .grid
+                .within(dst)
+                .map(|i| {
+                    let t = self.grid.rect(i);
+                    let from = [t[0], (t[1] as i32 + dy).max(0) as u32, t[2], t[3]];
+                    (i, self.grid.within(from).all(|j| self.trusted[j]))
+                })
+                .collect();
+            for (i, ok) in landed {
+                self.trusted[i] = ok;
+            }
             scroll::copy_band(&mut self.mirror, self.grid.width, src, dst_y);
         }
         if verbose {
@@ -203,6 +226,86 @@ impl Tiles {
             );
         }
         keep
+    }
+
+    /// niri switched the output from workspace `save` to `load` after frame `frame`
+    /// (feature::STASH): the client is told to put its tiles away and take `load`'s out,
+    /// and so is the mirror. True if `load` was put away (the client shows it at once).
+    pub fn stash(&mut self, frame: u32, save: u64, load: u64) -> bool {
+        if self.mirror.is_empty() || self.broken {
+            return false;
+        }
+        let hold = self.stashes.has(load);
+        let m = Msg::TileStash {
+            frame,
+            save,
+            load,
+            hold,
+        };
+        // In order with everything else, whatever it costs: both sides must agree.
+        if self.tx.send(Job::Copy(m)).is_err() {
+            self.broken = true;
+            return false;
+        }
+        let _ = self
+            .stashes
+            .save(save, (self.mirror.clone(), self.trusted.clone()));
+        if let Some((m, t)) = self.stashes.load(load) {
+            self.mirror = m;
+            self.trusted = t;
+        }
+        // Nothing at the client is shown as exact until [`Tiles::settle`] says so.
+        self.valid.fill(false);
+        self.changed.fill(Instant::now());
+        hold
+    }
+
+    /// The switch is over (niri's animation ended; frame `frame` shows the workspace): the
+    /// tiles whose pixels the client has are exact again at once, without being sent.
+    pub fn settle(&mut self, cap: &Capturer, frame: u32) {
+        if self.mirror.is_empty() || self.broken {
+            return;
+        }
+        let t0 = Instant::now();
+        let (w, h) = (self.grid.width, self.grid.height);
+        let mut keep = Vec::new();
+        if self.trusted.iter().any(|&t| t)
+            && let Some(px) = cap.read([0, 0, w, h])
+        {
+            let stride = w as usize * 4;
+            for i in 0..self.grid.len() {
+                if !self.trusted[i] {
+                    continue;
+                }
+                let [x, y, tw, th] = self.grid.rect(i);
+                let same = (y..y + th).all(|r| {
+                    let at = r as usize * stride + x as usize * 4;
+                    px[at..at + tw as usize * 4] == self.mirror[at..at + tw as usize * 4]
+                });
+                if same {
+                    keep.push(i);
+                }
+            }
+        }
+        if std::env::var_os("GLIDECAST_VERBOSE").is_some() {
+            eprintln!(
+                "glidecast-server: stash: settled at frame {frame}, {} of {} tiles still exact, {:.1} ms",
+                keep.len(),
+                self.grid.len(),
+                t0.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+        let m = Msg::TileSettle {
+            frame,
+            keep: keep.iter().map(|&i| i as u32).collect(),
+        };
+        if self.tx.send(Job::Copy(m)).is_err() {
+            self.broken = true;
+            return;
+        }
+        for i in keep {
+            self.valid[i] = true;
+        }
     }
 
     /// Tiles a scroll kept exact (after the frame's damage).
@@ -277,8 +380,12 @@ impl Tiles {
             }
         }
         match self.tx.try_send(Job::Tiles(Batch { frame, tiles })) {
-            Ok(()) => ready.iter().for_each(|&i| self.valid[i] = true),
-            Err(TrySendError::Full(_)) => {} // the next pass
+            Ok(()) => ready.iter().for_each(|&i| {
+                self.valid[i] = true;
+                self.trusted[i] = true;
+            }),
+            // The next pass; the mirror ran ahead of the client there.
+            Err(TrySendError::Full(_)) => ready.iter().for_each(|&i| self.trusted[i] = false),
             Err(TrySendError::Disconnected(_)) => self.broken = true,
         }
     }

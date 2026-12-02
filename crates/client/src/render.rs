@@ -216,6 +216,8 @@ struct TileLayer {
     textures: Option<(wgpu::Texture, wgpu::Texture, wgpu::BindGroup, Grid)>,
     /// Some tile is shown: blending is worth doing.
     any: bool,
+    /// Copies of the pixels for the workspaces left (feature::STASH), by slot.
+    stashes: Vec<Option<wgpu::Texture>>,
 }
 
 /// The texture format of the lossless tiles and the bar.
@@ -691,6 +693,7 @@ impl Renderer {
                 ],
             });
             self.tiles.textures = Some((pixels, mask, group, g));
+            self.tiles.stashes.clear();
             l.mask_dirty = true;
         }
         let changed = l.mask_dirty || !l.ops.is_empty();
@@ -732,6 +735,39 @@ impl Renderer {
                     let mut enc = self.device.create_command_encoder(&Default::default());
                     enc.copy_texture_to_texture(at(pixels, src[0], src[1]), at(&band, 0, 0), size);
                     enc.copy_texture_to_texture(at(&band, 0, 0), at(pixels, src[0], dst_y), size);
+                    self.queue.submit([enc.finish()]);
+                }
+                // A workspace left or come back to: the whole texture into its stash slot or
+                // back, submitted now (in order with the writes, as a scroll).
+                crate::tiles::Op::Save(slot) | crate::tiles::Op::Load(slot) => {
+                    let size = wgpu::Extent3d {
+                        width: g.width,
+                        height: g.height,
+                        depth_or_array_layers: 1,
+                    };
+                    if self.tiles.stashes.len() <= slot {
+                        self.tiles.stashes.resize_with(slot + 1, || None);
+                    }
+                    let device = &self.device;
+                    let kept = self.tiles.stashes[slot].get_or_insert_with(|| {
+                        device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("stash"),
+                            size,
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format: FORMAT,
+                            usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                            view_formats: &[],
+                        })
+                    });
+                    let (from, to) = if matches!(op, crate::tiles::Op::Save(_)) {
+                        (pixels, &*kept)
+                    } else {
+                        (&*kept, pixels)
+                    };
+                    let mut enc = self.device.create_command_encoder(&Default::default());
+                    enc.copy_texture_to_texture(from.as_image_copy(), to.as_image_copy(), size);
                     self.queue.submit([enc.finish()]);
                 }
             }
@@ -1075,6 +1111,7 @@ impl TileLayer {
             layout,
             textures: None,
             any: false,
+            stashes: Vec::new(),
         }
     }
 }

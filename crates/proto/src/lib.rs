@@ -3,6 +3,7 @@
 //! protocol (docs/protocol.md).
 
 pub mod scroll;
+pub mod stash;
 pub mod tiles;
 pub mod viewport;
 pub mod wire;

@@ -486,16 +486,21 @@ impl Net {
             | feature::WINDOW_MANAGER
             | feature::OVERVIEW
             | feature::LOSSLESS
-            | feature::SCROLL;
+            | feature::SCROLL
+            | feature::STASH;
         if std::env::var_os("GLIDECAST_OVERVIEW").is_some_and(|v| v == "0") {
             features &= !feature::OVERVIEW;
         }
         if std::env::var_os("GLIDECAST_LOSSLESS").is_some_and(|v| v == "0") {
-            features &= !(feature::LOSSLESS | feature::SCROLL);
+            features &= !(feature::LOSSLESS | feature::SCROLL | feature::STASH);
         }
         // Scrolled text keeps its tiles unless GLIDECAST_SCROLL=0.
         if std::env::var_os("GLIDECAST_SCROLL").is_some_and(|v| v == "0") {
-            features &= !feature::SCROLL;
+            features &= !(feature::SCROLL | feature::STASH);
+        }
+        // A picture cache per niri workspace unless GLIDECAST_STASH=0.
+        if std::env::var_os("GLIDECAST_STASH").is_some_and(|v| v == "0") {
+            features &= !feature::STASH;
         }
         // The clipboard both ways (macOS: the general pasteboard) unless GLIDECAST_CLIPBOARD=0.
         if cfg!(target_os = "macos")
@@ -923,6 +928,10 @@ async fn read_uni(
                         dst_y,
                         keep,
                     } => l.copy(frame, src, dst_y, &keep),
+                    Msg::TileStash {
+                        save, load, hold, ..
+                    } => l.stash(save, load, hold),
+                    Msg::TileSettle { frame, keep } => l.settle(frame, &keep),
                     _ => continue,
                 }
                 if !l.ops.is_empty() || l.mask_dirty {

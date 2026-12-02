@@ -124,6 +124,12 @@ pub mod feature {
     /// With LOSSLESS: content that scrolled keeps its exact pixels ([`super::Msg::TileCopy`]
     /// on the tiles stream, [`crate::scroll`]).
     pub const SCROLL: u8 = 32;
+    /// With LOSSLESS and WINDOW_MANAGER: a picture cache per workspace. When niri switches
+    /// the captured output's workspace, both sides put the tiles away under the workspace
+    /// left and take out those of the one arrived at ([`super::Msg::TileStash`],
+    /// [`crate::stash`]), and the server says which of them are still exact once niri's
+    /// animation is over ([`super::Msg::TileSettle`]).
+    pub const STASH: u8 = 64;
 }
 
 /// The main picture's stream: the client's viewport.
@@ -584,6 +590,25 @@ pub enum Msg {
         dst_y: u32,
         keep: Vec<u32>,
     },
+    /// On the tiles stream, in order (`feature::STASH`): the output went from workspace
+    /// `save` to `load` (niri's ids; 0: none) after frame `frame`. Put the tile texture
+    /// away under `save` (with which tiles were shown), and take `load`'s out into it if it
+    /// was put away ([`crate::stash::Stashes`]: both sides keep the same ones). `hold`: show
+    /// `load`'s tiles that were shown when it was left at once, over whatever the video
+    /// shows (niri's animation), until [`Msg::TileSettle`].
+    TileStash {
+        frame: u32,
+        save: u64,
+        load: u64,
+        hold: bool,
+    },
+    /// On the tiles stream (`feature::STASH`): the switch is over. Of the tiles taken out
+    /// of the stash, show `keep` as of `frame` (they are exactly what it shows); the
+    /// others go.
+    TileSettle {
+        frame: u32,
+        keep: Vec<u32>,
+    },
     /// On a clipboard stream: a copy, as `mime` (`text/plain;charset=utf-8` or
     /// `image/png`), to the end of the message.
     Clipboard {
@@ -659,6 +684,8 @@ impl Msg {
             Msg::NiriReply(_) => 37,
             Msg::Tiles { .. } => 38,
             Msg::TileCopy { .. } => 39,
+            Msg::TileStash { .. } => 40,
+            Msg::TileSettle { .. } => 41,
             Msg::PointerMotion { .. } => 64,
             Msg::Button { .. } => 65,
             Msg::Scroll { .. } => 66,
@@ -793,6 +820,24 @@ impl Msg {
                     put32(&mut w, *v);
                 }
                 put32(&mut w, *dst_y);
+                put32(&mut w, keep.len() as u32);
+                for v in keep {
+                    put32(&mut w, *v);
+                }
+            }
+            Msg::TileStash {
+                frame,
+                save,
+                load,
+                hold,
+            } => {
+                put32(&mut w, *frame);
+                put64(&mut w, *save);
+                put64(&mut w, *load);
+                w.push(u8::from(*hold));
+            }
+            Msg::TileSettle { frame, keep } => {
+                put32(&mut w, *frame);
                 put32(&mut w, keep.len() as u32);
                 for v in keep {
                     put32(&mut w, *v);
@@ -952,6 +997,21 @@ impl Msg {
                     dst_y,
                     keep,
                 }
+            }
+            40 => Msg::TileStash {
+                frame: r.u32()?,
+                save: r.u64()?,
+                load: r.u64()?,
+                hold: r.u8()? != 0,
+            },
+            41 => {
+                let frame = r.u32()?;
+                let n = r.u32()?;
+                if n as usize > r.0.len() / 4 {
+                    return Err(Error("TileSettle: too many tiles".into()));
+                }
+                let keep = (0..n).map(|_| r.u32()).collect::<Result<_, _>>()?;
+                Msg::TileSettle { frame, keep }
             }
             98 => Msg::NiriEvent(r.rest()),
             99 => Msg::Clipboard {
@@ -1355,6 +1415,16 @@ mod tests {
             src: [0, 21, 640, 400],
             dst_y: 0,
             keep: vec![1, 2, 30],
+        });
+        roundtrip(Msg::TileStash {
+            frame: 4,
+            save: 3,
+            load: 1 << 40,
+            hold: true,
+        });
+        roundtrip(Msg::TileSettle {
+            frame: 5,
+            keep: vec![0, 7],
         });
         roundtrip(Msg::Tiles {
             frame: 7,

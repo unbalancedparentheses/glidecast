@@ -321,6 +321,9 @@ struct Shared {
     tile_bytes: Arc<AtomicU64>,
     /// The client's latest viewport (source x, y, w, h; pixels w, h), not yet applied.
     view: Mutex<Option<ViewRequest>>,
+    /// niri's active workspace on the captured output (0: not known), for the picture
+    /// cache (feature::STASH; the niri events task keeps it).
+    workspace: Arc<AtomicU64>,
 }
 
 /// A client's viewport: the desktop region (x, y, w, h) and its size in pixels.
@@ -472,6 +475,12 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
     let niri = (features & wire::feature::WINDOW_MANAGER != 0)
         .then(crate::wm::socket)
         .flatten();
+    // The picture cache per workspace, with tiles that scroll and niri to say when it
+    // switches (GLIDECAST_STASH=0 here: never).
+    let stash = scroll
+        && niri.is_some()
+        && features & wire::feature::STASH != 0
+        && std::env::var_os("GLIDECAST_STASH").is_none_or(|v| v != "0");
     // The clipboard, if the client takes it and the desktop's is reachable
     // (GLIDECAST_CLIPBOARD=0 here: never).
     let clip = (features & wire::feature::CLIPBOARD != 0
@@ -490,6 +499,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         }
         | if lossless { wire::feature::LOSSLESS } else { 0 }
         | if scroll { wire::feature::SCROLL } else { 0 }
+        | if stash { wire::feature::STASH } else { 0 }
         | if niri.is_some() {
             wire::feature::WINDOW_MANAGER
         } else {
@@ -649,8 +659,9 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
     // niri's events to the client, and its requests to niri.
     let niri_events = niri.clone().map(|path| {
         let conn = conn.clone();
+        let track = stash.then(|| (output_name.clone(), shared.workspace.clone()));
         tokio::spawn(async move {
-            if let Err(e) = crate::wm::events(path, conn).await {
+            if let Err(e) = crate::wm::events(path, conn, track).await {
                 eprintln!("glidecast-server: niri events: {e}");
             }
         })
@@ -901,6 +912,16 @@ fn video(
     let mut last_skip_log = Instant::now() - Duration::from_secs(60);
     // The overview (stream 1), made when the view first leaves the whole desktop.
     let mut ov: Option<Overview> = None;
+    // The picture cache (feature::STASH): the workspace shown, and while niri switches
+    // away from it, when the switch began and when a frame last changed most of the screen
+    // (its animation); it is over once that stops.
+    let mut ws_now = 0u64;
+    let mut switch: Option<(Instant, Instant)> = None;
+    let settle_at = |(since, big): (Instant, Instant)| {
+        (big + SETTLE_QUIET)
+            .max(since + SETTLE_QUIET)
+            .min(since + SETTLE_MAX)
+    };
     let out = Out {
         conn: conn.clone(),
         pacer: pacer.clone(),
@@ -911,6 +932,36 @@ fn video(
     while !stop() {
         if shared.loss.swap(false, Ordering::Relaxed) {
             pacer.loss();
+        }
+        // niri moved the output to another workspace: both sides put the tiles away and
+        // take out the new one's; once its animation is over, say which are exact.
+        if let Some(t) = &mut tiles {
+            let ws = shared.workspace.load(Ordering::Relaxed);
+            if ws != ws_now {
+                if ws_now != 0
+                    && ws != 0
+                    && let Some(f) = last_id
+                {
+                    let hold = t.stash(f, ws_now, ws);
+                    if std::env::var_os("GLIDECAST_VERBOSE").is_some() {
+                        eprintln!(
+                            "glidecast-server: stash: workspace {ws_now} -> {ws} after frame {f}{}",
+                            if hold { ", shown from the cache" } else { "" }
+                        );
+                    }
+                    let now = Instant::now();
+                    switch = Some((now, now));
+                }
+                ws_now = ws;
+            }
+            if let Some(sw) = switch
+                && Instant::now() >= settle_at(sw)
+            {
+                switch = None;
+                if let Some(f) = last_id {
+                    t.settle(&cap, f);
+                }
+            }
         }
         // Don't capture faster than the link drains: what waits in the pacer, or in a
         // reliable frame not yet acknowledged, is latency.
@@ -1027,14 +1078,20 @@ fn video(
             .as_ref()
             .filter(|_| last_id.is_some())
             .and_then(|t| t.due_at(view_src));
+        let tiles_at = match switch {
+            Some(sw) => Some(settle_at(sw)),
+            None => tiles_at,
+        };
         let until = [refine_at, ov_at, tiles_at].into_iter().flatten().min();
         // A keyframe or a viewport asked for while the screen is still: don't wait for it to
         // change (the top of the loop captures one at once).
         let has_ov = ov.is_some();
+        let ws_seen = ws_now;
         let wake = || {
             (shared.keyframe.load(Ordering::Relaxed) && !asked_before)
                 || shared.view.lock().unwrap().is_some()
                 || (has_ov && shared.overview_key.load(Ordering::Relaxed))
+                || shared.workspace.load(Ordering::Relaxed) != ws_seen
         };
         let (frame, refining) = match cap.next(&stop, until, &wake) {
             Ok(Next::Frame(f)) => {
@@ -1048,7 +1105,7 @@ fn video(
                 {
                     o.send(&f, &out, &shared, max);
                 }
-                if let (Some(t), Some(id)) = (&mut tiles, last_id) {
+                if let (Some(t), Some(id), None) = (&mut tiles, last_id, switch) {
                     t.pass(&cap, view_src, id);
                 }
                 continue;
@@ -1203,14 +1260,27 @@ fn video(
             }
         }
         if let (Some(t), Some((damage, rects, frame_id))) = (&mut tiles, tiles_news) {
-            // A scroll: the client moves the exact pixels it has, and the tiles that makes
-            // exact stay valid.
-            let kept = t.scroll(&cap, &rects, frame_id);
-            t.damage(&damage);
-            t.keep(&kept);
+            if let Some(sw) = &mut switch {
+                // A workspace switch's animation: nothing to scroll; it goes on while frames
+                // change most of the screen.
+                let area: u64 = rects
+                    .iter()
+                    .map(|r| u64::from(r[2]) * u64::from(r[3]))
+                    .sum();
+                if matches!(damage, Damage::All) || area * 2 >= u64::from(w) * u64::from(h) {
+                    sw.1 = Instant::now();
+                }
+                t.damage(&damage);
+            } else {
+                // A scroll: the client moves the exact pixels it has, and the tiles that
+                // makes exact stay valid.
+                let kept = t.scroll(&cap, &rects, frame_id);
+                t.damage(&damage);
+                t.keep(&kept);
+            }
         }
         // Tiles that went still elsewhere while this changed.
-        if let (Some(t), Some(id)) = (&mut tiles, last_id)
+        if let (Some(t), Some(id), None) = (&mut tiles, last_id, switch)
             && t.due_at(view_src).is_some_and(|at| at <= Instant::now())
         {
             t.pass(&cap, view_src, id);
@@ -1221,6 +1291,11 @@ fn video(
         keep_warm(cap, enc);
     }
 }
+
+/// A workspace switch is over when no frame has changed most of the screen for this long
+/// (niri's animation ended), or after [`SETTLE_MAX`] whatever happens (a video playing).
+const SETTLE_QUIET: Duration = Duration::from_millis(80);
+const SETTLE_MAX: Duration = Duration::from_millis(1500);
 
 /// Where encoded frames go: datagrams through the pacer, or a reliable stream each.
 struct Out {

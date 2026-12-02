@@ -124,6 +124,11 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                     } else {
                         wire::feature::SCROLL
                     }
+                    | if std::env::var_os("GLIDECAST_STASH").is_some_and(|v| v == "0") {
+                        0
+                    } else {
+                        wire::feature::STASH
+                    }
             } else {
                 0
             }
@@ -213,6 +218,15 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
     let mut canvas: Vec<u8> = vec![];
     let mut t_shown: Vec<Option<u32>> = vec![];
     let mut t_damaged: Vec<Option<u32>> = vec![];
+    // The picture cache (feature::STASH), as the client keeps it: the canvas and what was
+    // shown, per workspace left; tiles held from it while a switch is shown.
+    let mut stashes: glidecast_proto::stash::Stashes<(Vec<u8>, Vec<bool>)> = Default::default();
+    let mut t_held: Vec<bool> = vec![];
+    let mut holding: Option<Instant> = None;
+    // Switches: how many tiles each showed from the cache; for each settle, the time since
+    // its switch and how many tiles it found still exact.
+    let mut switches: Vec<usize> = vec![];
+    let mut settles: Vec<(f64, usize)> = vec![];
     let newer = |a: u32, b: u32| a != b && a.wrapping_sub(b) < u32::MAX / 2;
     let (mut copies, mut kept, mut unmoved) = (0u64, 0u64, 0u64);
     let (mut tile_bytes, mut tile_raw, mut tile_count) = (0u64, 0u64, 0u64);
@@ -268,7 +282,7 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                             if t_damaged[i].is_none_or(|d| newer(id, d)) {
                                 t_damaged[i] = Some(id);
                             }
-                            if t_shown[i].is_some_and(|t| newer(id, t)) {
+                            if holding.is_none() && t_shown[i].is_some_and(|t| newer(id, t)) {
                                 t_shown[i] = None;
                             }
                         });
@@ -528,6 +542,56 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                 }
             }
             Some(m) = tiles_rx.recv() => {
+                if let Msg::TileStash { save, load, hold, .. } = &m {
+                    let g = Grid::new(size.0, size.1);
+                    canvas.resize((size.0 * size.1 * 4) as usize, 0);
+                    t_shown.resize(g.len(), None);
+                    t_held.resize(g.len(), false);
+                    let was: Vec<bool> = (0..g.len())
+                        .map(|i| t_shown[i].is_some() || t_held[i])
+                        .collect();
+                    let _ = stashes.save(*save, (canvas.clone(), was));
+                    t_shown.fill(None);
+                    t_held.fill(false);
+                    holding = None;
+                    let mut n = 0;
+                    if let Some((c, was)) = stashes.load(*load) {
+                        canvas = c;
+                        if *hold {
+                            t_held = was;
+                            n = t_held.iter().filter(|&&h| h).count();
+                            holding = Some(Instant::now());
+                        }
+                    }
+                    switches.push(n);
+                    let epoch = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis());
+                    eprintln!("probe: stash {save} -> {load} at {epoch} ms, {n} tiles shown from the cache");
+                }
+                if let Msg::TileSettle { frame, keep } = &m {
+                    let epoch = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis());
+                    eprintln!("probe: settled at {epoch} ms, {} tiles still exact", keep.len());
+                    if let Some(t) = holding.take() {
+                        settles.push((t.elapsed().as_secs_f64() * 1000.0, keep.len()));
+                    } else {
+                        settles.push((f64::NAN, keep.len()));
+                    }
+                    t_held.fill(false);
+                    for i in 0..t_shown.len() {
+                        if t_shown[i].is_some_and(|t| t_damaged[i].is_some_and(|d| newer(d, t))) {
+                            t_shown[i] = None;
+                        }
+                    }
+                    for &i in keep {
+                        let i = i as usize;
+                        if i < t_shown.len() && t_damaged[i].is_none_or(|d| !newer(d, *frame)) {
+                            t_shown[i] = Some(*frame);
+                        }
+                    }
+                }
                 if let Msg::TileCopy { frame, src, dst_y, keep } = &m {
                     let g = Grid::new(size.0, size.1);
                     canvas.resize((size.0 * size.1 * 4) as usize, 0);
@@ -573,6 +637,9 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                         tile_count += 1;
                         if t_damaged[i].is_none_or(|d| !newer(d, frame)) {
                             t_shown[i] = Some(frame);
+                            if let Some(h) = t_held.get_mut(i) {
+                                *h = false;
+                            }
                         }
                         let [x, y, w, _] = g.rect(i);
                         for (r, row) in px.chunks(w as usize * 4).enumerate() {
@@ -655,6 +722,23 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
             still_ms.get(still_ms.len() / 2).map(|v| v.round()),
             still_ms.last().map(|v| v.round()),
         );
+        if !switches.is_empty() {
+            let mut ms: Vec<f64> = settles
+                .iter()
+                .map(|s| s.0)
+                .filter(|v| !v.is_nan())
+                .collect();
+            ms.sort_by(f64::total_cmp);
+            println!(
+                "stash: {} switches, {} shown from the cache ({:?} tiles); settled {} times ({:?} tiles still exact), switch to settled p50 {:?} ms",
+                switches.len(),
+                switches.iter().filter(|&&n| n > 0).count(),
+                switches,
+                settles.len(),
+                settles.iter().map(|s| s.1).collect::<Vec<_>>(),
+                ms.get(ms.len() / 2).map(|v| v.round()),
+            );
+        }
         if copies + unmoved > 0 {
             println!(
                 "scroll: {copies} copies, {unmoved} unchanged, {kept} tiles kept exact by them"
