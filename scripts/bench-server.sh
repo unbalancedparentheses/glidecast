@@ -24,6 +24,13 @@
 #                                               compared with a screenshot, pixel for pixel
 #   LINGER=20000 N=0 scripts/bench-server.sh    20 s more after the last key (idle, or CMD's
 #                                               output: bitrates)
+#   BG=~/Pictures/x.png scripts/bench-server.sh  that image as the wallpaper and the terminal a
+#                                               1600x900 window over it (a desktop's mix)
+#   CAP=4000 scripts/bench-server.sh            the client caps the bitrate at 4 Mbit/s (data saver)
+#   KEYFRAMES=5 scripts/bench-server.sh         ask for a keyframe every 5 s (their sizes)
+#   PSNR=1 scripts/bench-server.sh              at the end, the last picture received (decoded)
+#                                               against a screenshot: PSNR, for bitrates that
+#                                               mean something (a still screen; no VIEW)
 #
 # The probe, and unless REV says otherwise the server, are built from this working tree,
 # copied to the desktop. Environment: DESKTOP (ssh name, default desktop), SIZE (sway's
@@ -41,7 +48,7 @@ SERVER=$FLAKE
 ssh "$DESKTOP" N="$N" FILL="${FILL:-}" FLAKE="$FLAKE" SERVER="$SERVER" KEYS="${KEYS:-78,ff08}" \
   SIZE="${SIZE:-1920x1080}" GAP="${GAP:-300}" SERVER_ARGS="'${SERVER_ARGS:-}'" \
   GLIDECAST_ENCODER_OPTS="'${ENCODER_OPTS:-}'" LOSS="${LOSS:-0}" \
-  INPUT_STREAM="${INPUT_STREAM:-}" VERBOSE="${VERBOSE:-}" LOSSLESS="${LOSSLESS:-}" LINGER="${LINGER:-}" VIEW="${VIEW:-}" OVERVIEW="${OVERVIEW:-}" ZOOMOUT="${ZOOMOUT:-}" CMD="'${CMD:-cat}'" bash -s <<'REMOTE'
+  INPUT_STREAM="${INPUT_STREAM:-}" VERBOSE="${VERBOSE:-}" LOSSLESS="${LOSSLESS:-}" LINGER="${LINGER:-}" VIEW="${VIEW:-}" OVERVIEW="${OVERVIEW:-}" ZOOMOUT="${ZOOMOUT:-}" BG="${BG:-}" CAP="${CAP:-}" KEYFRAMES="${KEYFRAMES:-}" PSNR="${PSNR:-}" CMD="'${CMD:-cat}'" bash -s <<'REMOTE'
 set -e
 FLAKE=path:$HOME/${FLAKE#path:}
 case $SERVER in path:*) SERVER=$FLAKE ;; esac
@@ -51,9 +58,15 @@ stop() {
   pkill -f '[g]lidecast-bench-server/sway.config' || true
 }
 trap stop EXIT
+bg="#202830 solid_color"; float=
+if [ -n "$BG" ]; then
+  bg="$BG fill"
+  float="for_window [app_id=foot] floating enable, resize set 1600 900, move position 200 200"
+fi
 cat > sway.config <<C
-output HEADLESS-1 resolution $SIZE@144Hz bg #202830 solid_color
+output HEADLESS-1 resolution $SIZE@144Hz bg $bg
 default_border none
+$float
 exec foot -o font=monospace:size=14 sh -c '$CMD'
 C
 export XDG_RUNTIME_DIR=/run/user/$(id -u) XDG_CONFIG_HOME=$dir GLIDECAST_ENCODER_OPTS
@@ -61,10 +74,11 @@ gpu=$(ls /dev/dri/renderD* | head -1)
 nix build -o server "$SERVER#server" 2>/dev/null
 nix build -o probe "$FLAKE#server" 2>/dev/null
 nix build -o sway nixpkgs#sway 2>/dev/null
+nix build -o swaybg nixpkgs#swaybg 2>/dev/null
 nix build -o foot nixpkgs#foot 2>/dev/null
 before=$(ls "$XDG_RUNTIME_DIR" | grep -E '^wayland-[0-9]+$' || true)
 WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDER_DRM_DEVICE=$gpu WAYLAND_DISPLAY= \
-  PATH=$dir/foot/bin:$PATH SWAYSOCK=$XDG_RUNTIME_DIR/glidecast-bench-server-sway.sock \
+  PATH=$dir/foot/bin:$dir/swaybg/bin:$PATH SWAYSOCK=$XDG_RUNTIME_DIR/glidecast-bench-server-sway.sock \
   nohup timeout 600 "$dir/sway/bin/sway" -c "$dir/sway.config" > sway.log 2>&1 < /dev/null &
 sleep 3
 export WAYLAND_DISPLAY=$(comm -13 <(echo "$before") <(ls "$XDG_RUNTIME_DIR" | grep -E '^wayland-[0-9]+$') | head -1)
@@ -86,11 +100,23 @@ fi
 [ -n "$OVERVIEW" ] && export GLIDECAST_PROBE_OVERVIEW=1
 [ -n "$LOSSLESS" ] && export GLIDECAST_PROBE_LOSSLESS=1 GLIDECAST_PROBE_TILES=$dir/tiles.ppm
 [ -n "$LINGER" ] && export GLIDECAST_PROBE_LINGER_MS=$LINGER
+[ -n "$KEYFRAMES" ] && export GLIDECAST_PROBE_KEYFRAMES=$KEYFRAMES
+[ -n "$CAP" ] && export GLIDECAST_PROBE_CAP=$CAP
 GLIDECAST_PROBE_ZOOMOUT=$ZOOMOUT GLIDECAST_PROBE_VIEW=$VIEW GLIDECAST_LOSS=$LOSS GLIDECAST_FINGERPRINT=$fp GLIDECAST_PROBE_KEYS=$N GLIDECAST_BENCH_KEYS=$KEYS GLIDECAST_PROBE_GAP_MS=$GAP timeout 300 \
   "$dir/probe/bin/glidecast-probe" 127.0.0.1:7422 280 "$dir/out.hevc" 2> probe.log | grep -E "^probe keys|^frames|^overview|^probe zoom|^tiles"
 echo "keyframes: $(grep -c '^probe: keyframe' probe.log) $(grep '^probe: keyframe' probe.log | tr '\n' ' ')"
 grep -E 'encode_us' probe.log | tail -2 || true
 grep -E 'input as|lost \(beyond|skipping|capturing|overview|tiles:' probe.log server.log | grep -v 'tiles: .* for frame' || true
+grep -E 'encoding at' server.log | tail -3 || true
+if [ -n "$PSNR" ]; then
+  # The screen is still: its last picture decoded against a screenshot of it.
+  nix build -o grim nixpkgs#grim 2>/dev/null
+  nix build -o ffmpeg nixpkgs#ffmpeg.bin 2>/dev/null; ff=$dir/ffmpeg-bin/bin/ffmpeg
+  "$dir/grim/bin/grim" -t ppm shot.ppm
+  "$ff" -v error -y -i out.hevc -update 1 -pix_fmt rgb24 last.ppm
+  "$ff" -v info -i last.ppm -i shot.ppm -lavfi psnr -f null - 2>&1 \
+    | grep -o 'PSNR.*' || true
+fi
 if [ -n "$LOSSLESS" ] && [ -f tiles.ppm ]; then
   # The screen as it is now (still) against the tiles the probe ended with.
   nix build -o grim nixpkgs#grim 2>/dev/null

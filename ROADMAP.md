@@ -116,6 +116,10 @@ adding up.
 
 ## Phase 6: hostile networks
 
+- [x] A quality floor for the bitrate: VBR never spends bits past `--qp` (24), so a still
+      screen's keyframes stop growing on a fast link (wallpaper 2.07 → 1.14 MB, text 0.60 →
+      0.46 MB); the client may cap the bitrate (the Mac's data saver on a metered network:
+      4 Mbit/s). QVBR measured worse (docs/benchmark.md).
 - [ ] Delay-based rate control (GCC-style). Today: pacing towards QUIC's own estimate of
       the path (window / RTT), cut on loss or a growing round trip; the encoder's bitrate
       follows it (60%, from --bitrate up to 100 Mbit/s, changed when the screen is still,

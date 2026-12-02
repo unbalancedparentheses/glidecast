@@ -547,3 +547,57 @@ even when a datagram can't be sent. `scripts/test-input.sh` gained bursts (each 
 keys among pointer motions, all at once, pauses between lines: failed before, exact now)
 and six sessions in a row; `scripts/test-client-input.sh` drives the real client (as
 `--bench`, against a headless sway) through a server restart and a second client.
+
+## The bitrate policy: VBR with a quality floor (2026-12-02)
+
+The bitrate follows the link (b5f3e95), and on a fast link that made VBR spend bits a still
+screen doesn't need: its rate control drives the QP down while nothing moves, and each
+keyframe grows with it (live: 1.4 → 3.8 MB at 56 Mbit/s). Measured with
+`scripts/bench-server.sh` at 5120×1440 on loopback with `--rate 100` (the encoder at its
+60 Mbit/s from the first refinement: the good-link case), a keyframe asked for every 5 s
+(`KEYFRAMES=5`) and, at the end, the last picture decoded against a screenshot (`PSNR=1`,
+RGB). "wallpaper": a real photo wallpaper with a 1600×900 terminal over it (`BG=`); "text":
+a terminal full of text.
+
+| Still screen, keyframes every 5 s | keyframes | PSNR | Mbit/s |
+|---|---|---|---|
+| wallpaper, VBR (before) | 0.26 → 1.14 → 1.39 → 1.74 → 2.07 MB, growing | 38.1 dB | 2.95 |
+| wallpaper, QVBR `--qp 24` | 1.35, 2.18, then 0.73 → 0.61 MB | 32.9 dB | 1.82 |
+| wallpaper, QVBR `--qp 18` | 2.07, 2.47, then 1.27 → 1.16 MB | 35.6 dB | 2.80 |
+| wallpaper, CQP 24 | 1.14 MB each | 36.3 dB | 1.83 |
+| **wallpaper, VBR, QP floor 24 (now)** | 0.26, then **1.14 MB each** | 36.3 dB | 1.90 |
+| text, VBR (before) | 1.06, 0.46, 0.58, then 0.60 MB | 46.4 dB | 1.21 |
+| text, QVBR `--qp 24` | 0.96, 0.61, 0.48, then 0.41 MB | 44.8 dB | 1.00 |
+| **text, VBR, QP floor 24 (now)** | **0.46 MB each** | 45.8 dB | 0.87 |
+
+| Moving (same setup) | VBR (before) | QVBR 24 | VBR, floor 24 (now) |
+|---|---|---|---|
+| typing, 40 keys, a screen of text | 0.72 Mbit/s, 46.3 dB | 0.72 Mbit/s, 46.5 dB | 0.43 Mbit/s, 45.8 dB |
+| output in bursts (40 random lines a second) | 4.12 Mbit/s | 3.41 Mbit/s | 3.96 Mbit/s |
+
+- **QVBR doesn't pay on Mesa.** The RX 9060 XT does `VA_RC_QVBR` (vainfo; Mesa rejects
+  ICQ), with `global_quality` as a QP-like target (lower is better: 30 gave 41.6 dB on text
+  where 24 gave 44.8), but at equal size it is the worst of the three on the wallpaper (35.6
+  dB at 1.17 MB against CQP's 36.3 at 1.14), its rate control still drifts on a still screen,
+  and each restart's first keyframe is its biggest (2.2–2.5 MB). The stash's VBR-vs-QVBR
+  bench was not comparable: its keyframe requests were never served on a still screen (below).
+- **VBR with a QP floor** (`qmin` = `--qp`, 24) keeps what VBR is good at (a bitrate that
+  bounds bursts and follows the link) and stops it buying quality past QP 24: a still screen's
+  keyframe stays at what CQP 24 needs (−45% on the wallpaper, −23% on text, and no longer
+  growing), typing −40% bits. The cost: the video's still pictures are ~0.6–1.8 dB below
+  what 60 Mbit/s VBR reached; with lossless tiles on (the Mac client) still regions are
+  exact anyway. `--qp` lower raises the ceiling; `--rc qvbr` and `--rc cqp` remain.
+- **A still screen ignored keyframe requests and new viewports.** The capture loop waited
+  for damage with no deadline when no refinement, overview or tiles were due, so a keyframe
+  asked for (after a loss, say) or a zoom on a still desktop waited for the next change on
+  screen. Now the wait ends (within 20 ms) when one is asked for.
+- **The client's cap** (Config, 0 lifts it): the bitrate follows the link under it, lowered at
+  once. The Mac sets it to 4 Mbit/s while macOS calls the network expensive or constrained
+  (a phone's hotspot, Low Data Mode; Network.framework's path monitor), or to
+  `GLIDECAST_MAX_KBPS`; `GLIDECAST_DATA_SAVER=0` turns the data saver off. With tiles on
+  there are no refinements, so a bitrate change makes one (the restart's keyframe) once the
+  screen is still: before, the bitrate never adapted with tiles on. Not measured yet (the
+  `CAP=4000` run was cut off when ssh to the desktop needed a new Tailscale check), nor
+  key-to-frame latency against 854f918 (one run read 10.4 ms p50 where the matrix's other
+  runs read 5.7–6.2 ms; unchanged code paths, likely the live desktop's GPU load: to
+  repeat).

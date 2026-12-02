@@ -10,15 +10,21 @@
 //!   --listen ADDR:PORT   where to listen (default [::]:7420; better the Tailscale address)
 //!   --output NAME        which output (default: the first)
 //!   --device PATH        render node to capture and encode on (default: the compositor's)
-//!   --codec hevc|h264    (default hevc; H.264 on AMD stops at 4096 pixels wide)
-//!   --bitrate KBPS       variable bitrate (default 10000); 0 for constant quality
-//!   --qp N               the quality with --bitrate 0 (default 24)
+//!   --codec hevc|h264|av1  (default hevc; H.264 on AMD stops at 4096 pixels wide; AV1
+//!                        measured worse here)
+//!   --rc vbr|cqp|qvbr    rate control (default vbr: a bitrate that follows the link, from
+//!                        --bitrate up, never spending bits past the quality of --qp; cqp:
+//!                        --qp, no bitrate; qvbr: Mesa's quality-defined VBR, measured worse)
+//!   --bitrate KBPS       the least the bitrate goes to (default 10000)
+//!   --qp N               the best quality VBR spends bits on (its QP floor), or cqp's QP
+//!                        (default 24; lower is better)
 //!   --fps N              at most N frames a second (default 120)
 //!   --gop N              frames between unrequested keyframes (default 0: none, only when
 //!                        a client asks)
 //!   --rate MBPS          pacing to start at (default 10; it adapts to losses)
 //!   --max-rate MBPS      the most it paces up to (default 100); the encoder's bitrate
-//!                        follows the pacing (60% of it), from --bitrate up
+//!                        follows the pacing (60% of it), from --bitrate up, under the
+//!                        client's cap if it set one (its data saver)
 //!   --refine N           re-encode a still picture N times to sharpen it (default 3)
 //!   --reliable WHICH     frames sent on reliable streams: none, keyframes (default), all
 //!   --shm                capture to shared memory instead of dmabufs

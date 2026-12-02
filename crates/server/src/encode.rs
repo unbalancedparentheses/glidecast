@@ -57,9 +57,14 @@ impl Codec {
 #[derive(Clone, Copy, Debug)]
 pub struct Settings {
     pub codec: Codec,
-    /// Variable bitrate, kbit/s; 0 for constant quality (`qp`).
+    /// The bitrate, kbit/s: the average (VBR) or the most (QVBR); 0 for constant QP (`qp`).
     pub bitrate_kbps: u32,
+    /// With a bitrate, the best quality VBR may spend bits on (its QP floor: a still screen
+    /// or a keyframe on a fast link doesn't balloon); without one, the constant QP.
     pub qp: u32,
+    /// QVBR instead of VBR (`--rc qvbr`): Mesa's takes `qp` as a quality target; measured
+    /// worse than VBR with a floor on the RX 9060 XT (docs/benchmark.md).
+    pub quality: bool,
     pub max_fps: u32,
     /// Frames between unrequested keyframes; 0 for none.
     pub gop: u32,
@@ -362,7 +367,15 @@ impl Encoder {
                 ff::av_dict_set(&mut opts, k.as_ptr(), v.as_ptr(), 0);
             };
             set(c"async_depth", "1");
-            if s.bitrate_kbps > 0 {
+            if s.bitrate_kbps > 0 && s.quality {
+                // QVBR: the quality of `qp`, the bitrate at most the cap.
+                let b = i64::from(s.bitrate_kbps) * 1000;
+                c.bit_rate = b * 2 / 3;
+                c.rc_max_rate = b;
+                c.rc_buffer_size = (b / 60) as i32 * 4;
+                c.global_quality = s.qp as i32;
+                set(c"rc_mode", "QVBR");
+            } else if s.bitrate_kbps > 0 {
                 let b = i64::from(s.bitrate_kbps) * 1000;
                 c.bit_rate = b;
                 c.rc_max_rate = b * 3 / 2;
@@ -370,6 +383,10 @@ impl Encoder {
                 // average, but not for long. (Not tied to max_fps, so raising the frame rate
                 // cap doesn't squeeze each frame.)
                 c.rc_buffer_size = (b * 3 / 2 / 60) as i32 * 4;
+                // The QP floor: VBR on a fast link otherwise drives QP down on a still
+                // screen, and each keyframe grows with it (0.26 -> 2.1 MB on a wallpaper at
+                // 60 Mbit/s); tiles make still regions exact anyway.
+                c.qmin = s.qp as i32;
                 set(c"rc_mode", "VBR");
             } else {
                 set(c"rc_mode", "CQP");

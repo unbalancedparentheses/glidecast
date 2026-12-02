@@ -601,6 +601,9 @@ impl Net {
         // Copies made here go on a stream of ours, opened with the first.
         #[allow(unused_mut)] // (macOS only)
         let mut clip_out: Option<quinn::SendStream> = None;
+        // The most the server may use (Config): GLIDECAST_MAX_KBPS, or the data saver's
+        // while macOS calls the network metered; 0, none. Sent when it changes.
+        let mut cap_sent = 0;
         let forget = |last: Option<u32>| {
             if let Some(l) = self.lossless.lock().unwrap().as_mut() {
                 l.forget(last);
@@ -652,6 +655,15 @@ impl Net {
                         net::write_msg(clip_out.as_mut().unwrap(), &m).await.map_err(s)?;
                     }
                     let _ = (clipboard, &clip_out);
+                    let cap = data_cap();
+                    if cap != cap_sent {
+                        cap_sent = cap;
+                        if cap > 0 {
+                            eprintln!("glidecast: asking for at most {:.1} Mbit/s", f64::from(cap) / 1000.0);
+                        }
+                        let m = Msg::Config { bitrate_kbps: cap, max_fps: 0 };
+                        net::write_msg(&mut send, &m).await.map_err(s)?;
+                    }
                     if watch.woke() {
                         eprintln!("glidecast: woke from sleep; trying a fresh socket");
                         woke = Some(Instant::now());
@@ -1004,6 +1016,33 @@ fn decode_loop(
             }
         }
     }
+}
+
+/// The data saver's cap on the video: with the network metered (macOS: expensive or
+/// constrained, a phone's hotspot or Low Data Mode), the server's quality-defined bitrate
+/// stays under this.
+const DATA_SAVER_KBPS: u32 = 4000;
+
+/// The most the server may use, kbit/s (0: no cap): GLIDECAST_MAX_KBPS, else the data
+/// saver's on a metered network (GLIDECAST_DATA_SAVER=0 turns that off).
+fn data_cap() -> u32 {
+    if let Some(k) = std::env::var("GLIDECAST_MAX_KBPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        return k;
+    }
+    if std::env::var_os("GLIDECAST_DATA_SAVER").is_some_and(|v| v == "0") {
+        return 0;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        crate::macos::watch_metered();
+        if crate::macos::metered() == Some(true) {
+            return DATA_SAVER_KBPS;
+        }
+    }
+    0
 }
 
 /// The display's refresh rate (the most it does, ProMotion's 120 on a MacBook Pro), or 0.

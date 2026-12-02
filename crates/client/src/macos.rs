@@ -275,6 +275,54 @@ pub fn pasteboard_set(mime: &str, data: &[u8]) {
     });
 }
 
+/// Whether macOS calls the network path metered: expensive (cellular, a phone's hotspot) or
+/// constrained (Low Data Mode). 0 unknown, 1 no, 2 yes; kept current by Network.framework's
+/// path monitor once [`watch_metered`] started it.
+static METERED: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+#[link(name = "Network", kind = "framework")]
+unsafe extern "C" {
+    fn nw_path_monitor_create() -> *mut std::ffi::c_void;
+    fn nw_path_monitor_set_update_handler(
+        monitor: *mut std::ffi::c_void,
+        handler: &block2::Block<dyn Fn(*mut std::ffi::c_void)>,
+    );
+    fn nw_path_monitor_set_queue(monitor: *mut std::ffi::c_void, queue: *mut std::ffi::c_void);
+    fn nw_path_monitor_start(monitor: *mut std::ffi::c_void);
+    fn nw_path_is_expensive(path: *mut std::ffi::c_void) -> bool;
+    fn nw_path_is_constrained(path: *mut std::ffi::c_void) -> bool;
+}
+
+unsafe extern "C" {
+    fn dispatch_get_global_queue(identifier: isize, flags: usize) -> *mut std::ffi::c_void;
+}
+
+/// Start watching the network path (once; the monitor lives as long as the process).
+pub fn watch_metered() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| unsafe {
+        let monitor = nw_path_monitor_create();
+        if monitor.is_null() {
+            return;
+        }
+        let handler = block2::RcBlock::new(|path: *mut std::ffi::c_void| {
+            let metered = nw_path_is_expensive(path) || nw_path_is_constrained(path);
+            METERED.store(if metered { 2 } else { 1 }, Ordering::Relaxed);
+        });
+        nw_path_monitor_set_update_handler(monitor, &handler);
+        nw_path_monitor_set_queue(monitor, dispatch_get_global_queue(0, 0));
+        nw_path_monitor_start(monitor);
+    });
+}
+
+/// The network path is metered (see [`METERED`]); None until the monitor has said.
+pub fn metered() -> Option<bool> {
+    match METERED.load(Ordering::Relaxed) {
+        0 => None,
+        m => Some(m == 2),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

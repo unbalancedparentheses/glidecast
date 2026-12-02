@@ -22,7 +22,7 @@ use crate::pace::Pacer;
 use crate::tiles::Tiles;
 
 const USAGE: &str = "usage: glidecast-server [--listen ADDR:PORT] [--output NAME] [--device PATH] \
-[--codec hevc|h264|av1] [--bitrate KBPS] [--qp N] [--fps N] [--gop N] [--rate MBPS] [--max-rate MBPS] \
+[--codec hevc|h264|av1] [--rc vbr|cqp|qvbr] [--bitrate KBPS] [--qp N] [--fps N] [--gop N] [--rate MBPS] [--max-rate MBPS] \
 [--refine N] [--reliable none|keyframes|all] [--shm] [--keymap LAYOUT[:VARIANT]] \
 [--view-only]\n       glidecast-server allow FINGERPRINT [COMMENT]\n       glidecast-server fingerprint";
 
@@ -73,6 +73,7 @@ fn parse() -> Config {
             codec: Codec::Hevc,
             bitrate_kbps: 10_000,
             qp: 24,
+            quality: false,
             max_fps: 120,
             gop: 0,
         },
@@ -101,6 +102,12 @@ fn parse() -> Config {
                 }
             }
             "--bitrate" => c.settings.bitrate_kbps = num(val()),
+            "--rc" => match val().as_str() {
+                "qvbr" => c.settings.quality = true,
+                "vbr" => c.settings.quality = false,
+                "cqp" => c.settings.bitrate_kbps = 0,
+                _ => usage(),
+            },
             "--qp" => c.settings.qp = num(val()),
             "--fps" => c.settings.max_fps = num(val()).max(1),
             "--gop" => c.settings.gop = num(val()),
@@ -235,7 +242,8 @@ struct Shared {
     heard_us: Arc<AtomicU64>,
     /// The client asked for a keyframe of the overview (stream 1).
     overview_key: AtomicBool,
-    bitrate: AtomicU32,
+    /// The most the client lets the video use, kbit/s (Config: a data saver); 0, no cap.
+    cap_kbps: AtomicU32,
     stats: Mutex<Accum>,
     /// Bytes of lossless tiles sent (the tiles thread counts them).
     tile_bytes: Arc<AtomicU64>,
@@ -345,9 +353,6 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
 
     // A new client replaces the old one.
     let shared = Arc::new(Shared::default());
-    shared
-        .bitrate
-        .store(config.settings.bitrate_kbps, Ordering::Relaxed);
     if let Some((old, s)) = current
         .lock()
         .unwrap()
@@ -591,9 +596,8 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                     }
                 }
                 Ok(Some(Msg::Config { bitrate_kbps, .. })) => {
-                    if bitrate_kbps > 0 {
-                        shared.bitrate.store(bitrate_kbps, Ordering::Relaxed);
-                    }
+                    // A cap (0 lifts it): the bitrate still follows the link, under it.
+                    shared.cap_kbps.store(bitrate_kbps, Ordering::Relaxed);
                 }
                 Ok(Some(Msg::NiriRequest(json))) => {
                     let reply = match &mut niri_requests {
@@ -775,9 +779,8 @@ fn video(
     let mut last = Instant::now() - interval;
     let mut encoded_at = Instant::now();
     let mut id: u32 = 0;
-    let mut bitrate = config.settings.bitrate_kbps;
     // What the encoder runs at now (follows the link, see below).
-    let mut encoding = bitrate;
+    let mut encoding = config.settings.bitrate_kbps;
     let mut refine = 0;
     let mut max = 1200;
     let mut key_sent: Option<Instant> = None;
@@ -917,7 +920,15 @@ fn video(
             .filter(|_| last_id.is_some())
             .and_then(|t| t.due_at(view_src));
         let until = [refine_at, ov_at, tiles_at].into_iter().flatten().min();
-        let (frame, refining) = match cap.next(&stop, until) {
+        // A keyframe or a viewport asked for while the screen is still: don't wait for it to
+        // change (the top of the loop captures one at once).
+        let has_ov = ov.is_some();
+        let wake = || {
+            (shared.keyframe.load(Ordering::Relaxed) && !asked_before)
+                || shared.view.lock().unwrap().is_some()
+                || (has_ov && shared.overview_key.load(Ordering::Relaxed))
+        };
+        let (frame, refining) = match cap.next(&stop, until, &wake) {
             Ok(Next::Frame(f)) => {
                 refine = config.refine;
                 (f, false)
@@ -955,29 +966,37 @@ fn video(
             last = Instant::now();
             encoded_at = last;
         }
-        let b = shared.bitrate.load(Ordering::Relaxed);
-        if b != bitrate {
-            bitrate = b;
-            encoding = b;
-            enc.set_bitrate(b);
-        }
-        // The bitrate follows what the link carries (the pacer's estimate), from --bitrate up
-        // to --max-rate, unless the client chose one. The encoder takes a new bitrate only by
-        // starting again, with a keyframe, so it changes when the screen has gone still: the
-        // keyframe is then also the sharper picture of what is on it.
-        let client_chose = bitrate != config.settings.bitrate_kbps;
-        if refining && config.settings.bitrate_kbps > 0 && !client_chose {
-            let max = (config.max_rate / 1000) as u32;
-            let want = ((pacer.target() / 1000) as u32).clamp(config.settings.bitrate_kbps, max);
-            if want.abs_diff(encoding) > encoding / 4 {
+        // The bitrate follows what the link carries (the pacer's estimate), from --bitrate
+        // up to --max-rate, and under the client's cap if it set one (a data saver, a metered
+        // link: lowered at once). The encoder takes a new bitrate only by starting again,
+        // with a keyframe, so it changes when the screen has gone still (in place of a
+        // refinement; with tiles on there are none, so one is made for it): the keyframe is
+        // then also the sharper picture of what is on it.
+        if config.settings.bitrate_kbps > 0 {
+            let cap = shared.cap_kbps.load(Ordering::Relaxed);
+            let most = match cap {
+                0 => (config.max_rate / 1000) as u32,
+                c => ((config.max_rate / 1000) as u32).min(c),
+            };
+            let want = ((pacer.target() / 1000) as u32)
+                .clamp(config.settings.bitrate_kbps.min(most), most);
+            let over = encoding > most;
+            if over || (refining && want.abs_diff(encoding) > encoding / 4) {
                 eprintln!(
-                    "glidecast-server: encoding at {:.1} Mbit/s (was {:.1}; pacing at {:.1})",
+                    "glidecast-server: encoding at {:.1} Mbit/s (was {:.1}; pacing at {:.1}{})",
                     f64::from(want) / 1000.0,
                     f64::from(encoding) / 1000.0,
-                    pacer.rate() as f64 / 1e6
+                    pacer.rate() as f64 / 1e6,
+                    if cap > 0 {
+                        format!("; the client's cap {:.1}", f64::from(cap) / 1000.0)
+                    } else {
+                        String::new()
+                    },
                 );
                 encoding = want;
                 enc.set_bitrate(want);
+            } else if !refining && refine == 0 && want.abs_diff(encoding) > encoding / 4 {
+                refine = 1;
             }
         }
         // A keyframe asked for while the last one is still on its way would only queue up
@@ -1146,6 +1165,7 @@ impl Overview {
     fn new(render_node: &str, (w, h): (u32, u32), main: Settings) -> Option<Overview> {
         let settings = Settings {
             bitrate_kbps: OVERVIEW_KBPS,
+            quality: false,
             max_fps: OVERVIEW_FPS,
             gop: 0,
             ..main

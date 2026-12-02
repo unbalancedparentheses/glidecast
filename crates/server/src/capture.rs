@@ -314,9 +314,10 @@ impl Capturer {
             let fd = guard.connection_fd();
             let mut fds = [PollFd::new(&fd, PollFlags::IN)];
             // Until the deadline, not past it (a pass of tiles, a refinement wait on it).
-            let left = timeout.map_or(Duration::from_millis(100), |t| {
+            // At most 20 ms at a time: `stop` (and a frame's wake-up) is checked between.
+            let left = timeout.map_or(Duration::from_millis(20), |t| {
                 t.saturating_sub(start.elapsed())
-                    .min(Duration::from_millis(100))
+                    .min(Duration::from_millis(20))
             });
             let ready = match poll(
                 &mut fds,
@@ -338,7 +339,15 @@ impl Capturer {
 
     /// The next frame with something new on it. `Idle` if nothing changed by `until` (the
     /// copy stays requested: the next call picks it up), `Stopped` if `stop` said so.
-    pub fn next(&mut self, stop: &dyn Fn() -> bool, until: Option<Instant>) -> Result<Next<'_>> {
+    ///
+    /// `wake` ends the wait early (Idle) when something other than the screen wants a
+    /// frame: a keyframe or a viewport asked for while the screen is still.
+    pub fn next(
+        &mut self,
+        stop: &dyn Fn() -> bool,
+        until: Option<Instant>,
+        wake: &dyn Fn() -> bool,
+    ) -> Result<Next<'_>> {
         if self.in_flight.is_none() {
             match self.request(stop, true)? {
                 true => {}
@@ -346,7 +355,11 @@ impl Capturer {
             }
         }
         let timeout = until.map(|t| t.saturating_duration_since(Instant::now()));
-        let done = self.wait(|p| p.ready.is_some() || p.failed, stop, timeout)?;
+        let done = self.wait(
+            |p| p.ready.is_some() || p.failed,
+            &|| stop() || wake(),
+            timeout,
+        )?;
         if !done {
             return Ok(if stop() { Next::Stopped } else { Next::Idle });
         }

@@ -25,7 +25,8 @@
 //! compare with a screenshot. GLIDECAST_PROBE_LINGER_MS=N: after the last key, N ms more.
 //! GLIDECAST_PROBE_CLIP=1 takes the clipboard: each copy from the desktop is printed
 //! (`probe clipboard: MIME BYTES TEXT`), and GLIDECAST_PROBE_CLIP_SEND=TEXT is copied to the
-//! desktop once the picture is up (scripts/test-clipboard.sh).
+//! desktop once the picture is up (scripts/test-clipboard.sh). GLIDECAST_PROBE_CAP=KBPS
+//! caps the video's bitrate (Config, as the client's data saver) once the picture is up.
 //! Its identity is the client's (`client.cert.der`), so a server that
 //! admits the GUI client admits it too.
 
@@ -149,6 +150,9 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         .and_then(|s| s.parse::<u64>().ok())
         .map(Duration::from_secs);
     let mut keyframe_asked = Instant::now();
+    let mut cap: Option<u32> = std::env::var("GLIDECAST_PROBE_CAP")
+        .ok()
+        .and_then(|v| v.parse().ok());
     // GLIDECAST_PROBE_VIEW=x,y,w,h,pw,ph: ask for that viewport once the picture is up.
     let mut view = std::env::var("GLIDECAST_PROBE_VIEW").ok().and_then(|v| {
         let n: Vec<u32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
@@ -372,6 +376,12 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                         None => {}
                     }
                     lingering = true;
+                }
+                if first.is_some()
+                    && let Some(kbps) = cap.take()
+                {
+                    let m = Msg::Config { bitrate_kbps: kbps, max_fps: 0 };
+                    net::write_msg(&mut send, &m).await.map_err(|e| e.to_string())?;
                 }
                 if first.is_some()
                     && let Some(m) = view.take()
