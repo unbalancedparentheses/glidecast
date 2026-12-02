@@ -199,8 +199,94 @@ pub fn system_shortcut(keycode: u16, flags: u64) -> bool {
 /// directory: lines of `FROM = TO` (cmd, ctrl, alt, shift; `#` comments), e.g. `cmd = ctrl`
 /// and `ctrl = cmd` for a desktop used with Ctrl where the Mac has ⌘. Applied to the keysyms
 /// sent, left and right apart; glidecast's own shortcuts go by the keys as pressed.
+///
+/// And shortcuts turned into others: `cmd+v = shift+Insert` sends Shift+Insert (alone: the
+/// modifiers held are let go around it, then held again) when ⌘V is pressed. For what a
+/// desktop binding does that only a real keyboard triggers: niri runs its key bindings only
+/// for real keyboards, never for a virtual one (glidecast's, wtype's), so a Mod+V binding
+/// that pastes doesn't fire through glidecast; the keys file can do what it does instead.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Remap(Vec<(u32, u32)>);
+pub struct Remap(Vec<(u32, u32)>, Vec<Chord>);
+
+/// Modifier bits of a [`Chord`].
+pub mod chord {
+    pub const SUPER: u8 = 1;
+    pub const CTRL: u8 = 2;
+    pub const ALT: u8 = 4;
+    pub const SHIFT: u8 = 8;
+    /// Each bit's keysym (the left one).
+    pub const KEYSYMS: [(u8, u32); 4] = [
+        (SUPER, 0xFFEB),
+        (CTRL, 0xFFE3),
+        (ALT, 0xFFE9),
+        (SHIFT, 0xFFE1),
+    ];
+}
+
+/// A shortcut sent as another: modifiers (bits of [`chord`]) and a keysym, each side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Chord {
+    pub mods: u8,
+    pub key: u32,
+    pub to_mods: u8,
+    pub to_key: u32,
+}
+
+/// A key's keysym by name in a `keys` file: one character, an X keysym name glidecast
+/// knows, or a hex keysym (0x…).
+fn key_named(name: &str) -> Option<u32> {
+    let mut chars = name.chars();
+    if let (Some(c), None) = (chars.next(), chars.next()) {
+        let c = c.to_ascii_lowercase();
+        return Some(if (c as u32) < 0x100 {
+            c as u32
+        } else {
+            0x0100_0000 | c as u32
+        });
+    }
+    if let Some(hex) = name.strip_prefix("0x") {
+        return u32::from_str_radix(hex, 16).ok();
+    }
+    Some(match name.to_lowercase().as_str() {
+        "insert" => 0xFF63,
+        "delete" => 0xFFFF,
+        "backspace" => 0xFF08,
+        "return" | "enter" => 0xFF0D,
+        "tab" => 0xFF09,
+        "escape" | "esc" => 0xFF1B,
+        "space" => 0x20,
+        "home" => 0xFF50,
+        "end" => 0xFF57,
+        "page_up" | "pageup" => 0xFF55,
+        "page_down" | "pagedown" => 0xFF56,
+        "left" => 0xFF51,
+        "up" => 0xFF52,
+        "right" => 0xFF53,
+        "down" => 0xFF54,
+        f if f.starts_with('f') && f[1..].parse::<u32>().is_ok_and(|n| (1..=24).contains(&n)) => {
+            0xFFBE + f[1..].parse::<u32>().unwrap() - 1
+        }
+        _ => return None,
+    })
+}
+
+/// `cmd+shift+v`: the modifier bits and the key.
+fn chord_named(text: &str) -> Result<(u8, u32), String> {
+    let parts: Vec<&str> = text.split('+').map(str::trim).collect();
+    let (key, mods) = parts.split_last().ok_or("empty shortcut")?;
+    let mut bits = 0;
+    for m in mods {
+        bits |= match m.to_lowercase().as_str() {
+            "cmd" | "command" | "super" | "mod" => chord::SUPER,
+            "ctrl" | "control" => chord::CTRL,
+            "alt" | "option" | "opt" => chord::ALT,
+            "shift" => chord::SHIFT,
+            other => return Err(format!("unknown modifier {other:?}")),
+        };
+    }
+    let key = key_named(key).ok_or_else(|| format!("unknown key {key:?}"))?;
+    Ok((bits, key))
+}
 
 impl Remap {
     pub fn parse(text: &str) -> Result<Remap, String> {
@@ -213,7 +299,7 @@ impl Remap {
                 other => return Err(format!("unknown modifier {other:?}")),
             })
         };
-        let mut map = Vec::new();
+        let (mut map, mut chords) = (Vec::new(), Vec::new());
         for (n, line) in text.lines().enumerate() {
             let line = line.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -222,6 +308,19 @@ impl Remap {
             let (from, to) = line
                 .split_once('=')
                 .ok_or_else(|| format!("line {}: expected FROM = TO", n + 1))?;
+            if from.contains('+') || to.contains('+') {
+                let ((mods, key), (to_mods, to_key)) = (
+                    chord_named(from).map_err(|e| format!("line {}: {e}", n + 1))?,
+                    chord_named(to).map_err(|e| format!("line {}: {e}", n + 1))?,
+                );
+                chords.push(Chord {
+                    mods,
+                    key,
+                    to_mods,
+                    to_key,
+                });
+                continue;
+            }
             let (from, to) = (
                 pair(from).map_err(|e| format!("line {}: {e}", n + 1))?,
                 pair(to).map_err(|e| format!("line {}: {e}", n + 1))?,
@@ -229,7 +328,20 @@ impl Remap {
             map.push((from[0], to[0]));
             map.push((from[1], to[1]));
         }
-        Ok(Remap(map))
+        Ok(Remap(map, chords))
+    }
+
+    /// The shortcut to send instead when `key` is pressed with exactly `mods` held (bits of
+    /// [`chord`]), if the keys file says.
+    pub fn chord(&self, mods: u8, key: u32) -> Option<(u8, u32)> {
+        let key = match key {
+            0x41..=0x5A => key + 0x20, // a capital: the key's letter
+            k => k,
+        };
+        self.1
+            .iter()
+            .find(|c| c.mods == mods && c.key == key)
+            .map(|c| (c.to_mods, c.to_key))
     }
 
     /// The config directory's `keys` file, if there is one (an error in it is reported, and
@@ -429,5 +541,35 @@ mod tests {
             ),
             Some(0xFC)
         );
+    }
+
+    #[test]
+    fn shortcuts_sent_as_others() {
+        let r = Remap::parse(
+            "cmd = ctrl\ncmd+c = ctrl+Insert\ncmd+v = shift+Insert # paste\ncmd+x = shift+Delete\ncmd+shift+t = ctrl+0x74",
+        )
+        .unwrap();
+        assert_eq!(r.apply(0xFFEB), 0xFFE3);
+        assert_eq!(
+            r.chord(chord::SUPER, 'v' as u32),
+            Some((chord::SHIFT, 0xFF63))
+        );
+        assert_eq!(
+            r.chord(chord::SUPER, 'c' as u32),
+            Some((chord::CTRL, 0xFF63))
+        );
+        assert_eq!(
+            r.chord(chord::SUPER, 'x' as u32),
+            Some((chord::SHIFT, 0xFFFF))
+        );
+        assert_eq!(
+            r.chord(chord::SUPER | chord::SHIFT, 'T' as u32),
+            Some((chord::CTRL, 0x74))
+        );
+        // Not with other modifiers held too, nor other keys.
+        assert_eq!(r.chord(chord::SUPER | chord::SHIFT, 'v' as u32), None);
+        assert_eq!(r.chord(chord::SUPER, 'b' as u32), None);
+        assert!(Remap::parse("cmd+v = shift+Nope").is_err());
+        assert!(Remap::parse("hyper+v = shift+Insert").is_err());
     }
 }

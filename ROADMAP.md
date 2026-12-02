@@ -198,6 +198,14 @@ arrives; away from home, this is what makes it feel local.
       permission; a `keys` file renames modifiers (cmd ↔ ctrl). The tap itself is tested by
       hand only (a test can't focus a window on the user's Mac); the mapping is unit-tested.
 
+- [x] Shortcuts sent as others from the keys file (`cmd+v = shift+Insert`): niri runs key
+      bindings only for real keyboards (smithay's virtual keyboard goes straight to the
+      focused window), so ⌘V as Super+V never reached a niri Mod+V binding (pasting through
+      wtype) and nothing was pasted. scripts/test-paste.sh (nested niri, the real client).
+- [ ] niri's key bindings through glidecast (Mod+Enter, Mod+1, …): they need a real keyboard,
+      a uinput device on the server (and access to /dev/uinput); only pointer bindings
+      (Mod+wheel) work now.
+
 ## Text input
 
 - [x] Characters as the Mac's layout types them: dead keys (´ a = á), a layout's own letters

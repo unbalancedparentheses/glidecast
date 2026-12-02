@@ -110,7 +110,12 @@ glidecast is allowed in System Settings › Privacy & Security › Accessibility
 it; without it they stay the Mac's): an event tap takes them only while the glidecast window
 is the focused one, and the title says so. Modifiers can be renamed on the way in a `keys`
 file in the config directory (`~/.config/glidecast`), lines
-of `FROM = TO` (cmd, ctrl, alt, shift), e.g. `cmd = ctrl` and `ctrl = cmd`. The clipboard goes both ways
+of `FROM = TO` (cmd, ctrl, alt, shift), e.g. `cmd = ctrl` and `ctrl = cmd`; and shortcuts
+sent as others, e.g. `cmd+c = ctrl+Insert`, `cmd+v = shift+Insert`, `cmd+x = shift+Delete`
+(the modifiers held are let go around it). niri runs its key bindings only for real
+keyboards, never for a virtual one like glidecast's: a niri binding on Mod+V that pastes
+doesn't fire through glidecast (Mod with the wheel or a click does), so the keys file does
+what such a binding would. The clipboard goes both ways
 while connected (text and images). The window title shows the version and commit
 (`glidecast --version`). `GLIDECAST_DRY=1` only watches: no input, no window-manager actions.
 

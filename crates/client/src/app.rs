@@ -721,6 +721,21 @@ impl App {
                 ) else {
                     return;
                 };
+                // A shortcut the keys file sends as another (cmd+v = shift+Insert): the
+                // modifiers held let go around it, then held again; the key's release then
+                // sends nothing.
+                let mods = [
+                    (self.mods.super_key(), keys::chord::SUPER),
+                    (self.mods.control_key(), keys::chord::CTRL),
+                    (self.mods.alt_key(), keys::chord::ALT),
+                    (self.mods.shift_key(), keys::chord::SHIFT),
+                ]
+                .iter()
+                .filter(|m| m.0)
+                .fold(0, |a, m| a | m.1);
+                if let Some((to_mods, to_key)) = self.remap.chord(mods, sym) {
+                    return self.send_chord(to_mods, to_key);
+                }
                 if let Some(c) = code {
                     self.keys_down.insert(c, sym);
                 }
@@ -733,6 +748,37 @@ impl App {
                 }
             }
         }
+    }
+
+    /// `to_mods` + `to_key` pressed and let go on their own: the modifier keys held (as sent)
+    /// let go first and pressed again after.
+    fn send_chord(&mut self, to_mods: u8, to_key: u32) {
+        let held: Vec<u32> = self
+            .keys_down
+            .values()
+            .copied()
+            .filter(|&k| (0xFFE1..=0xFFEE).contains(&k))
+            .collect();
+        for &k in &held {
+            self.send_key(k, false);
+        }
+        let mods: Vec<u32> = keys::chord::KEYSYMS
+            .iter()
+            .filter(|(bit, _)| to_mods & bit != 0)
+            .map(|&(_, k)| k)
+            .collect();
+        for &m in &mods {
+            self.remote.key(m, true);
+        }
+        self.remote.key(to_key, true);
+        self.remote.key(to_key, false);
+        for &m in mods.iter().rev() {
+            self.remote.key(m, false);
+        }
+        for &k in &held {
+            self.send_key(k, true);
+        }
+        self.predict_key(0); // not a character: stops predicting
     }
 
     /// Typing prediction: a key pressed. Shift alone says nothing; a character typed with no
@@ -1086,6 +1132,23 @@ impl App {
         let sym = b.keys[b.turn % b.keys.len()];
         b.turn += 1;
         b.sent = Some(now);
+        // f1xxxxxx: ⌘ held around keysym xxxxxx, through the keys file's shortcuts as typing
+        // it would go (scripts/test-paste.sh).
+        if sym >> 24 == 0xF1 {
+            let key = sym & 0x00FF_FFFF;
+            self.keys_down.insert(KeyCode::SuperLeft, keys::SUPER);
+            self.send_key(keys::SUPER, true);
+            match self.remap.chord(keys::chord::SUPER, key) {
+                Some((m, k)) => self.send_chord(m, k),
+                None => {
+                    self.send_key(key, true);
+                    self.send_key(key, false);
+                }
+            }
+            self.keys_down.remove(&KeyCode::SuperLeft);
+            self.send_key(keys::SUPER, false);
+            return true;
+        }
         // Not keys: a trackpad's two-finger scroll in the middle of the window, through what
         // the window does with it (App::scroll): f0000001 up a notch (12 points), f0000002
         // down, f0000003 a sideways swipe of one column (Mod + a sideways wheel click).

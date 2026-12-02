@@ -143,6 +143,7 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     let mut typing = std::env::var("GLIDECAST_PROBE_TYPE").ok();
+    let mut keyseq = std::env::var("GLIDECAST_PROBE_KEYSEQ").ok();
     let mut datagrams = false;
     let mut niri_left: u32 = std::env::var("GLIDECAST_PROBE_NIRI")
         .ok()
@@ -324,6 +325,33 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                     if let Some(text) = typing.take() {
                         let dg = datagrams.then_some((&conn, &inputs));
                         type_text(&mut input, dg, size, &text).await?;
+                    }
+                    // GLIDECAST_PROBE_KEYSEQ=ffeb+,76+,76-,ffeb-: keys pressed (+) and let go
+                    // (-) in that order, 50 ms apart (chords: Super+V).
+                    if let Some(seq) = keyseq.take() {
+                        for k in seq.split(',') {
+                            let (sym, down) = match k.trim().strip_suffix('+') {
+                                Some(s) => (s, true),
+                                None => (k.trim().trim_end_matches('-'), false),
+                            };
+                            let Ok(keysym) = u32::from_str_radix(sym, 16) else {
+                                continue;
+                            };
+                            let m = Msg::Key {
+                                keysym,
+                                evdev: 0,
+                                down,
+                            };
+                            if datagrams {
+                                send_datagrams(&conn, &inputs, &[m]);
+                            } else {
+                                net::write_msg(&mut input, &m)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            tokio::time::sleep(Duration::from_millis(50)).await;
+                        }
+                        eprintln!("probe: keys {seq}");
                     }
                     if let Some(sym) = std::env::var("GLIDECAST_PROBE_HOLD")
                         .ok()
