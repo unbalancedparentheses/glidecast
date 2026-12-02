@@ -11,6 +11,9 @@
 //!
 //! GLIDECAST_NOTIFY=0 turns them off (they aren't asked for).
 
+// Elsewhere nothing shows them (yet): the note's fields and the identifiers go unused.
+#![cfg_attr(not(target_os = "macos"), allow(dead_code))]
+
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The viewer's window has the keyboard focus.
