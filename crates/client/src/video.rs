@@ -480,6 +480,14 @@ impl Net {
         if std::env::var_os("GLIDECAST_LOSSLESS").is_some_and(|v| v == "0") {
             features &= !feature::LOSSLESS;
         }
+        // The clipboard both ways (macOS: the general pasteboard) unless GLIDECAST_CLIPBOARD=0.
+        if cfg!(target_os = "macos")
+            && std::env::var_os("GLIDECAST_CLIPBOARD").is_none_or(|v| v != "0")
+        {
+            features |= feature::CLIPBOARD;
+            #[cfg(target_os = "macos")]
+            crate::macos::pasteboard_poll(); // the first look: what is there stays here
+        }
         if std::env::var_os("GLIDECAST_INPUT_STREAM").is_some() {
             features &= !feature::INPUT_DATAGRAMS;
         }
@@ -501,6 +509,7 @@ impl Net {
             .map_err(s)?;
 
         let (mut width, mut height, mut codec, mut datagrams, mut wm) = (0, 0, 0, false, false);
+        let mut clipboard = false;
         while codec == 0 {
             match net::read_msg(&mut recv).await.map_err(s)? {
                 Some(Msg::Welcome {
@@ -511,6 +520,7 @@ impl Net {
                 }) => {
                     (width, height) = (w, h);
                     datagrams = f & features & feature::INPUT_DATAGRAMS != 0;
+                    clipboard = f & features & feature::CLIPBOARD != 0;
                     *self.lossless.lock().unwrap() = (f & features & feature::LOSSLESS != 0)
                         .then(|| crate::tiles::Lossless::new(w, h));
                     wm = f & features & feature::WINDOW_MANAGER != 0;
@@ -585,6 +595,9 @@ impl Net {
         // The last main-stream frame given to the decoder: asking for a keyframe forgets the
         // lossless tiles until one newer than it.
         let mut last_main: Option<u32> = None;
+        // Copies made here go on a stream of ours, opened with the first.
+        #[allow(unused_mut)] // (macOS only)
+        let mut clip_out: Option<quinn::SendStream> = None;
         let forget = |last: Option<u32>| {
             if let Some(l) = self.lossless.lock().unwrap().as_mut() {
                 l.forget(last);
@@ -623,6 +636,19 @@ impl Net {
             }
             tokio::select! {
                 _ = check.tick() => {
+                    #[cfg(target_os = "macos")]
+                    if clipboard
+                        && let Some((mime, data)) = crate::macos::pasteboard_poll()
+                    {
+                        if clip_out.is_none() {
+                            let mut st = conn.open_uni().await.map_err(s)?;
+                            st.write_all(&[StreamKind::Clipboard as u8]).await.map_err(s)?;
+                            clip_out = Some(st);
+                        }
+                        let m = Msg::Clipboard { mime, data };
+                        net::write_msg(clip_out.as_mut().unwrap(), &m).await.map_err(s)?;
+                    }
+                    let _ = (clipboard, &clip_out);
                     if watch.woke() {
                         eprintln!("glidecast: woke from sleep; trying a fresh socket");
                         woke = Some(Instant::now());
@@ -807,6 +833,15 @@ async fn read_uni(
             while let Ok(Some(m)) = net::read_msg(&mut r).await {
                 if let Msg::NiriEvent(line) = m {
                     on_niri(line);
+                }
+            }
+        }
+        Some(StreamKind::Clipboard) => {
+            while let Ok(Some(m)) = net::read_msg_max(&mut r, wire::MAX_CLIPBOARD).await {
+                if let Msg::Clipboard { mime, data } = m {
+                    #[cfg(target_os = "macos")]
+                    crate::macos::pasteboard_set(&mime, &data);
+                    let _ = (mime, data);
                 }
             }
         }

@@ -40,6 +40,9 @@ pub enum StreamKind {
     /// Server to client: one whole video frame, sent reliably (keyframes): its
     /// [`Fragment`] header (index 0, count 1), then the frame. One stream per frame.
     Frame = 7,
+    /// Either way, opened by the side with the first copy to send: [`Msg::Clipboard`]s
+    /// (`feature::CLIPBOARD`), each up to [`MAX_CLIPBOARD`].
+    Clipboard = 8,
 }
 
 impl StreamKind {
@@ -51,6 +54,7 @@ impl StreamKind {
             5 => StreamKind::Tiles,
             6 => StreamKind::WindowManager,
             7 => StreamKind::Frame,
+            8 => StreamKind::Clipboard,
             _ => return None,
         })
     }
@@ -114,6 +118,9 @@ pub mod feature {
     /// stream frames carry their damage ([`super::DAMAGE`]), tiles come on
     /// [`super::StreamKind::Tiles`].
     pub const LOSSLESS: u8 = 8;
+    /// The clipboard, both ways ([`super::StreamKind::Clipboard`]): the server offers it
+    /// only if it can reach the desktop's clipboard (wlr-data-control).
+    pub const CLIPBOARD: u8 = 16;
 }
 
 /// The main picture's stream: the client's viewport.
@@ -554,6 +561,12 @@ pub enum Msg {
         raw_len: u32,
         data: Vec<u8>,
     },
+    /// On a clipboard stream: a copy, as `mime` (`text/plain;charset=utf-8` or
+    /// `image/png`), to the end of the message.
+    Clipboard {
+        mime: String,
+        data: Vec<u8>,
+    },
 
     // Input, client to server. Coordinates are desktop pixels.
     PointerMotion {
@@ -600,6 +613,8 @@ pub enum Msg {
 
 /// The largest message accepted (a 256×256 cursor plus room).
 pub const MAX_MSG: usize = 1 << 20;
+/// The most a clipboard message may be (an image).
+pub const MAX_CLIPBOARD: usize = 32 << 20;
 
 impl Msg {
     fn kind(&self) -> u8 {
@@ -626,6 +641,7 @@ impl Msg {
             Msg::CursorShape { .. } => 96,
             Msg::CursorPosition { .. } => 97,
             Msg::NiriEvent(_) => 98,
+            Msg::Clipboard { .. } => 99,
         }
     }
 
@@ -724,6 +740,10 @@ impl Msg {
                 }
             }
             Msg::Error { message } => put_str(&mut w, message),
+            Msg::Clipboard { mime, data } => {
+                put_str(&mut w, mime);
+                w.extend_from_slice(data);
+            }
             Msg::Tiles {
                 frame,
                 raw_len,
@@ -870,6 +890,10 @@ impl Msg {
                 data: r.0.to_vec(),
             },
             98 => Msg::NiriEvent(r.rest()),
+            99 => Msg::Clipboard {
+                mime: r.str()?,
+                data: r.0.to_vec(),
+            },
             64 => Msg::PointerMotion {
                 x: f32::from_bits(r.u32()?),
                 y: f32::from_bits(r.u32()?),
@@ -1215,6 +1239,10 @@ mod tests {
         roundtrip(Msg::NiriRequest(r#"{"Action":{"CenterColumn":{}}}"#.into()));
         roundtrip(Msg::NiriReply(r#"{"Ok":"Handled"}"#.into()));
         roundtrip(Msg::NiriEvent("x".repeat(100_000)));
+        roundtrip(Msg::Clipboard {
+            mime: "text/plain;charset=utf-8".into(),
+            data: b"hello".to_vec(),
+        });
         roundtrip(Msg::Tiles {
             frame: 7,
             raw_len: 9,

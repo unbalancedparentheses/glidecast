@@ -187,3 +187,133 @@ pub fn max_fps() -> Option<u16> {
     let n = NSScreen::mainScreen(mtm)?.maximumFramesPerSecond();
     u16::try_from(n).ok().filter(|&n| n > 0)
 }
+
+/// The clipboard over glidecast: the general pasteboard, polled (its change count) by the
+/// network thread. What we set ourselves, and what was there before we connected, isn't
+/// sent; a copy made while the connection was down goes when it is back.
+struct Pasteboard {
+    /// The change count last looked at.
+    seen: isize,
+    /// The last value either way (never sent back).
+    last: Option<(String, Vec<u8>)>,
+}
+
+static PASTEBOARD: std::sync::Mutex<Option<Pasteboard>> = std::sync::Mutex::new(None);
+
+const TEXT: &str = "text/plain;charset=utf-8";
+const PNG: &str = "image/png";
+
+/// The general pasteboard, or GLIDECAST_PASTEBOARD's named one (tests: the user's own
+/// clipboard is left alone).
+fn board() -> Retained<objc2_app_kit::NSPasteboard> {
+    match std::env::var("GLIDECAST_PASTEBOARD") {
+        Ok(name) => objc2_app_kit::NSPasteboard::pasteboardWithName(
+            &objc2_foundation::NSString::from_str(&name),
+        ),
+        Err(_) => objc2_app_kit::NSPasteboard::generalPasteboard(),
+    }
+}
+
+/// A copy made since the last look (text, else a PNG image), if there is a new one.
+pub fn pasteboard_poll() -> Option<(String, Vec<u8>)> {
+    use objc2_app_kit::{NSPasteboardTypePNG, NSPasteboardTypeString};
+    let pb = board();
+    let count = pb.changeCount();
+    let mut guard = PASTEBOARD.lock().unwrap();
+    let Some(state) = guard.as_mut() else {
+        // The first look: what is there was not copied for the desktop.
+        *guard = Some(Pasteboard {
+            seen: count,
+            last: None,
+        });
+        return None;
+    };
+    if count == state.seen {
+        return None;
+    }
+    state.seen = count;
+    let clip = unsafe {
+        if let Some(s) = pb.stringForType(NSPasteboardTypeString) {
+            Some((TEXT.to_string(), s.to_string().into_bytes()))
+        } else {
+            pb.dataForType(NSPasteboardTypePNG)
+                .map(|d| (PNG.to_string(), d.to_vec()))
+        }
+    }?;
+    if clip.1.is_empty() || state.last.as_ref() == Some(&clip) {
+        return None;
+    }
+    state.last = Some(clip.clone());
+    Some(clip)
+}
+
+/// The desktop copied: the pasteboard holds that now (and it isn't sent back).
+pub fn pasteboard_set(mime: &str, data: &[u8]) {
+    use objc2_app_kit::{NSPasteboardTypePNG, NSPasteboardTypeString};
+    let clip = (mime.to_string(), data.to_vec());
+    let mut guard = PASTEBOARD.lock().unwrap();
+    if guard
+        .as_ref()
+        .is_some_and(|s| s.last.as_ref() == Some(&clip))
+    {
+        return;
+    }
+    let pb = board();
+    unsafe {
+        pb.clearContents();
+        if mime == PNG {
+            let d = objc2_foundation::NSData::with_bytes(data);
+            pb.setData_forType(Some(&d), NSPasteboardTypePNG);
+        } else {
+            let s = objc2_foundation::NSString::from_str(&String::from_utf8_lossy(data));
+            pb.setString_forType(&s, NSPasteboardTypeString);
+        }
+    }
+    *guard = Some(Pasteboard {
+        seen: pb.changeCount(),
+        last: Some(clip),
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Needs the pasteboard server (not in the Nix build's sandbox):
+    /// `cargo test -p glidecast-client pasteboard -- --ignored`.
+    #[test]
+    #[ignore]
+    fn pasteboard_no_echo_and_new_copies() {
+        // A private pasteboard, not the user's.
+        unsafe { std::env::set_var("GLIDECAST_PASTEBOARD", "glidecast-test") };
+        let pb = board();
+        let put = |s: &str| unsafe {
+            pb.clearContents();
+            pb.setString_forType(
+                &objc2_foundation::NSString::from_str(s),
+                objc2_app_kit::NSPasteboardTypeString,
+            );
+        };
+        put("there before");
+        assert_eq!(pasteboard_poll(), None); // the first look sends nothing
+        put("copied here");
+        assert_eq!(
+            pasteboard_poll(),
+            Some((TEXT.into(), b"copied here".to_vec()))
+        );
+        assert_eq!(pasteboard_poll(), None);
+        pasteboard_set(TEXT, b"from the desktop");
+        assert_eq!(pasteboard_poll(), None); // not sent back
+        let got = unsafe { pb.stringForType(objc2_app_kit::NSPasteboardTypeString) };
+        assert_eq!(
+            got.map(|s| s.to_string()).as_deref(),
+            Some("from the desktop")
+        );
+        put("copied here");
+        assert_eq!(
+            pasteboard_poll(),
+            Some((TEXT.into(), b"copied here".to_vec()))
+        );
+        pb.clearContents();
+    }
+}

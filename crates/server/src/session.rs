@@ -390,7 +390,22 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
     let niri = (features & wire::feature::WINDOW_MANAGER != 0)
         .then(crate::wm::socket)
         .flatten();
+    // The clipboard, if the client takes it and the desktop's is reachable
+    // (GLIDECAST_CLIPBOARD=0 here: never).
+    let clip = (features & wire::feature::CLIPBOARD != 0
+        && std::env::var_os("GLIDECAST_CLIPBOARD").is_none_or(|v| v != "0"))
+    .then(|| {
+        crate::clipboard::attach()
+            .inspect_err(|e| eprintln!("glidecast-server: no clipboard: {e}"))
+            .ok()
+    })
+    .flatten();
     let features = features & (wire::feature::INPUT_DATAGRAMS | wire::feature::OVERVIEW)
+        | if clip.is_some() {
+            wire::feature::CLIPBOARD
+        } else {
+            0
+        }
         | if lossless { wire::feature::LOSSLESS } else { 0 }
         | if niri.is_some() {
             wire::feature::WINDOW_MANAGER
@@ -421,6 +436,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
 
     // Input: from its stream and, if agreed, from datagrams (sequence-numbered, each event
     // applied once and in order), injected on a thread of its own.
+    let clip_out;
     let (input, input_datagrams) = {
         let (tx, rx) = mpsc::channel();
         if !config.view_only {
@@ -438,23 +454,67 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         } else {
             drop(rx);
         }
+        // The client's streams: input, and its clipboard's (if agreed).
         let stream = {
             let (conn, tx) = (conn.clone(), tx.clone());
+            let to_desktop = clip.as_ref().map(|c| c.to_desktop.clone());
             tokio::spawn(async move {
-                let Ok(mut r) = conn.accept_uni().await else {
-                    return;
-                };
-                let mut kind = [0];
-                if r.read_exact(&mut kind).await.is_err()
-                    || StreamKind::from_u8(kind[0]) != Some(StreamKind::Input)
-                {
-                    return;
-                }
-                while let Ok(Some(m)) = net::read_msg(&mut r).await {
-                    let _ = tx.send(m); // view-only: nobody listens
+                while let Ok(mut r) = conn.accept_uni().await {
+                    let mut kind = [0];
+                    if r.read_exact(&mut kind).await.is_err() {
+                        continue;
+                    }
+                    match StreamKind::from_u8(kind[0]) {
+                        Some(StreamKind::Input) => {
+                            let tx = tx.clone();
+                            tokio::spawn(async move {
+                                while let Ok(Some(m)) = net::read_msg(&mut r).await {
+                                    let _ = tx.send(m); // view-only: nobody listens
+                                }
+                            });
+                        }
+                        Some(StreamKind::Clipboard) => {
+                            let Some(to) = to_desktop.clone() else {
+                                continue;
+                            };
+                            tokio::spawn(async move {
+                                while let Ok(Some(m)) =
+                                    net::read_msg_max(&mut r, wire::MAX_CLIPBOARD).await
+                                {
+                                    if let Msg::Clipboard { mime, data } = m {
+                                        let _ = to.send((mime, data));
+                                    }
+                                }
+                            });
+                        }
+                        _ => {}
+                    }
                 }
             })
         };
+        // The desktop's copies to the client, on a stream of ours.
+        clip_out = clip.map(|mut c| {
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                let mut out = None;
+                while let Some((mime, data)) = c.from_desktop.recv().await {
+                    if out.is_none() {
+                        let Ok(mut s) = conn.open_uni().await else {
+                            break;
+                        };
+                        if s.write_all(&[StreamKind::Clipboard as u8]).await.is_err() {
+                            break;
+                        }
+                        out = Some(s);
+                    }
+                    let m = Msg::Clipboard { mime, data };
+                    if net::write_msg(out.as_mut().unwrap(), &m).await.is_err() {
+                        break;
+                    }
+                }
+                drop(c); // detached: copies wait for the next client
+            })
+        });
         let conn = conn.clone();
         let heard = shared.heard_us.clone();
         let datagrams = tokio::spawn(async move {
@@ -570,6 +630,9 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         t.abort();
     }
     input_datagrams.abort();
+    if let Some(t) = clip_out {
+        t.abort();
+    }
     let _ = tokio::task::spawn_blocking(move || video.join()).await;
     let mut cur = current.lock().unwrap();
     if cur.as_ref().is_some_and(|(_, s)| Arc::ptr_eq(s, &shared)) {

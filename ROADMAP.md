@@ -167,6 +167,13 @@ arrives; away from home, this is what makes it feel local.
 
 - [ ] Protocol spec (`docs/protocol.md`), packaging (Nix, Homebrew), docs, demo.
 
+## The clipboard
+
+- [x] Text and PNG images both ways over the connection (wlr-data-control on the server,
+      NSPasteboard on the Mac), only while connected or reconnecting, never echoed;
+      `scripts/test-clipboard.sh` against a headless sway.
+- [ ] Linux and Windows clients; ext-data-control-v1 for compositors without the wlr one.
+
 ## Not now
 
 Audio (maybe after phase 6), Windows or macOS hosts, browser clients, multi-user sessions.

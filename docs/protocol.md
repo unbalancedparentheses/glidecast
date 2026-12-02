@@ -40,6 +40,7 @@ private network (Tailscale) as well; the protocol does not rely on that.
 | Input, as datagrams (if agreed) | datagrams, kind 2 | client → server | — |
 | niri's events (if agreed) | unidirectional stream, kind 6 | server → client | server |
 | Lossless tiles (if agreed) | unidirectional stream, kind 5 | server → client | server |
+| Clipboard (if agreed) | unidirectional stream, kind 8, one each way | both | the side with the first copy |
 | Cursor: shape, position | unidirectional stream, kind 3 | server → client | server |
 | Video | datagrams, kind 0 | server → client | — |
 | Video, reliably (keyframes) | one unidirectional stream per frame, kind 7 | server → client | server |
@@ -51,7 +52,8 @@ Features are agreed in the handshake: `Hello.features` is what the client can do
 `Welcome.features` what the server will do of it. Bit 1: input as datagrams. Bit 2: niri
 through the server (below); the server sets it only if it finds niri's socket for the
 compositor it captures. Bit 4: the overview stream (video stream 1, below). Bit 8: lossless
-tiles (below).
+tiles (below). Bit 16: the clipboard (below); the server sets it only if it reaches the
+desktop's clipboard.
 
 ### Session
 
@@ -121,6 +123,7 @@ addition can append fields); an unknown type is an error. Messages are at most 1
 | 96 | CursorShape | u32 serial, u16 hot_x, hot_y, width, height, RGBA premultiplied | cursor |
 | 97 | CursorPosition | f32 x, f32 y, u32 serial (0: hidden) | cursor |
 | 98 | NiriEvent | JSON, to the end: one line of niri's event stream | window manager (kind 6) |
+| 99 | Clipboard | str mime (`text/plain;charset=utf-8` or `image/png`), then the data to the end; up to 32 MiB | clipboard (kind 8) |
 
 Keys go by keysym, as in VNC: the client sends what was typed and the server finds a key
 producing it on its own keymap, so the two layouts don't have to match. Coordinates are in
@@ -231,6 +234,34 @@ it was asked for, sends every tile again (tagged with that keyframe or later).
 The client keeps the tiles in a desktop-sized texture with a mask of which are shown, and
 draws them over each video picture (and at once when they come). With tiles on, the server
 sends no refinements (the tiles are the sharper picture).
+
+## The clipboard
+
+With feature bit 16 both sides carry copies over the connection: text (UTF-8) and PNG
+images, each a `Clipboard` message on a clipboard stream (kind 8) opened by whichever side
+copies first, one each way per connection. Messages there may be up to 32 MiB (not 1 MiB).
+
+The server reaches the desktop's clipboard through wlr-data-control (niri, sway, Hyprland),
+on the compositor it captures. Since that is the user's own clipboard:
+
+- it sets the desktop's selection only with what the client sent, that is, only when
+  something is copied on the client while it is connected;
+- it reads the desktop's selection, and sends it, only when it changes while a client is
+  connected, or within 60 s of the last one leaving (then the next client gets it: a copy
+  made during a reconnect isn't lost). What was copied before a client connected isn't sent;
+- neither side sends back what it was just given: each remembers the last value either way
+  (as clipsync does), and the server doesn't read its own selection back.
+
+The client (macOS) polls the general pasteboard's change count every 250 ms while
+connected, sends a new copy (text, else a PNG), and sets the pasteboard with what the
+server sends. A copy made while the connection was down goes once it is back; what was on
+the pasteboard when the client started stays there. `GLIDECAST_CLIPBOARD=0` (either side)
+turns it off. Other clients don't offer the feature yet.
+
+Next to clipsync (one TCP connection per copy over Tailscale) both may deliver the same
+copy: each side compares content and takes the second delivery as nothing new, so the
+two coexist; glidecast's copy survives a relayed or flaky path (QUIC, reliable stream) and
+reconnects, which is what loses clipsync's.
 
 ## niri through the server
 

@@ -461,6 +461,24 @@ pub async fn write_msg(s: &mut quinn::SendStream, m: &Msg) -> io::Result<()> {
     s.write_all(&m.encode()).await.map_err(io::Error::other)
 }
 
+/// Read one message of up to `max` bytes (a clipboard stream's: `MAX_CLIPBOARD`);
+/// None when the peer finished the stream cleanly.
+pub async fn read_msg_max(r: &mut quinn::RecvStream, max: usize) -> io::Result<Option<Msg>> {
+    let mut head = [0; 4];
+    match r.read_exact(&mut head).await {
+        Ok(()) => {}
+        Err(quinn::ReadExactError::FinishedEarly(0)) => return Ok(None),
+        Err(e) => return Err(io::Error::other(e)),
+    }
+    let n = u32::from_le_bytes(head) as usize;
+    if n == 0 || n > max {
+        return Err(io::Error::other("bad message length"));
+    }
+    let mut body = vec![0; n];
+    r.read_exact(&mut body).await.map_err(io::Error::other)?;
+    Msg::decode(&body).map(Some).map_err(io::Error::other)
+}
+
 /// Read one message; None when the peer finished the stream cleanly.
 pub async fn read_msg(r: &mut quinn::RecvStream) -> io::Result<Option<Msg>> {
     let mut head = [0; 4];

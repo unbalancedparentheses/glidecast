@@ -23,6 +23,9 @@
 //! (the last frame with damage) to its tiles arriving, and with GLIDECAST_PROBE_TILES=FILE
 //! writes the tiles it has at the end as a PPM image (tiles it doesn't have are black), to
 //! compare with a screenshot. GLIDECAST_PROBE_LINGER_MS=N: after the last key, N ms more.
+//! GLIDECAST_PROBE_CLIP=1 takes the clipboard: each copy from the desktop is printed
+//! (`probe clipboard: MIME BYTES TEXT`), and GLIDECAST_PROBE_CLIP_SEND=TEXT is copied to the
+//! desktop once the picture is up (scripts/test-clipboard.sh).
 //! Its identity is the client's (`client.cert.der`), so a server that
 //! admits the GUI client admits it too.
 
@@ -117,6 +120,11 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                 wire::feature::LOSSLESS
             } else {
                 0
+            }
+            | if std::env::var_os("GLIDECAST_PROBE_CLIP").is_some() {
+                wire::feature::CLIPBOARD
+            } else {
+                0
             },
         refresh_hz: 0,
     };
@@ -181,6 +189,7 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         .and_then(|n| n.parse().ok())
         .map(Duration::from_millis);
     let mut lingering = false;
+    let mut clip_sent = false;
     let end = tokio::time::sleep(Duration::from_secs(secs));
     tokio::pin!(end);
     let mut first = None;
@@ -276,6 +285,24 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                     }
                     if let Some(off) = clock.offset().filter(|_| !f.head.refine()) {
                         lat.push(now_us(start) as i64 + off - f.head.capture_us as i64);
+                    }
+                    if let Ok(text) = std::env::var("GLIDECAST_PROBE_CLIP_SEND")
+                        && !clip_sent
+                    {
+                        clip_sent = true;
+                        let mut s = conn.open_uni().await.map_err(|e| e.to_string())?;
+                        s.write_all(&[StreamKind::Clipboard as u8])
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        let m = Msg::Clipboard {
+                            mime: "text/plain;charset=utf-8".into(),
+                            data: text.into_bytes(),
+                        };
+                        net::write_msg(&mut s, &m)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        s.finish().map_err(|e| e.to_string())?;
+                        println!("probe clipboard: sent");
                     }
                     if let Some(text) = typing.take() {
                         let dg = datagrams.then_some((&conn, &inputs));
@@ -465,6 +492,18 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                 tokio::spawn(async move {
                     let mut kind = [0];
                     if r.read_exact(&mut kind).await.is_err() {
+                        return;
+                    }
+                    if StreamKind::from_u8(kind[0]) == Some(StreamKind::Clipboard) {
+                        while let Ok(Some(Msg::Clipboard { mime, data })) =
+                            net::read_msg_max(&mut r, wire::MAX_CLIPBOARD).await
+                        {
+                            println!(
+                                "probe clipboard: {mime} {} {:?}",
+                                data.len(),
+                                String::from_utf8_lossy(&data[..data.len().min(60)])
+                            );
+                        }
                         return;
                     }
                     if StreamKind::from_u8(kind[0]) == Some(StreamKind::Tiles) {

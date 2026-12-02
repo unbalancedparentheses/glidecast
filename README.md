@@ -100,6 +100,11 @@ Every other key goes to the desktop, ⌘ as Super (niri's Mod). The stats overla
 `GLIDECAST_STATS=1`) shows capture-to-screen latency (video), frame rate, bitrate, round
 trip, decode time and the server's capture and encode times.
 
+Over video, the clipboard goes both ways (text and PNG images; macOS client): a copy on the
+Mac becomes the desktop's selection, and one on the desktop the Mac's, while connected (or
+reconnecting), never echoed back. It works next to clipsync: a copy that arrives twice is
+the same content, taken once. `GLIDECAST_CLIPBOARD=0` turns it off (docs/protocol.md).
+
 ## Design, in brief
 
 - **Server (Linux, Rust):** capture of an output (wlr-screencopy today; the portal and
