@@ -305,6 +305,9 @@ fn permanent(why: &str) -> bool {
         "can't decode",
         "certificate",
         "fingerprint",
+        // Another client took over (the same identity, a second window or a newer
+        // instance): reconnecting would take it back, and the two would swap for ever.
+        "another client connected",
     ]
     .iter()
     .any(|w| why.contains(w))
@@ -714,24 +717,42 @@ impl Net {
                     None => return Ok(()),
                 },
                 Some(m) = input.recv() => {
-                    if matches!(m, Msg::NiriRequest(_) | Msg::Viewport { .. }) {
-                        net::write_msg(&mut send, &m).await.map_err(s)?;
-                        continue;
+                    // Everything queued: control messages (a viewport, a request to niri) on
+                    // the control stream, input as datagrams (or on its stream). A datagram
+                    // carries the newest REPEAT events, so one goes out at least every REPEAT
+                    // events: none may fall out of the window unsent. (Both used to be lost
+                    // here: control messages queued behind input went into the datagram,
+                    // which the server ignores, so the server kept an old viewport and niri
+                    // requests went unanswered; and a burst of more than REPEAT events, say a
+                    // key between many pointer motions, lost its oldest.)
+                    let mut batch = vec![m];
+                    while let Ok(m) = input.try_recv() {
+                        batch.push(m);
                     }
                     let max = conn.max_datagram_size().filter(|_| datagrams);
-                    let Some(max) = max else {
-                        net::write_msg(&mut input_stream, &m).await.map_err(s)?;
-                        continue;
-                    };
-                    // Everything queued goes in one datagram.
-                    inputs.push(&m);
-                    while let Ok(m) = input.try_recv() {
-                        inputs.push(&m);
+                    for m in batch {
+                        if matches!(m, Msg::NiriRequest(_) | Msg::Viewport { .. } | Msg::Config { .. }) {
+                            net::write_msg(&mut send, &m).await.map_err(s)?;
+                            continue;
+                        }
+                        let Some(max) = max else {
+                            net::write_msg(&mut input_stream, &m).await.map_err(s)?;
+                            continue;
+                        };
+                        if inputs.push(&m)
+                            && let Some(d) = inputs.datagram(max)
+                        {
+                            let _ = conn.send_datagram(d.into());
+                        }
                     }
-                    if let Some(d) = inputs.datagram(max) {
-                        let _ = conn.send_datagram(d.into());
+                    if let Some(max) = max {
+                        if inputs.unsent() > 0
+                            && let Some(d) = inputs.datagram(max)
+                        {
+                            let _ = conn.send_datagram(d.into());
+                        }
+                        repeat = Some((tokio::time::Instant::now(), 0));
                     }
-                    repeat = Some((tokio::time::Instant::now(), 0));
                 }
                 _ = async {
                     match repeat {
@@ -739,10 +760,13 @@ impl Net {
                         None => std::future::pending().await,
                     }
                 } => {
-                    if let (Some(max), Some((t, n))) = (conn.max_datagram_size(), repeat) {
-                        if let Some(d) = inputs.datagram(max) {
+                    if let Some((t, n)) = repeat {
+                        if let Some(max) = conn.max_datagram_size()
+                            && let Some(d) = inputs.datagram(max)
+                        {
                             let _ = conn.send_datagram(d.into());
                         }
+                        // On, whether or not this one could go (else this fires at once, for ever).
                         repeat = (n + 1 < INPUT_REPEATS.len()).then_some((t, n + 1));
                     }
                 }

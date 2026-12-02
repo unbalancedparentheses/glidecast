@@ -298,7 +298,12 @@ as datagrams instead; the input stream is still opened, and used when a datagram
 | 5– | events, oldest first, each framed as on a stream (u32 length, u8 type, body; types 64–67) |
 
 Every event gets the next sequence number (from 0, wrapping). Each datagram carries the
-newest events that fit, up to 16, so a lost datagram's events come again in the next. After
+newest events that fit, up to 16, so a lost datagram's events come again in the next; when
+more than 16 events are queued at once, a datagram goes out after every 16, so none falls
+out of the window unsent. Only input goes in these datagrams: control messages (a
+viewport, a request to niri) go on the control stream even when queued between input
+events. (A server takes a viewport found in an input datagram, as clients up to 412289d
+sent them there.) After
 the last event of a burst the same datagram is sent again 5, 20, 60, 150, 400 and 1000 ms
 later, so losing the last one (a key's release) costs milliseconds, and a link that drops
 out for up to a second still delivers it, not a stuck key. The server applies

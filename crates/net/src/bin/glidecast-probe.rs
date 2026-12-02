@@ -599,7 +599,11 @@ fn send_datagrams(
     let d = {
         let mut i = inputs.lock().unwrap();
         for m in msgs {
-            i.push(m);
+            if i.push(m)
+                && let Some(d) = i.datagram(max)
+            {
+                let _ = conn.send_datagram(d.into());
+            }
         }
         i.datagram(max)
     };
@@ -761,6 +765,37 @@ async fn type_text(
                 down: false,
             });
         }
+    }
+    // GLIDECAST_PROBE_BURST=1: a line at a time, all of its events at once with a pointer
+    // motion before each (a busy client: bursts far longer than a datagram's window of
+    // REPEAT events), then a pause (scripts/test-input.sh).
+    if std::env::var_os("GLIDECAST_PROBE_BURST").is_some()
+        && let Some((conn, inputs)) = dgrams
+    {
+        let mut burst = vec![];
+        for (i, m) in msgs.into_iter().enumerate() {
+            let end = matches!(
+                m,
+                Msg::Key {
+                    keysym: 0xFF0D,
+                    down: false,
+                    ..
+                }
+            );
+            burst.push(Msg::PointerMotion {
+                x: (i % 500) as f32,
+                y,
+            });
+            burst.push(m);
+            if end {
+                send_datagrams(conn, inputs, &burst);
+                burst.clear();
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+        }
+        send_datagrams(conn, inputs, &burst);
+        eprintln!("probe: typed {text:?} in bursts");
+        return Ok(());
     }
     for m in msgs {
         if let Some((conn, inputs)) = dgrams {

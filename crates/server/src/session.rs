@@ -517,6 +517,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         });
         let conn = conn.clone();
         let heard = shared.heard_us.clone();
+        let shared_dg = shared.clone();
         let datagrams = tokio::spawn(async move {
             let mut events = wire::InputReceiver::default();
             while let Ok(d) = conn.read_datagram().await {
@@ -527,6 +528,17 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                 match events.accept(&d) {
                     Ok(ms) => {
                         for m in ms {
+                            // A viewport in an input datagram: clients up to 412289d put
+                            // control messages queued behind input there. Taken all the same.
+                            if let Msg::Viewport {
+                                source,
+                                width,
+                                height,
+                            } = m
+                            {
+                                *shared_dg.view.lock().unwrap() = Some((source, (width, height)));
+                                continue;
+                            }
                             let _ = tx.send(m);
                         }
                     }

@@ -960,6 +960,8 @@ fn put_str(w: &mut Vec<u8>, s: &str) {
 #[derive(Default)]
 pub struct InputSender {
     next: u32,
+    /// Events pushed since the last datagram was made.
+    unsent: usize,
     /// The newest events, encoded, with their sequence numbers.
     recent: std::collections::VecDeque<(u32, Vec<u8>)>,
 }
@@ -968,16 +970,28 @@ impl InputSender {
     /// How many events a datagram repeats at most.
     pub const REPEAT: usize = 16;
 
-    pub fn push(&mut self, m: &Msg) {
+    /// Add an event. True when a datagram must go out now ([`InputSender::datagram`]),
+    /// before more are pushed: the window holds the newest [`InputSender::REPEAT`], and an
+    /// event pushed out of it before any datagram carried it would never be sent.
+    #[must_use]
+    pub fn push(&mut self, m: &Msg) -> bool {
+        self.unsent += 1;
         self.recent.push_back((self.next, m.encode()));
         self.next = self.next.wrapping_add(1);
         if self.recent.len() > Self::REPEAT {
             self.recent.pop_front();
         }
+        self.unsent >= Self::REPEAT
+    }
+
+    /// Events pushed that no datagram has carried yet.
+    pub fn unsent(&self) -> usize {
+        self.unsent
     }
 
     /// A datagram of the newest events, at most `max` bytes (None if there are none).
-    pub fn datagram(&self, max: usize) -> Option<Vec<u8>> {
+    pub fn datagram(&mut self, max: usize) -> Option<Vec<u8>> {
+        self.unsent = 0;
         let mut size = 5;
         let mut from = self.recent.len();
         while from > 0 && size + self.recent[from - 1].1.len() <= max {
@@ -1112,11 +1126,11 @@ mod tests {
     #[test]
     fn input_datagrams_repeat_and_dedupe() {
         let (mut tx, mut rx) = (InputSender::default(), InputReceiver::default());
-        tx.push(&key(1));
+        let _ = tx.push(&key(1));
         let d1 = tx.datagram(1200).unwrap();
-        tx.push(&key(2));
+        let _ = tx.push(&key(2));
         let d2 = tx.datagram(1200).unwrap();
-        tx.push(&key(3));
+        let _ = tx.push(&key(3));
         let d3 = tx.datagram(1200).unwrap();
         // d1 lost; d2 brings 1 and 2; d3 only 3; a late d1 and a repeated d3 nothing.
         assert_eq!(rx.accept(&d2).unwrap(), vec![key(1), key(2)]);
@@ -1127,10 +1141,34 @@ mod tests {
     }
 
     #[test]
+    fn a_burst_longer_than_the_window_loses_nothing() {
+        // A key among many pointer motions queued at once (a busy moment): sent as push
+        // says, every event arrives, once, in order.
+        let (mut tx, mut rx) = (InputSender::default(), InputReceiver::default());
+        let motion = |i: u32| Msg::PointerMotion {
+            x: i as f32,
+            y: 0.0,
+        };
+        let mut sent = vec![motion(0), key(1)];
+        sent.extend((2..40).map(motion));
+        sent.push(key(2));
+        let mut got = vec![];
+        for m in &sent {
+            if tx.push(m) {
+                got.extend(rx.accept(&tx.datagram(1200).unwrap()).unwrap());
+            }
+        }
+        assert!(tx.unsent() > 0);
+        got.extend(rx.accept(&tx.datagram(1200).unwrap()).unwrap());
+        assert_eq!(got, sent);
+        assert_eq!(rx.missed, 0);
+    }
+
+    #[test]
     fn input_datagrams_fit_and_count_gaps() {
         let mut tx = InputSender::default();
         for k in 0..40 {
-            tx.push(&key(k));
+            let _ = tx.push(&key(k));
         }
         // Only the newest REPEAT events are kept; a small datagram takes the newest that fit.
         let small = tx.datagram(5 + 2 * key(0).encode().len()).unwrap();

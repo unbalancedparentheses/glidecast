@@ -521,3 +521,29 @@ ffmpeg's VideoToolbox hwaccel): server capture to sent 1.9 → 3.7 ms, key to sc
 So HEVC stays the default. `--codec av1` exists for other hardware (the server takes the
 codec asked for if the client decodes it, else HEVC, else H.264); the Mac decodes it through
 ffmpeg, not vt.rs. No padding quirk showed at 1920×1080 (the decoded size was exact).
+
+## Input that went wrong, again (2026-12-01)
+
+On the live desktop, after an hour with reconnects, a loss episode and round-trip spikes:
+"only the first key works", and other things stopped working. Two bugs in the client's
+input path, both from the input datagrams (070f2f0), both worse under a busy network thread:
+
+- Everything queued went into one datagram, which carries only the newest 16 events: in a
+  burst of more than 16 (a key among pointer motions at 120 Hz, queued while the network
+  thread was held up), the oldest were never sent, key presses and releases included.
+- Control messages queued behind input (a new viewport while the pointer moved, a request
+  to niri from the bar) were packed into the input datagram, which the server ignores for
+  anything but input: the server kept streaming an old viewport for the rest of the session
+  (keys reached the desktop but the part on screen never changed: they looked lost), and
+  niri requests went unanswered. A restart fixed it because a new session sends the
+  viewport again.
+
+Fixed: a datagram goes out after every 16 events (`InputSender::push` says when), control
+messages go on the control stream in any case, and the server takes a viewport it finds in
+an input datagram (for 412289d clients). Also: a client replaced by another with the same
+identity ("another client connected") stops instead of reconnecting (two windows used to
+take the connection from each other every second), and the input repeat timer moves on
+even when a datagram can't be sent. `scripts/test-input.sh` gained bursts (each line's
+keys among pointer motions, all at once, pauses between lines: failed before, exact now)
+and six sessions in a row; `scripts/test-client-input.sh` drives the real client (as
+`--bench`, against a headless sway) through a server restart and a second client.

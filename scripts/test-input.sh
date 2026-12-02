@@ -9,6 +9,9 @@
 #      timeout (10 s, ~240 repeats) or for ever;
 #   3. the same, but another client connects at once (a reconnect): the old session's keys
 #      go with it, before the compositor starts repeating.
+#   4. bursts: each line's keys among pointer motions, sent at once (more events than a
+#      datagram's window), with pauses: exact;
+#   5. six clients one after another, each typing a line: all of it arrives.
 #
 #   scripts/test-input.sh              this working tree's server
 #   REV=807bdde scripts/test-input.sh  an older one (from GitHub), to compare
@@ -88,6 +91,32 @@ if [ "$n" -le 3 ]; then
   echo "test 3 ok: replaced by a new client, the held key went at once ($n x)"
 else
   echo "test 3 FAILED: replaced by a new client, the held key repeated $n times"
+fi
+
+# 4. Bursts: a line at a time, its keys among as many pointer motions, all at once (far more
+#    events than a datagram's window of 16), with pauses between lines.
+: > typed.txt
+GLIDECAST_PROBE_BURST=1 GLIDECAST_PROBE_TYPE="$text"$'\n' probe 15
+sleep 1
+if [ "$(cat typed.txt)" = "$text" ]; then
+  echo "test 4 ok: 20 lines typed in bursts with pointer motion between keys arrived exactly"
+else
+  echo "test 4 FAILED: typed in bursts, the text differs"; diff <(echo "$text") typed.txt | head -10
+fi
+
+# 5. Many clients one after another (reconnects), each typing a line after a pause: every
+#    session's keys arrive, none of the earlier sessions' state gets in the way.
+: > typed.txt
+for i in 1 2 3 4 5 6; do
+  GLIDECAST_PROBE_TYPE="session $i"$'\n' probe 3
+  sleep 0.5
+done
+sleep 1
+want=$(for i in 1 2 3 4 5 6; do echo "session $i"; done)
+if [ "$(cat typed.txt)" = "$want" ]; then
+  echo "test 5 ok: six sessions in a row each typed their line"
+else
+  echo "test 5 FAILED: sessions in a row"; diff <(echo "$want") typed.txt | head -10
 fi
 grep -E 'letting go|input:' server.log || true
 REMOTE

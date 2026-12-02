@@ -865,7 +865,12 @@ impl App {
                         now.saturating_sub(decoded) as f64 / 1000.0,
                     ]);
                 }
-                b.next = Instant::now() + Duration::from_millis(700);
+                // GLIDECAST_BENCH_GAP_MS: the pause before the next key (default 700).
+                let gap = std::env::var("GLIDECAST_BENCH_GAP_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(700);
+                b.next = Instant::now() + Duration::from_millis(gap);
             }
         }
     }
