@@ -658,7 +658,9 @@ impl Renderer {
                     sample_count: 1,
                     dimension: wgpu::TextureDimension::D2,
                     format,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING
+                        | wgpu::TextureUsages::COPY_DST
+                        | wgpu::TextureUsages::COPY_SRC,
                     view_formats: &[],
                 })
             };
@@ -685,11 +687,48 @@ impl Renderer {
             self.tiles.textures = Some((pixels, mask, group, g));
             l.mask_dirty = true;
         }
-        let changed = l.mask_dirty || !l.uploads.is_empty();
+        let changed = l.mask_dirty || !l.ops.is_empty();
         let (pixels, mask, ..) = self.tiles.textures.as_ref().unwrap();
-        for (i, px) in l.uploads.drain(..) {
-            let [x, y, w, h] = g.rect(i).map(|v| v as usize);
-            self.write(pixels, Area { x, y, w, h }, px.as_slice());
+        for op in l.ops.drain(..) {
+            match op {
+                crate::tiles::Op::Tile(i, px) => {
+                    let [x, y, w, h] = g.rect(i).map(|v| v as usize);
+                    self.write(pixels, Area { x, y, w, h }, px.as_slice());
+                }
+                // A scroll: the rows through a texture of their own (a texture can't be
+                // copied onto itself), submitted now so the writes queued before it land
+                // first and those after it, after.
+                crate::tiles::Op::Copy(src, dst_y) => {
+                    let size = wgpu::Extent3d {
+                        width: src[2],
+                        height: src[3],
+                        depth_or_array_layers: 1,
+                    };
+                    if size.width == 0 || size.height == 0 {
+                        continue;
+                    }
+                    let band = self.device.create_texture(&wgpu::TextureDescriptor {
+                        label: Some("scroll"),
+                        size,
+                        mip_level_count: 1,
+                        sample_count: 1,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: FORMAT,
+                        usage: wgpu::TextureUsages::COPY_SRC | wgpu::TextureUsages::COPY_DST,
+                        view_formats: &[],
+                    });
+                    let at = |texture, x, y| wgpu::TexelCopyTextureInfo {
+                        texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d { x, y, z: 0 },
+                        aspect: wgpu::TextureAspect::All,
+                    };
+                    let mut enc = self.device.create_command_encoder(&Default::default());
+                    enc.copy_texture_to_texture(at(pixels, src[0], src[1]), at(&band, 0, 0), size);
+                    enc.copy_texture_to_texture(at(&band, 0, 0), at(pixels, src[0], dst_y), size);
+                    self.queue.submit([enc.finish()]);
+                }
+            }
         }
         if l.mask_dirty {
             l.mask_dirty = false;

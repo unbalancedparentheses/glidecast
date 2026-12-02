@@ -116,6 +116,7 @@ addition can append fields); an unknown type is an error. Messages are at most 1
 | 36 | Error | str message (the connection closes after it) | s → c |
 | 37 | NiriReply | JSON, to the end: niri's answer to the oldest unanswered NiriRequest | s → c |
 | 38 | Tiles | u32 frame, u32 raw_len, then to the end the next piece of the zstd stream (below) | tiles (kind 5) |
+| 39 | TileCopy | u32 frame, u32 x, y, w, h (the rows to move), u32 dst_y (where they land), u32 count, count × u32 tile index (the tiles to show) | tiles (kind 5) |
 | 64 | PointerMotion | f32 x, f32 y (desktop pixels) | input |
 | 65 | Button | u32 evdev code (0x110 left, 0x111 right, 0x112 middle), u8 down | input |
 | 66 | Scroll | u8 axis (0 vertical, 1 horizontal), f32 value (≈ pixels, + is down/right), i32 discrete (wheel clicks, 0 for a trackpad) | input |
@@ -234,6 +235,21 @@ it was asked for, sends every tile again (tagged with that keyframe or later).
 The client keeps the tiles in a desktop-sized texture with a mask of which are shown, and
 draws them over each video picture (and at once when they come). With tiles on, the server
 sends no refinements (the tiles are the sharper picture).
+
+**Scrolling** (feature bit 32, with bit 8). When a terminal or an editor scrolls, every tile
+of it is damaged, and its text would be video until it went still again. Instead the server
+says how the pixels the client has moved: a `TileCopy` on the tiles stream, in order with
+the tiles. The client moves the texture's rows `x, y, w, h` to start at row `dst_y` (same
+columns), hides the tiles shown where they landed that aren't listed, and shows the listed
+ones as tiles of frame `frame` would be (the rule above: unless a frame after it damaged
+them). For that the client writes every tile it receives into the texture, and every move,
+in the order they come, whether it shows them or not (while forgetting tiles after a loss
+too; a move then shows nothing): the server keeps a copy of the texture so. On a frame whose
+largest damaged rectangle is at least 256×128, with a quarter of its tiles at the client, the
+server reads that region of the capture, finds the shift by matching row hashes against its
+copy (rows seen more than twice, blank lines, don't vote; a quarter of the rows must agree),
+and lists the tiles wholly where the pixels land, taking them only from tiles the client has
+and equal to the new picture pixel for pixel. Only what scrolled in waits to go still.
 
 ## The clipboard
 

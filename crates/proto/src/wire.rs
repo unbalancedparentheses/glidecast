@@ -121,6 +121,9 @@ pub mod feature {
     /// The clipboard, both ways ([`super::StreamKind::Clipboard`]): the server offers it
     /// only if it can reach the desktop's clipboard (wlr-data-control).
     pub const CLIPBOARD: u8 = 16;
+    /// With LOSSLESS: content that scrolled keeps its exact pixels ([`super::Msg::TileCopy`]
+    /// on the tiles stream, [`crate::scroll`]).
+    pub const SCROLL: u8 = 32;
 }
 
 /// The main picture's stream: the client's viewport.
@@ -564,6 +567,15 @@ pub enum Msg {
         raw_len: u32,
         data: Vec<u8>,
     },
+    /// On the tiles stream, in order with the tiles (`feature::SCROLL`): frame `frame`'s
+    /// picture scrolled. Move the tile pixels of `src` (x, y, w, h) to start at row `dst_y`,
+    /// then show the tiles `keep` (indices) as of `frame`, as tiles from it would be.
+    TileCopy {
+        frame: u32,
+        src: [u32; 4],
+        dst_y: u32,
+        keep: Vec<u32>,
+    },
     /// On a clipboard stream: a copy, as `mime` (`text/plain;charset=utf-8` or
     /// `image/png`), to the end of the message.
     Clipboard {
@@ -637,6 +649,7 @@ impl Msg {
             Msg::Error { .. } => 36,
             Msg::NiriReply(_) => 37,
             Msg::Tiles { .. } => 38,
+            Msg::TileCopy { .. } => 39,
             Msg::PointerMotion { .. } => 64,
             Msg::Button { .. } => 65,
             Msg::Scroll { .. } => 66,
@@ -756,6 +769,22 @@ impl Msg {
                 put32(&mut w, *frame);
                 put32(&mut w, *raw_len);
                 w.extend_from_slice(data);
+            }
+            Msg::TileCopy {
+                frame,
+                src,
+                dst_y,
+                keep,
+            } => {
+                put32(&mut w, *frame);
+                for v in src {
+                    put32(&mut w, *v);
+                }
+                put32(&mut w, *dst_y);
+                put32(&mut w, keep.len() as u32);
+                for v in keep {
+                    put32(&mut w, *v);
+                }
             }
             // JSON to the end of the message: an event can be larger than a u16-sized string.
             Msg::NiriRequest(j) | Msg::NiriReply(j) | Msg::NiriEvent(j) => {
@@ -894,6 +923,22 @@ impl Msg {
                 raw_len: r.u32()?,
                 data: r.0.to_vec(),
             },
+            39 => {
+                let frame = r.u32()?;
+                let src = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
+                let dst_y = r.u32()?;
+                let n = r.u32()?;
+                if n as usize > r.0.len() / 4 {
+                    return Err(Error("TileCopy: too many tiles".into()));
+                }
+                let keep = (0..n).map(|_| r.u32()).collect::<Result<_, _>>()?;
+                Msg::TileCopy {
+                    frame,
+                    src,
+                    dst_y,
+                    keep,
+                }
+            }
             98 => Msg::NiriEvent(r.rest()),
             99 => Msg::Clipboard {
                 mime: r.str()?,
@@ -1286,6 +1331,12 @@ mod tests {
         roundtrip(Msg::Clipboard {
             mime: "text/plain;charset=utf-8".into(),
             data: b"hello".to_vec(),
+        });
+        roundtrip(Msg::TileCopy {
+            frame: 9,
+            src: [0, 21, 640, 400],
+            dst_y: 0,
+            keep: vec![1, 2, 30],
         });
         roundtrip(Msg::Tiles {
             frame: 7,

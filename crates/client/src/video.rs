@@ -476,12 +476,17 @@ impl Net {
         let mut features = feature::INPUT_DATAGRAMS
             | feature::WINDOW_MANAGER
             | feature::OVERVIEW
-            | feature::LOSSLESS;
+            | feature::LOSSLESS
+            | feature::SCROLL;
         if std::env::var_os("GLIDECAST_OVERVIEW").is_some_and(|v| v == "0") {
             features &= !feature::OVERVIEW;
         }
         if std::env::var_os("GLIDECAST_LOSSLESS").is_some_and(|v| v == "0") {
-            features &= !feature::LOSSLESS;
+            features &= !(feature::LOSSLESS | feature::SCROLL);
+        }
+        // Scrolled text keeps its tiles unless GLIDECAST_SCROLL=0.
+        if std::env::var_os("GLIDECAST_SCROLL").is_some_and(|v| v == "0") {
+            features &= !feature::SCROLL;
         }
         // The clipboard both ways (macOS: the general pasteboard) unless GLIDECAST_CLIPBOARD=0.
         if cfg!(target_os = "macos")
@@ -883,22 +888,30 @@ async fn read_uni(
         }
         Some(StreamKind::Tiles) => {
             while let Ok(Some(m)) = net::read_msg(&mut r).await {
-                if let Msg::Tiles {
-                    frame,
-                    raw_len,
-                    data,
-                } = m
-                {
-                    let mut l = lossless.lock().unwrap();
-                    let Some(l) = l.as_mut() else { return };
-                    if let Err(e) = l.message(frame, raw_len, &data) {
-                        // The zstd stream is broken from here on: no more tiles.
-                        eprintln!("glidecast: {e}");
-                        return;
+                let mut l = lossless.lock().unwrap();
+                let Some(l) = l.as_mut() else { return };
+                match m {
+                    Msg::Tiles {
+                        frame,
+                        raw_len,
+                        data,
+                    } => {
+                        if let Err(e) = l.message(frame, raw_len, &data) {
+                            // The zstd stream is broken from here on: no more tiles.
+                            eprintln!("glidecast: {e}");
+                            return;
+                        }
                     }
-                    if !l.uploads.is_empty() || l.mask_dirty {
-                        wake();
-                    }
+                    Msg::TileCopy {
+                        frame,
+                        src,
+                        dst_y,
+                        keep,
+                    } => l.copy(frame, src, dst_y, &keep),
+                    _ => continue,
+                }
+                if !l.ops.is_empty() || l.mask_dirty {
+                    wake();
                 }
             }
         }

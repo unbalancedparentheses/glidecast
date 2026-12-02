@@ -9,13 +9,25 @@
 //! sends every tile again, from that keyframe on.
 //!
 //! The renderer keeps the pixels in a desktop-sized texture and a mask (a byte per tile) and
-//! draws them over each video picture.
+//! draws them over each video picture. Every tile received is written into the texture, and
+//! every scroll ([`Lossless::copy`]) moves its pixels, in the order they come, whether shown
+//! or not: the server keeps a copy of that texture to find scrolls and check what they make
+//! exact (glidecast_proto::scroll).
 
 use std::sync::{Arc, Mutex};
 
 use glidecast_proto::tiles::{self, Damage, Grid};
 
 pub type Shared = Arc<Mutex<Option<Lossless>>>;
+
+/// A write to the tile texture, in order.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Op {
+    /// A tile's pixels (B, G, R, A).
+    Tile(usize, Vec<u8>),
+    /// Rows `src` (x, y, w, h) moved to start at row `dst_y`.
+    Copy([u32; 4], u32),
+}
 
 /// `a` comes after `b`, with wraparound.
 fn newer(a: u32, b: u32) -> bool {
@@ -31,14 +43,14 @@ pub struct Lossless {
     /// Everything forgotten (a frame was lost): until a keyframe after `blocked_after`,
     /// tiles wait in `pending`.
     blocked: Option<Option<u32>>,
-    pending: Vec<(u32, usize, Vec<u8>)>,
+    pending: Vec<(u32, usize)>,
     /// Tiles from frames before this one are stale (sent before the last loss).
     min_frame: Option<u32>,
-    /// For the renderer: a byte per tile (255: shown), and whether it changed; new tiles'
-    /// pixels (B, G, R, A).
+    /// For the renderer: a byte per tile (255: shown), and whether it changed; writes to
+    /// the texture, in order.
     pub mask: Vec<u8>,
     pub mask_dirty: bool,
-    pub uploads: Vec<(usize, Vec<u8>)>,
+    pub ops: Vec<Op>,
     /// zstd: one stream for the connection, as the server compresses it.
     z: zstd::stream::write::Decoder<'static, Vec<u8>>,
     /// Compressed bytes received, and tiles taken (stats).
@@ -61,7 +73,7 @@ impl Lossless {
             min_frame: None,
             mask: vec![0; n],
             mask_dirty: true,
-            uploads: Vec::new(),
+            ops: Vec::new(),
             z,
             bytes: 0,
             taken: 0,
@@ -90,8 +102,8 @@ impl Lossless {
         {
             self.blocked = None;
             self.min_frame = Some(id);
-            for (f, i, px) in std::mem::take(&mut self.pending) {
-                self.take(f, i, px);
+            for (f, i) in std::mem::take(&mut self.pending) {
+                self.take(f, i);
             }
         }
     }
@@ -104,7 +116,6 @@ impl Lossless {
         self.mask.fill(0);
         self.mask_dirty = true;
         self.pending.clear();
-        self.uploads.clear();
     }
 
     /// A Tiles message: decompressed, and each tile taken (or kept for after the keyframe).
@@ -124,16 +135,56 @@ impl Lossless {
         let mut got = Vec::new();
         tiles::decode(&raw, &grid, |i, px| got.push((i, px.to_vec()))).map_err(|e| e.0)?;
         for (i, px) in got {
-            if self.blocked.is_some() {
-                self.pending.push((frame, i, px));
+            // Into the texture whatever happens (the server's copy of it has it).
+            if let Some(last_copy) = self.ops.iter().rposition(|o| matches!(o, Op::Copy(..))) {
+                let mut k = last_copy + 1;
+                while k < self.ops.len() {
+                    if matches!(&self.ops[k], Op::Tile(j, _) if *j == i) {
+                        self.ops.remove(k);
+                    } else {
+                        k += 1;
+                    }
+                }
             } else {
-                self.take(frame, i, px);
+                self.ops.retain(|o| !matches!(o, Op::Tile(j, _) if *j == i));
+            }
+            self.ops.push(Op::Tile(i, px));
+            if self.blocked.is_some() {
+                self.pending.push((frame, i));
+            } else {
+                self.take(frame, i);
             }
         }
         Ok(())
     }
 
-    fn take(&mut self, frame: u32, i: usize, px: Vec<u8>) {
+    /// A TileCopy: frame `frame`'s picture scrolled; move the pixels, and show `keep` as of
+    /// that frame. Tiles shown where the pixels landed that aren't kept go (their pixels
+    /// moved under them).
+    pub fn copy(&mut self, frame: u32, src: [u32; 4], dst_y: u32, keep: &[u32]) {
+        self.ops.push(Op::Copy(src, dst_y));
+        let dst = [src[0], dst_y, src[2], src[3]];
+        let landed: Vec<usize> = self.grid.within(dst).collect();
+        for i in landed {
+            if self.shown[i].is_some() && !keep.contains(&(i as u32)) {
+                self.shown[i] = None;
+                self.mask[i] = 0;
+                self.mask_dirty = true;
+            }
+        }
+        if self.blocked.is_some() {
+            // Tiles waiting for the keyframe were where the pixels were: all are sent again.
+            self.pending.clear();
+            return;
+        }
+        for &i in keep {
+            if (i as usize) < self.shown.len() {
+                self.take(frame, i as usize);
+            }
+        }
+    }
+
+    fn take(&mut self, frame: u32, i: usize) {
         let stale = self.min_frame.is_some_and(|m| newer(m, frame))
             || self.damaged[i].is_some_and(|d| newer(d, frame));
         if stale {
@@ -142,8 +193,6 @@ impl Lossless {
         self.shown[i] = Some(frame);
         self.mask[i] = 255;
         self.mask_dirty = true;
-        self.uploads.retain(|(j, _)| *j != i);
-        self.uploads.push((i, px));
         self.taken += 1;
     }
 }
@@ -211,5 +260,39 @@ mod tests {
         assert_eq!(&l.mask[..3], &[0, 0, 255]);
         msg(&mut l, &mut z, 7, &[3]);
         assert_eq!(l.mask[3], 0);
+    }
+
+    #[test]
+    fn a_scroll_moves_pixels_and_keeps_what_it_says() {
+        let mut l = Lossless::new(256, 256); // 4 × 4 tiles
+        let mut z = zstd::stream::write::Encoder::new(Vec::new(), 3).unwrap();
+        l.frame(1, true, &Damage::All);
+        msg(&mut l, &mut z, 1, &[0, 4, 8, 12]);
+        assert_eq!(l.mask.iter().filter(|&&m| m == 255).count(), 4);
+        // Frame 2 scrolled column 0 up by 64: tiles 0, 4, 8 kept; 12 (scrolled in) not.
+        l.copy(2, [0, 64, 64, 192], 0, &[0, 4, 8]);
+        assert_eq!(l.ops.last(), Some(&Op::Copy([0, 64, 64, 192], 0)));
+        assert_eq!((l.mask[0], l.mask[4], l.mask[8]), (255, 255, 255));
+        assert_eq!(l.mask[12], 255); // outside where the pixels landed
+        l.frame(2, false, &Damage::Rects(vec![[0, 0, 64, 256]]));
+        // The frame's own damage doesn't take the kept tiles; it does the rest.
+        assert_eq!(
+            (l.mask[0], l.mask[4], l.mask[8], l.mask[12]),
+            (255, 255, 255, 0)
+        );
+        // A tile written after the copy is written after it; one before stays before.
+        msg(&mut l, &mut z, 2, &[12]);
+        assert!(matches!(l.ops.last(), Some(Op::Tile(12, _))));
+        assert_eq!(
+            l.ops
+                .iter()
+                .filter(|o| matches!(o, Op::Tile(12, _)))
+                .count(),
+            2
+        );
+        // While blocked, a copy moves pixels but shows nothing.
+        l.forget(Some(2));
+        l.copy(3, [0, 64, 64, 192], 0, &[0]);
+        assert_eq!(l.mask[0], 0);
     }
 }

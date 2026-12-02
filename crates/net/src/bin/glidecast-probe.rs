@@ -119,6 +119,11 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
             }
             | if std::env::var_os("GLIDECAST_PROBE_LOSSLESS").is_some() {
                 wire::feature::LOSSLESS
+                    | if std::env::var_os("GLIDECAST_SCROLL").is_some_and(|v| v == "0") {
+                        0
+                    } else {
+                        wire::feature::SCROLL
+                    }
             } else {
                 0
             }
@@ -202,7 +207,13 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
     // change on the screen to each pass's first message.
     let (tiles_tx, mut tiles_rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
     let mut unzstd = zstd::stream::write::Decoder::new(Vec::new()).unwrap();
+    // The client's tile texture (every tile and copy, in order) and, per tile, the frame of
+    // the tile shown and the last frame that damaged it (the client's rule: tiles.rs).
     let mut canvas: Vec<u8> = vec![];
+    let mut t_shown: Vec<Option<u32>> = vec![];
+    let mut t_damaged: Vec<Option<u32>> = vec![];
+    let newer = |a: u32, b: u32| a != b && a.wrapping_sub(b) < u32::MAX / 2;
+    let (mut copies, mut kept) = (0u64, 0u64);
     let (mut tile_bytes, mut tile_raw, mut tile_count) = (0u64, 0u64, 0u64);
     let mut last_change: Option<Instant> = None;
     let mut still_ms: Vec<f64> = vec![];
@@ -247,17 +258,19 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                         if !d.is_none() {
                             last_change = Some(Instant::now());
                         }
-                        // What a client would forget (simplified: tiles and frames in order).
+                        // What a client forgets: tiles older than this frame that it damaged.
                         let g = Grid::new(size.0, size.1);
-                        if canvas.len() == (size.0 * size.1 * 4) as usize {
-                            d.tiles(&g, |i| {
-                                let [x, y, w, h] = g.rect(i);
-                                for r in y..y + h {
-                                    let at = ((r * size.0 + x) * 4) as usize;
-                                    canvas[at..at + w as usize * 4].fill(0);
-                                }
-                            });
-                        }
+                        t_shown.resize(g.len(), None);
+                        t_damaged.resize(g.len(), None);
+                        let id = f.head.frame;
+                        d.tiles(&g, |i| {
+                            if t_damaged[i].is_none_or(|d| newer(id, d)) {
+                                t_damaged[i] = Some(id);
+                            }
+                            if t_shown[i].is_some_and(|t| newer(id, t)) {
+                                t_shown[i] = None;
+                            }
+                        });
                         f.data = rest.to_vec();
                     }
                     bytes += f.data.len() as u64;
@@ -470,7 +483,27 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                 }
             }
             Some(m) = tiles_rx.recv() => {
-                if let Msg::Tiles { raw_len, data, .. } = m {
+                if let Msg::TileCopy { frame, src, dst_y, keep } = &m {
+                    let g = Grid::new(size.0, size.1);
+                    canvas.resize((size.0 * size.1 * 4) as usize, 0);
+                    t_shown.resize(g.len(), None);
+                    t_damaged.resize(g.len(), None);
+                    glidecast_proto::scroll::copy_band(&mut canvas, size.0, *src, *dst_y);
+                    for i in g.within([src[0], *dst_y, src[2], src[3]]) {
+                        if !keep.contains(&(i as u32)) {
+                            t_shown[i] = None;
+                        }
+                    }
+                    for &i in keep {
+                        let i = i as usize;
+                        if t_damaged[i].is_none_or(|d| !newer(d, *frame)) {
+                            t_shown[i] = Some(*frame);
+                            kept += 1;
+                        }
+                    }
+                    copies += 1;
+                }
+                if let Msg::Tiles { frame, raw_len, data } = m {
                     if let Some(t) = last_change.take() {
                         still_ms.push(t.elapsed().as_secs_f64() * 1000.0);
                     }
@@ -484,8 +517,13 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                     }
                     let g = Grid::new(size.0, size.1);
                     canvas.resize((size.0 * size.1 * 4) as usize, 0);
+                    t_shown.resize(g.len(), None);
+                    t_damaged.resize(g.len(), None);
                     tiles::decode(&raw, &g, |i, px| {
                         tile_count += 1;
+                        if t_damaged[i].is_none_or(|d| !newer(d, frame)) {
+                            t_shown[i] = Some(frame);
+                        }
                         let [x, y, w, _] = g.rect(i);
                         for (r, row) in px.chunks(w as usize * 4).enumerate() {
                             let at = (((y as usize + r) * size.0 as usize) + x as usize) * 4;
@@ -567,7 +605,21 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
             still_ms.get(still_ms.len() / 2).map(|v| v.round()),
             still_ms.last().map(|v| v.round()),
         );
+        if copies > 0 {
+            println!("scroll: {copies} copies, {kept} tiles kept exact by them");
+        }
         if let Ok(path) = std::env::var("GLIDECAST_PROBE_TILES") {
+            // The tiles shown; black where none is.
+            let g = Grid::new(size.0, size.1);
+            for i in 0..g.len() {
+                if t_shown.get(i).copied().flatten().is_none() {
+                    let [x, y, w, h] = g.rect(i);
+                    for r in y..y + h {
+                        let at = ((r * size.0 + x) * 4) as usize;
+                        canvas[at..at + w as usize * 4].fill(0);
+                    }
+                }
+            }
             let mut ppm = format!("P6\n{} {}\n255\n", size.0, size.1).into_bytes();
             ppm.extend(
                 canvas

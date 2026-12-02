@@ -379,6 +379,10 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
     // turns them off, to compare).
     let lossless = features & wire::feature::LOSSLESS != 0
         && std::env::var_os("GLIDECAST_LOSSLESS").is_none_or(|v| v != "0");
+    // Scrolled content keeps its tiles (GLIDECAST_SCROLL=0 here: never).
+    let scroll = lossless
+        && features & wire::feature::SCROLL != 0
+        && std::env::var_os("GLIDECAST_SCROLL").is_none_or(|v| v != "0");
     // The capture side starts here: the output's size answers the Hello.
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     // The video thread's announcements (a new viewport's StreamStart) for the control stream.
@@ -390,7 +394,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
             .name("video".into())
             .spawn(move || {
                 video(
-                    conn, shared, config, ready_tx, rt, starts_tx, overview, lossless,
+                    conn, shared, config, ready_tx, rt, starts_tx, overview, lossless, scroll,
                 )
             })
             .unwrap()
@@ -417,6 +421,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
             0
         }
         | if lossless { wire::feature::LOSSLESS } else { 0 }
+        | if scroll { wire::feature::SCROLL } else { 0 }
         | if niri.is_some() {
             wire::feature::WINDOW_MANAGER
         } else {
@@ -719,6 +724,7 @@ fn video(
     starts: tokio::sync::mpsc::UnboundedSender<Msg>,
     overview_ok: bool,
     lossless: bool,
+    scroll: bool,
 ) {
     let warm = WARM
         .lock()
@@ -775,8 +781,15 @@ fn video(
     let _ = ready.send(Ok((w, h, cap.output_name.clone())));
     // Lossless tiles: still regions sent exactly (tiles.rs). The video under them then needs
     // no sharpening: no refinements.
-    let mut tiles =
-        lossless.then(|| Tiles::new(conn.clone(), rt.clone(), (w, h), shared.tile_bytes.clone()));
+    let mut tiles = lossless.then(|| {
+        Tiles::new(
+            conn.clone(),
+            rt.clone(),
+            (w, h),
+            shared.tile_bytes.clone(),
+            scroll,
+        )
+    });
     if tiles.is_some() {
         config.refine = 0;
     }
@@ -1042,9 +1055,15 @@ fn video(
             (false, Some(r)) => Damage::from_rects(r, (w, h)),
             (false, None) => Damage::All,
         };
-        if let Some(t) = &mut tiles {
-            t.damage(&damage);
-        }
+        // For the tiles, after the frame has gone (a scroll reads the capture): what it
+        // changed, and the frame's id.
+        let tiles_news = tiles.is_some().then(|| {
+            let rects = match (refining, frame.damage) {
+                (false, Some(r)) => r.to_vec(),
+                _ => Vec::new(),
+            };
+            (damage.clone(), rects, id)
+        });
         let t0 = now_us();
         let packets = match enc.encode(&frame) {
             Ok(p) => p,
@@ -1111,6 +1130,13 @@ fn video(
             if o.due_at().is_some_and(|t| t <= Instant::now()) {
                 o.send(&frame, &out, &shared, max);
             }
+        }
+        if let (Some(t), Some((damage, rects, frame_id))) = (&mut tiles, tiles_news) {
+            // A scroll: the client moves the exact pixels it has, and the tiles that makes
+            // exact stay valid.
+            let kept = t.scroll(&cap, &rects, frame_id);
+            t.damage(&damage);
+            t.keep(&kept);
         }
         // Tiles that went still elsewhere while this changed.
         if let (Some(t), Some(id)) = (&mut tiles, last_id)
