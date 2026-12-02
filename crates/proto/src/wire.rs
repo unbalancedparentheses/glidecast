@@ -110,33 +110,38 @@ pub mod datagram {
 /// `Msg::Welcome::features` (what the server will do of those).
 pub mod feature {
     /// Input as datagrams ([`super::datagram::INPUT`]) instead of on the input stream.
-    pub const INPUT_DATAGRAMS: u8 = 1;
+    pub const INPUT_DATAGRAMS: u16 = 1;
     /// The window manager through the server ([`super::Msg::NiriRequest`], the events on
     /// [`super::StreamKind::WindowManager`]), not over ssh. The server offers it only when
     /// it finds its compositor's niri socket.
-    pub const WINDOW_MANAGER: u8 = 2;
+    pub const WINDOW_MANAGER: u16 = 2;
     /// A second, small and slow video stream of the whole desktop ([`STREAM_OVERVIEW`]),
     /// while the main one shows only part of it.
-    pub const OVERVIEW: u8 = 4;
+    pub const OVERVIEW: u16 = 4;
     /// Lossless tiles over the video where the screen is still ([`crate::tiles`]): main
     /// stream frames carry their damage ([`super::DAMAGE`]), tiles come on
     /// [`super::StreamKind::Tiles`].
-    pub const LOSSLESS: u8 = 8;
+    pub const LOSSLESS: u16 = 8;
     /// The clipboard, both ways ([`super::StreamKind::Clipboard`]): the server offers it
     /// only if it can reach the desktop's clipboard (wlr-data-control).
-    pub const CLIPBOARD: u8 = 16;
+    pub const CLIPBOARD: u16 = 16;
     /// With LOSSLESS: content that scrolled keeps its exact pixels ([`super::Msg::TileCopy`]
     /// on the tiles stream, [`crate::scroll`]).
-    pub const SCROLL: u8 = 32;
+    pub const SCROLL: u16 = 32;
     /// With LOSSLESS and WINDOW_MANAGER: a picture cache per workspace. When niri switches
     /// the captured output's workspace, both sides put the tiles away under the workspace
     /// left and take out those of the one arrived at ([`super::Msg::TileStash`],
     /// [`crate::stash`]), and the server says which of them are still exact once niri's
     /// animation is over ([`super::Msg::TileSettle`]).
-    pub const STASH: u8 = 64;
+    pub const STASH: u16 = 64;
     /// The desktop's notifications to the client ([`super::StreamKind::Notifications`]):
     /// the server offers it only if it can watch the session bus for them.
-    pub const NOTIFY: u8 = 128;
+    pub const NOTIFY: u16 = 128;
+    /// With WINDOW_MANAGER: a sideways swipe drags niri's strip ([`super::Msg::StripDrag`]:
+    /// the server holds Mod and the middle button and moves the pointer, niri's own view
+    /// drag), and each main frame of the drag says how much of it its picture shows
+    /// ([`super::STRIP`]), so the client draws the rest of the way at once.
+    pub const STRIP: u16 = 256;
 }
 
 /// The main picture's stream: the client's viewport.
@@ -153,6 +158,34 @@ pub const REFINE: u8 = 2;
 /// The frame's data starts with its damage ([`crate::tiles::Damage`]): what changed on the
 /// desktop since the frame before (`feature::LOSSLESS`).
 pub const DAMAGE: u8 = 4;
+/// The frame's data (after its damage, if any) starts with how much of a strip drag its
+/// picture shows ([`StripTag`], `feature::STRIP`).
+pub const STRIP: u8 = 8;
+
+/// How much of a strip drag ([`Msg::StripDrag`]) a picture shows: the drag `gesture` and the
+/// `total` of its movement (desktop pixels) the compositor had when it drew the picture.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct StripTag {
+    pub gesture: u8,
+    pub total: f32,
+}
+
+impl StripTag {
+    pub const LEN: usize = 5;
+
+    pub fn write(&self, out: &mut Vec<u8>) {
+        out.push(self.gesture);
+        out.extend_from_slice(&self.total.to_bits().to_le_bytes());
+    }
+
+    /// The tag and the data after it.
+    pub fn read(d: &[u8]) -> Result<(StripTag, &[u8]), Error> {
+        let mut r = Reader(d);
+        let gesture = r.u8()?;
+        let total = f32::from_bits(r.u32()?);
+        Ok((StripTag { gesture, total }, r.0))
+    }
+}
 
 /// The header on every video datagram.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -184,6 +217,10 @@ impl Fragment {
 
     pub fn damage(&self) -> bool {
         self.flags & DAMAGE != 0
+    }
+
+    pub fn strip(&self) -> bool {
+        self.flags & STRIP != 0
     }
 
     pub fn write(&self, out: &mut Vec<u8>) {
@@ -505,7 +542,7 @@ pub enum Msg {
         codecs: u8,
         name: String,
         /// [`feature`] bits (a later addition: absent is 0).
-        features: u8,
+        features: u16,
         /// The client's display refresh rate, Hz (0: unknown; absent is 0). The server sends
         /// at most this many frames a second.
         refresh_hz: u16,
@@ -543,7 +580,7 @@ pub enum Msg {
         height: u32,
         name: String,
         /// The [`feature`] bits of the Hello the server will use (absent is 0).
-        features: u8,
+        features: u16,
         /// The desktop's Ethernet address, for waking it later (Wake-on-LAN); zeros: none
         /// (absent is zeros).
         mac: [u8; 6],
@@ -658,6 +695,16 @@ pub enum Msg {
         evdev: u32,
         down: bool,
     },
+    /// A sideways swipe dragging niri's strip (`feature::STRIP`): `total` desktop pixels so
+    /// far (positive: the picture moves right, showing what lies left), as niri's Mod +
+    /// middle-button drag would move it. A new `gesture` number starts a drag; `end` lets go
+    /// (niri then settles on a column). Each carries the whole total, so a lost one costs
+    /// nothing once the next arrives.
+    StripDrag {
+        gesture: u8,
+        end: bool,
+        total: f32,
+    },
 
     // Cursor, server to client.
     /// The cursor's look: `width` × `height` RGBA (premultiplied), the hotspot inside it.
@@ -708,6 +755,7 @@ impl Msg {
             Msg::Button { .. } => 65,
             Msg::Scroll { .. } => 66,
             Msg::Key { .. } => 67,
+            Msg::StripDrag { .. } => 68,
             Msg::CursorShape { .. } => 96,
             Msg::CursorPosition { .. } => 97,
             Msg::NiriEvent(_) => 98,
@@ -730,8 +778,10 @@ impl Msg {
                 put16(&mut w, *version);
                 w.push(*codecs);
                 put_str(&mut w, name);
-                w.push(*features);
+                w.push(*features as u8);
                 put16(&mut w, *refresh_hz);
+                // The features' second byte, appended (absent: 0).
+                w.push((*features >> 8) as u8);
             }
             Msg::Ping { client_us } => put64(&mut w, *client_us),
             Msg::KeyframeRequest { loss, stream } => {
@@ -762,8 +812,9 @@ impl Msg {
                 put32(&mut w, *width);
                 put32(&mut w, *height);
                 put_str(&mut w, name);
-                w.push(*features);
+                w.push(*features as u8);
                 w.extend_from_slice(mac);
+                w.push((*features >> 8) as u8);
             }
             Msg::Pong {
                 client_us,
@@ -907,6 +958,15 @@ impl Msg {
                 put32(&mut w, *evdev);
                 w.push(*down as u8);
             }
+            Msg::StripDrag {
+                gesture,
+                end,
+                total,
+            } => {
+                w.push(*gesture);
+                w.push(*end as u8);
+                put32(&mut w, total.to_bits());
+            }
             Msg::CursorShape {
                 serial,
                 hot_x,
@@ -947,13 +1007,18 @@ impl Msg {
     pub fn decode(b: &[u8]) -> Result<Msg, Error> {
         let mut r = Reader(b);
         Ok(match r.u8()? {
-            1 => Msg::Hello {
-                version: r.u16()?,
-                codecs: r.u8()?,
-                name: r.str()?,
-                features: r.u8().unwrap_or(0),
-                refresh_hz: r.u16().unwrap_or(0),
-            },
+            1 => {
+                let (version, codecs, name) = (r.u16()?, r.u8()?, r.str()?);
+                let low = u16::from(r.u8().unwrap_or(0));
+                let refresh_hz = r.u16().unwrap_or(0);
+                Msg::Hello {
+                    version,
+                    codecs,
+                    name,
+                    features: low | u16::from(r.u8().unwrap_or(0)) << 8,
+                    refresh_hz,
+                }
+            }
             2 => Msg::Ping {
                 client_us: r.u64()?,
             },
@@ -971,14 +1036,20 @@ impl Msg {
                 latency_us: r.u32()?,
                 decode_us: r.u32()?,
             }),
-            32 => Msg::Welcome {
-                version: r.u16()?,
-                width: r.u32()?,
-                height: r.u32()?,
-                name: r.str()?,
-                features: r.u8().unwrap_or(0),
-                mac: r.0.get(..6).map_or([0; 6], |m| m.try_into().unwrap()),
-            },
+            32 => {
+                let (version, width, height, name) = (r.u16()?, r.u32()?, r.u32()?, r.str()?);
+                let low = u16::from(r.u8().unwrap_or(0));
+                let mac = r.0.get(..6).map_or([0; 6], |m| m.try_into().unwrap());
+                let high = u16::from(r.0.get(6).copied().unwrap_or(0));
+                Msg::Welcome {
+                    version,
+                    width,
+                    height,
+                    name,
+                    features: low | high << 8,
+                    mac,
+                }
+            }
             33 => Msg::Pong {
                 client_us: r.u64()?,
                 server_us: r.u64()?,
@@ -1077,6 +1148,11 @@ impl Msg {
                 keysym: r.u32()?,
                 evdev: r.u32()?,
                 down: r.u8()? != 0,
+            },
+            68 => Msg::StripDrag {
+                gesture: r.u8()?,
+                end: r.u8()? != 0,
+                total: f32::from_bits(r.u32()?),
             },
             96 => {
                 let serial = r.u32()?;
@@ -1360,6 +1436,13 @@ mod tests {
             features: feature::INPUT_DATAGRAMS,
             refresh_hz: 120,
         });
+        roundtrip(Msg::Hello {
+            version: VERSION,
+            codecs: codec::HEVC,
+            name: "mac".into(),
+            features: feature::STRIP | feature::NOTIFY | feature::WINDOW_MANAGER,
+            refresh_hz: 120,
+        });
         roundtrip(Msg::Ping { client_us: 1 << 40 });
         roundtrip(Msg::KeyframeRequest {
             loss: true,
@@ -1380,7 +1463,7 @@ mod tests {
             width: 5120,
             height: 1440,
             name: "DP-1".into(),
-            features: 0,
+            features: feature::STRIP,
             mac: [2, 0, 0, 0xab, 0xcd, 0xef],
         });
         roundtrip(Msg::Pong {
@@ -1428,6 +1511,11 @@ mod tests {
             keysym: 0x61,
             evdev: 30,
             down: false,
+        });
+        roundtrip(Msg::StripDrag {
+            gesture: 3,
+            end: true,
+            total: -1234.5,
         });
         roundtrip(Msg::CursorShape {
             serial: 7,

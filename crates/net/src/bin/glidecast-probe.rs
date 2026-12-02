@@ -143,6 +143,11 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                 wire::feature::NOTIFY
             } else {
                 0
+            }
+            | if std::env::var_os("GLIDECAST_PROBE_STRIP").is_some() {
+                wire::feature::STRIP
+            } else {
+                0
             },
         refresh_hz: 0,
     };
@@ -346,6 +351,32 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                     if let Some(text) = typing.take() {
                         let dg = datagrams.then_some((&conn, &inputs));
                         type_text(&mut input, dg, size, &text).await?;
+                    }
+                    // GLIDECAST_PROBE_STRIP=100,200,300: a strip drag (feature::STRIP) to
+                    // those totals, GLIDECAST_PROBE_STRIP_MS (500) apart, then let go.
+                    if let Ok(steps) = std::env::var("GLIDECAST_PROBE_STRIP") {
+                        let gap = std::env::var("GLIDECAST_PROBE_STRIP_MS")
+                            .ok()
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(500);
+                        let totals: Vec<f32> =
+                            steps.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+                        for (i, &total) in totals.iter().enumerate() {
+                            let m = Msg::StripDrag {
+                                gesture: 1,
+                                end: i + 1 == totals.len(),
+                                total,
+                            };
+                            if datagrams {
+                                send_datagrams(&conn, &inputs, &[m]);
+                            } else {
+                                net::write_msg(&mut input, &m)
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                            }
+                            eprintln!("probe: strip {total}");
+                            tokio::time::sleep(Duration::from_millis(gap)).await;
+                        }
                     }
                     // GLIDECAST_PROBE_KEYSEQ=ffeb+,76+,76-,ffeb-: keys pressed (+) and let go
                     // (-) in that order, 50 ms apart (chords: Super+V).

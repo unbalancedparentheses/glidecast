@@ -5,7 +5,7 @@
 //! frames into pictures and leaves only the newest in a slot for the window, which draws it
 //! as soon as it is told: no queue between decode and the screen.
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -38,6 +38,8 @@ pub struct Shown {
     /// Its stream and frame id: which region of the desktop it shows ([`Regions`]).
     pub stream: u16,
     pub frame: u32,
+    /// How much of a strip drag it shows (feature::STRIP), if it was drawn during one.
+    pub strip: Option<wire::StripTag>,
 }
 
 /// What each stream's frames show, as the server announced (StreamStart): from which frame
@@ -63,6 +65,8 @@ pub struct Sender {
     last: Mutex<(f32, f32, u8)>,
     /// The desktop's size (width << 16 | height), updated on a reconnect.
     size: Arc<AtomicU32>,
+    /// The server drags niri's strip (feature::STRIP), as of the last Welcome.
+    strip: Arc<AtomicBool>,
 }
 
 impl Sender {
@@ -119,6 +123,20 @@ impl Sender {
     /// A request to niri (JSON), through the server.
     pub fn niri(&self, json: String) {
         let _ = self.tx.send(Msg::NiriRequest(json));
+    }
+
+    /// Whether sideways swipes can drag niri's strip ([`Sender::strip_drag`]).
+    pub fn strip(&self) -> bool {
+        self.strip.load(Ordering::Relaxed)
+    }
+
+    /// Drag niri's strip: `total` desktop pixels so far in drag `gesture`; `end` lets go.
+    pub fn strip_drag(&self, gesture: u8, end: bool, total: f64) {
+        self.send(Msg::StripDrag {
+            gesture,
+            end,
+            total: total as f32,
+        });
     }
 
     pub fn key(&self, keysym: u32, down: bool) {
@@ -191,6 +209,7 @@ pub fn connect(
     let stats = Arc::new(Stats::new("video"));
     let clock = Arc::new(Mutex::new(ClockSync::default()));
     let size = Arc::new(AtomicU32::new(0));
+    let strip = Arc::new(AtomicBool::new(false));
     let regions: Regions = Arc::default();
     let lossless: crate::tiles::Shared = Arc::default();
     // Typing prediction unless GLIDECAST_PREDICT=0.
@@ -208,6 +227,7 @@ pub fn connect(
         stats: stats.clone(),
         clock: clock.clone(),
         size: size.clone(),
+        strip: strip.clone(),
         regions: regions.clone(),
         welcomed: Default::default(),
         reconnecting: Default::default(),
@@ -253,6 +273,7 @@ pub fn connect(
         dry,
         last: Mutex::new((-1.0, -1.0, 0)),
         size,
+        strip,
     });
     Ok(Connection {
         sender,
@@ -284,6 +305,7 @@ struct Net {
     stats: Arc<Mutex<Stats>>,
     clock: Arc<Mutex<ClockSync>>,
     size: Arc<AtomicU32>,
+    strip: Arc<AtomicBool>,
     regions: Regions,
     lossless: crate::tiles::Shared,
     predict: crate::predict::Shared,
@@ -487,7 +509,8 @@ impl Net {
             | feature::OVERVIEW
             | feature::LOSSLESS
             | feature::SCROLL
-            | feature::STASH;
+            | feature::STASH
+            | feature::STRIP;
         if std::env::var_os("GLIDECAST_OVERVIEW").is_some_and(|v| v == "0") {
             features &= !feature::OVERVIEW;
         }
@@ -518,7 +541,12 @@ impl Net {
             features &= !feature::INPUT_DATAGRAMS;
         }
         if std::env::var_os("GLIDECAST_NIRI_SSH").is_some() {
-            features &= !feature::WINDOW_MANAGER;
+            features &= !(feature::WINDOW_MANAGER | feature::STRIP);
+        }
+        // Sideways swipes drag niri's strip unless GLIDECAST_STRIP=0 (then: a column per
+        // swipe, through Mod + a sideways wheel click).
+        if std::env::var_os("GLIDECAST_STRIP").is_some_and(|v| v == "0") {
+            features &= !feature::STRIP;
         }
         let hello = Msg::Hello {
             version: wire::VERSION,
@@ -553,6 +581,8 @@ impl Net {
                     *self.lossless.lock().unwrap() = (f & features & feature::LOSSLESS != 0)
                         .then(|| crate::tiles::Lossless::new(w, h));
                     wm = f & features & feature::WINDOW_MANAGER != 0;
+                    self.strip
+                        .store(f & features & feature::STRIP != 0, Ordering::Relaxed);
                 }
                 Some(Msg::StreamStart {
                     codec: c,
@@ -1049,6 +1079,20 @@ fn decode_loop(
                 }
             }
         }
+        // Then, during a strip drag, how much of it the picture shows.
+        let mut strip = None;
+        if f.head.strip() {
+            match wire::StripTag::read(data) {
+                Ok((t, rest)) => {
+                    strip = Some(t);
+                    data = rest;
+                }
+                Err(e) => {
+                    eprintln!("glidecast: frame {}: {}", f.head.frame, e.0);
+                    continue;
+                }
+            }
+        }
         if let Some(r) = &mut record {
             use std::io::Write;
             let _ = r.write_all(&(data.len() as u32).to_le_bytes());
@@ -1072,6 +1116,7 @@ fn decode_loop(
                     decoded_us: now_us(),
                     stream: f.head.stream,
                     frame: f.head.frame,
+                    strip,
                 };
                 let old = slot.lock().unwrap().replace(shown);
                 if main {

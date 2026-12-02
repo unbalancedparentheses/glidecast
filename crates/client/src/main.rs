@@ -33,6 +33,7 @@ mod notify;
 mod predict;
 mod render;
 mod stats;
+mod strip;
 mod tiles;
 mod video;
 #[cfg(target_os = "macos")]

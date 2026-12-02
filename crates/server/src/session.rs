@@ -326,6 +326,10 @@ struct Shared {
     workspace: Arc<AtomicU64>,
     /// Ends the capture thread's wait at once (a workspace switch, a new viewport).
     bell: std::sync::OnceLock<crate::capture::Bell>,
+    /// Strip drags (feature::STRIP): agreed, and when each movement went to niri (the
+    /// input thread writes, the video thread tags frames with what they show).
+    strip_on: AtomicBool,
+    strip: Arc<Mutex<glidecast_proto::strip::Log>>,
 }
 
 impl Shared {
@@ -513,12 +517,20 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
     } else {
         None
     };
+    // Sideways swipes drag niri's strip, if the client does them and niri is there to drag
+    // (GLIDECAST_STRIP=0 here: never).
+    let strip = niri.is_some()
+        && !config.view_only
+        && features & wire::feature::STRIP != 0
+        && std::env::var_os("GLIDECAST_STRIP").is_none_or(|v| v != "0");
+    shared.strip_on.store(strip, Ordering::Relaxed);
     let features = features & (wire::feature::INPUT_DATAGRAMS | wire::feature::OVERVIEW)
         | if notes.is_some() {
             wire::feature::NOTIFY
         } else {
             0
         }
+        | if strip { wire::feature::STRIP } else { 0 }
         | if clip.is_some() {
             wire::feature::CLIPBOARD
         } else {
@@ -569,6 +581,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         if !config.view_only {
             let keymap = config.keymap.clone();
             let heard = shared.heard_us.clone();
+            let strip_log = strip.then(|| shared.strip.clone());
             // xkb's state isn't Send: everything input is made on its own thread.
             thread::spawn(move || {
                 let inj = Keymap::new(&keymap.0, &keymap.1).and_then(|km| {
@@ -576,7 +589,10 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                     Injector::new(&output, (width, height), km, real)
                 });
                 match inj {
-                    Ok(inj) => inj.run(rx, heard),
+                    Ok(mut inj) => {
+                        inj.strip = strip_log;
+                        inj.run(rx, heard)
+                    }
                     Err(e) => eprintln!("glidecast-server: input: {e}"),
                 }
             });
@@ -927,6 +943,9 @@ fn video(
     };
     let _ = shared.bell.set(cap.bell());
     let _ = ready.send(Ok((w, h, cap.output_name.clone())));
+    // One refresh of the output: a picture presented at P was drawn about this long before.
+    let frame_us = 1_000_000 / u64::from(cap.refresh_hz().unwrap_or(60).max(1));
+    let verbose = std::env::var_os("GLIDECAST_VERBOSE").is_some();
     // Lossless tiles: still regions sent exactly (tiles.rs). The video under them then needs
     // no sharpening: no refinements.
     let mut tiles = lossless.then(|| {
@@ -1275,16 +1294,39 @@ fn video(
             None => {}
         }
         let mut damage = Some(damage);
+        // How much of a strip drag the picture shows (feature::STRIP).
+        let mut strip_tag = shared
+            .strip_on
+            .load(Ordering::Relaxed)
+            .then(|| shared.strip.lock().unwrap().shown(frame.capture_us, frame_us))
+            .flatten();
+        if verbose && let Some(t) = strip_tag {
+            let newest = shared.strip.lock().unwrap().newest();
+            let now = now_us();
+            eprintln!(
+                "glidecast-server: strip: frame {id} presented {} ms ago shows {:.0} of drag {}; sent {:?} (ms ago, total)",
+                (now.saturating_sub(frame.capture_us)) as f64 / 1000.0,
+                t.total,
+                t.gesture,
+                newest.map(|(at, total)| ((now.saturating_sub(at)) as f64 / 1000.0, total))
+            );
+        }
         for mut p in packets {
             let mut flags = if p.keyframe { KEYFRAME } else { 0 };
             if refining {
                 flags |= REFINE;
             }
             // The damage before the coded picture, on the first packet (there is one).
-            if tiles.is_some() {
-                flags |= DAMAGE;
-                let mut data = Vec::with_capacity(p.data.len() + 16);
-                damage.take().unwrap_or_else(Damage::none).write(&mut data);
+            if tiles.is_some() || strip_tag.is_some() {
+                let mut data = Vec::with_capacity(p.data.len() + 32);
+                if tiles.is_some() {
+                    flags |= DAMAGE;
+                    damage.take().unwrap_or_else(Damage::none).write(&mut data);
+                }
+                if let Some(t) = strip_tag.take() {
+                    flags |= wire::STRIP;
+                    t.write(&mut data);
+                }
                 data.extend_from_slice(&p.data);
                 p.data = data;
             }

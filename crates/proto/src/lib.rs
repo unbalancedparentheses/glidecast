@@ -4,6 +4,7 @@
 
 pub mod scroll;
 pub mod stash;
+pub mod strip;
 pub mod tiles;
 pub mod viewport;
 pub mod wire;

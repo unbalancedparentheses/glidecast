@@ -104,7 +104,7 @@ Open UDP 7420 on the tunnel's interface only.
 |---|---|
 | pinch | zoom around the pointer |
 | two-finger scroll | scrolls the window under the pointer, zoomed or not; zoomed, ⌥ + scroll pans |
-| sideways swipe, fitted | moves along niri's strip, a column at a time (niri: bind `Mod+WheelScrollLeft/Right` to `focus-column-left/right`) |
+| sideways swipe, fitted | drags niri's strip under the fingers (as niri's Mod + middle-button drag), drawn at once and settling on a column; with a server that can't, a column at a time (niri: bind `Mod+WheelScrollLeft/Right` to `focus-column-left/right`) |
 | two-finger double tap | zoom onto the window under the pointer; again, back to the whole desktop |
 | ⌃⌥ 0 · 1 · = · - | fit · one desktop pixel per point · zoom in · zoom out |
 | ⌃⌥ F · B · S · Q | follow niri's focus · the bar · stats · quit |
@@ -161,8 +161,8 @@ On a metered network (a phone's hotspot, Low Data Mode) the Mac caps the video a
 (`GLIDECAST_MAX_KBPS` sets a cap, `GLIDECAST_DATA_SAVER=0` turns it off).
 
 A workspace come back to shows at once from a picture cache (each side keeps the last exact
-picture of the workspaces left). Next, in order: smooth strip scrolling
-from that cache, loss recovery without keyframes, adapters for sway and Hyprland, and
+picture of the workspaces left), and a sideways swipe drags niri's strip, drawn under the
+fingers at once. Next, in order: loss recovery without keyframes, adapters for sway and Hyprland, and
 single windows as their own streams once niri can capture them. See [ROADMAP.md](ROADMAP.md).
 
 ## Numbers

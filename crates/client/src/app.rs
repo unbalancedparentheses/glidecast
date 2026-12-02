@@ -26,7 +26,9 @@ use glidecast_proto::wire::ClockSync;
 use glidecast_proto::{Point, Rect, Size, View, Viewport, viewport::ease_out};
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize};
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{
+    ElementState, KeyEvent, MouseButton, MouseScrollDelta, TouchPhase, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
@@ -285,8 +287,13 @@ pub struct App {
     mods: ModifiersState,
     /// Scrolling not yet sent as whole wheel clicks.
     wheel: (f64, f64),
-    /// A sideways swipe, fitted, not yet a whole column of niri's strip.
+    /// A sideways swipe, fitted, not yet a whole column of niri's strip (without
+    /// feature::STRIP).
     strip: f64,
+    /// A sideways swipe, fitted, dragging niri's strip (feature::STRIP), drawn at once.
+    drag: crate::strip::Strip,
+    /// `--bench` key f0000004: such swipes, made and timed.
+    drag_bench: crate::strip::Bench,
     title: String,
     /// The viewport last sent to the server (region, pixels), and when.
     sent_view: Option<([u32; 4], u32, u32)>,
@@ -337,6 +344,8 @@ impl App {
             animation: None,
             shown: None,
             zoom_after_click: None,
+            drag: Default::default(),
+            drag_bench: Default::default(),
             cursor: Point::default(),
             verbose: std::env::var_os("GLIDECAST_VERBOSE").is_some(),
             buttons: 0,
@@ -594,7 +603,13 @@ impl App {
         self.send_pointer(at.x, at.y, self.buttons);
     }
 
-    fn scroll(&mut self, delta: MouseScrollDelta) {
+    fn scroll(&mut self, delta: MouseScrollDelta, phase: TouchPhase) {
+        // A strip drag takes every scroll until it is let go (fingers, then momentum, done).
+        if self.drag.dragging()
+            && let MouseScrollDelta::PixelDelta(p) = delta
+        {
+            return self.strip_drag(p.x / self.scale_factor(), phase);
+        }
         // The pointer is over the window (that's where wheel events go), wherever winit last
         // saw it: after a CursorLeft with no move since (the window came back to the front
         // under a still pointer), the wheel went to the desktop's corner, not to the window
@@ -645,6 +660,10 @@ impl App {
         // Mod+WheelScrollLeft/Right to focus-column-left/right). Up and down still scroll the
         // window under the pointer.
         if !zoomed && precise && dx.abs() > dy.abs() {
+            let Remote::Video { sender, .. } = &self.remote;
+            if sender.strip() {
+                return self.strip_drag(dx, phase);
+            }
             self.strip += dx;
             let at = self.vp.to_desk(self.cursor);
             let held = self.mods.super_key();
@@ -690,6 +709,20 @@ impl App {
             self.click(if left { 32 } else { 64 }, at); // 6 (left) and 7 (right)
             self.wheel.0 -= if left { 1.0 } else { -1.0 };
         }
+    }
+
+    /// A sideways swipe of `dx` points, fitted: niri's strip dragged by as much, the picture
+    /// shifted at once by what niri doesn't show yet (strip.rs).
+    fn strip_drag(&mut self, dx: f64, phase: TouchPhase) {
+        let k = self.vp.desk.w / self.vp.picture().w;
+        if let Some((g, end, total)) = self.drag.scroll(dx * k, phase, Instant::now()) {
+            let Remote::Video { sender, .. } = &self.remote;
+            sender.strip_drag(g, end, total);
+            if self.verbose {
+                eprintln!("glidecast: scroll: strip drag {g}: {total:.0} desktop pixels");
+            }
+        }
+        self.redraw();
     }
 
     fn double_tap(&mut self) {
@@ -858,6 +891,10 @@ impl App {
 
     /// Let go of everything held, so leaving the window doesn't leave Super stuck down there.
     fn release_all(&mut self) {
+        if let Some((g, end, total)) = self.drag.end(Instant::now()) {
+            let Remote::Video { sender, .. } = &self.remote;
+            sender.strip_drag(g, end, total);
+        }
         for (_, sym) in std::mem::take(&mut self.keys_down) {
             self.send_key(sym, false);
         }
@@ -905,6 +942,7 @@ impl App {
                     let at = video::region_of(regions, sh.stream, sh.frame).unwrap_or(whole);
                     renderer.picture(&sh.picture, at);
                     fresh = true;
+                    self.drag.picture(sh.strip);
                     captured = sh.capture_us;
                     parts = Some((sh.server_us, sh.arrived_us, sh.decoded_us));
                     self.last_main = Some((sh.picture, at));
@@ -953,8 +991,15 @@ impl App {
         let p = self.vp.picture();
         // Desktop pixels per device pixel: above 1, average a grid of samples over them.
         let per = 1.0 / (self.vp.at.scale * s);
+        // During a strip drag, shifted by what niri doesn't show yet.
+        let shift = self.drag.offset() * p.w / self.vp.desk.w;
         let desk = Draw {
-            rect: ndc(p.x * s, p.y * s, (p.x + p.w) * s, (p.y + p.h) * s),
+            rect: ndc(
+                (p.x + shift) * s,
+                p.y * s,
+                (p.x + p.w + shift) * s,
+                (p.y + p.h) * s,
+            ),
             step: [(per / self.vp.desk.w) as f32, (per / self.vp.desk.h) as f32],
             taps: per.ceil().clamp(1.0, 6.0) as i32,
             nearest: per <= 0.5,
@@ -1035,6 +1080,8 @@ impl App {
             });
         self.draw_guesses(s, wf, hf);
         let glass = self.renderer.as_mut().unwrap().render(desk, bar, overlay);
+        self.drag_bench
+            .drawn(Instant::now(), &self.drag, self.renderer.as_ref().unwrap());
 
         if fresh {
             self.active();
@@ -1115,10 +1162,26 @@ impl App {
     /// `--bench`: the next key, when it is time; false when done.
     fn bench_step(&mut self) -> bool {
         let backend = "video";
+        let now = Instant::now();
+        // A sideways swipe going on (f0000004): its next scroll; when it has settled, the
+        // pause before the next key.
+        if self.drag_bench.going() {
+            if let Some((dx, phase)) = self.drag_bench.step(now) {
+                self.strip_drag(dx, phase);
+            }
+            if self.bench.as_ref().is_some_and(|b| now > b.next + Duration::from_secs(4)) {
+                self.drag_bench.give_up();
+            }
+            if !self.drag_bench.going()
+                && let Some(b) = &mut self.bench
+            {
+                b.next = now + Duration::from_millis(700);
+            }
+            return true;
+        }
         let Some(b) = &mut self.bench else {
             return true;
         };
-        let now = Instant::now();
         if let Some(t) = b.sent
             && now - t > Duration::from_secs(2)
         {
@@ -1135,11 +1198,22 @@ impl App {
             b.predicted = (p.confirmed, p.wrong);
             drop(p);
             b.report(backend);
+            self.drag_bench.report();
             return false;
         }
         b.left -= 1;
         let sym = b.keys[b.turn % b.keys.len()];
         b.turn += 1;
+        // f0000004: a sideways swipe, fitted, dragging niri's strip, timed by itself.
+        if sym == 0xF000_0004 {
+            b.next = now;
+            if let Some(w) = &self.window {
+                let size = w.inner_size().to_logical::<f64>(w.scale_factor());
+                self.cursor = Point::new(size.width / 2.0, size.height / 3.0);
+            }
+            self.drag_bench.start(now);
+            return true;
+        }
         b.sent = Some(now);
         // f1xxxxxx: ⌘ held around keysym xxxxxx, through the keys file's shortcuts as typing
         // it would go (scripts/test-paste.sh).
@@ -1172,9 +1246,13 @@ impl App {
                 0xF000_0002 => (0.0, -12.0),
                 _ => (STRIP_STEP + 1.0, 0.0),
             };
-            self.scroll(winit::event::MouseScrollDelta::PixelDelta(
-                winit::dpi::PhysicalPosition::new(dx * s, dy * s),
-            ));
+            self.scroll(
+                winit::event::MouseScrollDelta::PixelDelta(winit::dpi::PhysicalPosition::new(
+                    dx * s,
+                    dy * s,
+                )),
+                TouchPhase::Moved,
+            );
             return true;
         }
         self.send_key(sym, true);
@@ -1375,7 +1453,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 self.pointer();
             }
-            WindowEvent::MouseWheel { delta, .. } => self.scroll(delta),
+            WindowEvent::MouseWheel { delta, phase, .. } => self.scroll(delta, phase),
             WindowEvent::PinchGesture { delta, .. } => {
                 self.zoom(self.vp.at.scale * (1.0 + delta), self.cursor, false);
             }
@@ -1386,6 +1464,16 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let view_due = self.send_viewport();
+        // A strip drag let go when the fingers and their momentum are done.
+        let shifted = self.drag.offset();
+        let (send, drag_due) = self.drag.tick(Instant::now());
+        if let Some((g, end, total)) = send {
+            let Remote::Video { sender, .. } = &self.remote;
+            sender.strip_drag(g, end, total);
+        }
+        if self.drag.offset() != shifted {
+            self.redraw();
+        }
         // Typing prediction: guesses whose echo never came are erased, picture or not.
         let guess_due = {
             let Remote::Video { predict, .. } = &self.remote;
@@ -1417,7 +1505,9 @@ impl ApplicationHandler<UserEvent> for App {
                     return event_loop.exit();
                 }
             }
-            let at = Instant::now() + Duration::from_millis(20);
+            // A swipe goes at about the display's pace.
+            let every = if self.drag_bench.going() { 4 } else { 20 };
+            let at = Instant::now() + Duration::from_millis(every);
             return event_loop.set_control_flow(ControlFlow::WaitUntil(at));
         }
         match self.zoom_after_click {
@@ -1442,8 +1532,8 @@ impl ApplicationHandler<UserEvent> for App {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(at));
             }
         }
-        // A viewport change still to send, or guesses to expire: come back for them.
-        if let Some(due) = view_due.into_iter().chain(guess_due).min()
+        // A viewport change still to send, guesses to expire, a drag to let go: come back.
+        if let Some(due) = view_due.into_iter().chain(guess_due).chain(drag_due).min()
             && !matches!(event_loop.control_flow(), ControlFlow::WaitUntil(t) if t < due)
         {
             event_loop.set_control_flow(ControlFlow::WaitUntil(due));

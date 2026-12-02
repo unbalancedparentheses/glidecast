@@ -178,8 +178,21 @@ arrives; away from home, this is what makes it feel local.
       copy of them first), and a measurement over a long path.
 - [ ] Scrolling: move the picture already there at once; fill in the revealed lines as they
       arrive.
-- [ ] niri's actions (focus a column, switch workspace, move a window): played locally from
-      the cache and niri's geometry, the real frames replacing them.
+- [x] Dragging niri's strip: a sideways swipe, fitted, drags niri's view as its Mod +
+      middle-button drag does (the server holds Mod and the button and moves the pointer), and
+      every frame of the drag says how much of it its picture shows; the client draws the
+      picture shifted by the rest, so it follows the fingers at once and niri's frames take
+      over (docs/protocol.md, Strip drags). Nested niri, 600 points in 400 ms: the picture
+      moves here 8 ms after the swipe starts at any round trip, niri's own picture 75 / 101 /
+      159 ms at +0 / 30 / 100 ms. niri moves exactly by what is sent (scripts/test-strip.sh);
+      whether each frame's tag is exact depends on the compositor's presentation times, off by
+      30–100 px in the nested niri (not vblank times there), not measured on a real output.
+      Not yet: what the drag reveals is black until niri's picture comes (the picture cache
+      has nothing of the columns off screen), and the live desktop (Mod comes from the uinput
+      keyboard; never tried there).
+- [ ] niri's other actions (focus a column, switch workspace, move a window): played locally
+      from the cache and niri's geometry, the real frames replacing them. niri 26.04's IPC
+      gives no tile positions for tiled windows (newer niri does, for those in view).
 
 ## Phase 8: window-manager native
 
@@ -224,7 +237,7 @@ arrives; away from home, this is what makes it feel local.
       is the installer's (the README's `codesign` with a certificate of your own). Not tried
       on the user's screen by an agent (it would take the focus): by hand.
 - [ ] Launch at login from the app itself (SMAppService), not only from the installer.
-- [x] The desktop's notifications on the Mac (feature bit 128): the server watches the
+- [x] The desktop's notifications on the Mac (feature bit 256): the server watches the
       session bus (BecomeMonitor, beside the desktop's own daemon) for Notify calls, skips
       its own, coalesces bursts (3 at once, then one every 3 s, the newest saying "+N
       more"), keeps those of a reconnect's gap, and names the niri window of the sender (its

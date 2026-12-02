@@ -10,8 +10,8 @@
 use std::collections::HashMap;
 use std::io::Write as _;
 use std::os::fd::AsFd;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
@@ -171,9 +171,21 @@ pub struct Injector {
     start: Instant,
     /// GLIDECAST_VERBOSE: every button, wheel and modifier injected is logged.
     verbose: bool,
-    /// Where the pointer was put last (desktop pixels), for the log.
+    /// Where the pointer was put last (desktop pixels): for the log, and where it goes back
+    /// to after a strip drag.
     at: (u32, u32),
+    /// A strip drag going on (feature::STRIP): its gesture, the total moved, and whether we
+    /// pressed Super for it (else the client holds it).
+    drag: Option<(u8, f32, bool)>,
+    /// The last drag let go: its repeats start nothing.
+    dragged: Option<u8>,
+    /// When each drag movement went to the compositor, for the video thread to tag frames.
+    pub strip: Option<Arc<Mutex<glidecast_proto::strip::Log>>>,
 }
+
+/// Super (niri's Mod), left and right.
+const SUPER_L: u32 = 0xffeb;
+const SUPER_R: u32 = 0xffec;
 
 impl Injector {
     /// `real`: the output is a physical one, so its compositor reads the real input devices
@@ -262,6 +274,9 @@ impl Injector {
             start: Instant::now(),
             verbose: std::env::var_os("GLIDECAST_VERBOSE").is_some(),
             at: (0, 0),
+            drag: None,
+            dragged: None,
+            strip: None,
         })
     }
 
@@ -415,7 +430,79 @@ impl Injector {
                 evdev,
                 down,
             } => self.key(keysym, evdev, down),
+            Msg::StripDrag {
+                gesture,
+                end,
+                total,
+            } => self.strip_drag(gesture, end, total),
             _ => {}
+        }
+    }
+
+    /// niri's view dragged as its Mod + middle-button drag does (the pointer moved by as
+    /// much, relatively: niri wraps it around the output while dragging, so a drag goes
+    /// on past its edges). Let go, niri settles on a column, and the pointer goes back.
+    fn strip_drag(&mut self, gesture: u8, end: bool, total: f32) {
+        if self.drag.is_some_and(|d| d.0 != gesture) {
+            self.strip_end();
+        }
+        if self.drag.is_none() {
+            if self.dragged == Some(gesture) {
+                return;
+            }
+            let held = self.down.contains_key(&SUPER_L) || self.down.contains_key(&SUPER_R);
+            if !held {
+                self.key(SUPER_L, 0, true);
+            }
+            // From the middle of the output: niri tells a sideways drag from a vertical one
+            // (a workspace switch) by where the pointer went, and at an edge it can't go.
+            let (w, h) = self.size;
+            let t = self.time();
+            self.pointer.motion_absolute(t, w / 2, h / 2, w, h);
+            self.pointer.frame();
+            self.pointer
+                .button(t, BTN_MIDDLE, wl_pointer::ButtonState::Pressed);
+            self.pointer.frame();
+            self.buttons.push(BTN_MIDDLE);
+            self.drag = Some((gesture, 0.0, !held));
+            if let Some(l) = &self.strip {
+                l.lock().unwrap().begin(crate::clock::now_us(), gesture);
+            }
+        }
+        let d = self.drag.as_mut().unwrap();
+        let delta = total - d.1;
+        if delta != 0.0 && delta.is_finite() {
+            d.1 = total;
+            self.pointer.motion(self.time(), delta.into(), 0.0);
+            self.pointer.frame();
+            if let Some(l) = &self.strip {
+                l.lock().unwrap().moved(crate::clock::now_us(), total);
+            }
+        }
+        if end {
+            self.strip_end();
+        }
+    }
+
+    /// Let go of the strip drag: the button, Super if we pressed it, the pointer back.
+    fn strip_end(&mut self) {
+        let Some((gesture, _, pressed)) = self.drag.take() else {
+            return;
+        };
+        let t = self.time();
+        self.pointer
+            .button(t, BTN_MIDDLE, wl_pointer::ButtonState::Released);
+        self.pointer.frame();
+        self.buttons.retain(|&b| b != BTN_MIDDLE);
+        if pressed {
+            self.key(SUPER_L, 0, false);
+        }
+        let (w, h) = self.size;
+        self.pointer.motion_absolute(t, self.at.0, self.at.1, w, h);
+        self.pointer.frame();
+        self.dragged = Some(gesture);
+        if let Some(l) = &self.strip {
+            l.lock().unwrap().end(crate::clock::now_us());
         }
     }
 
@@ -426,6 +513,7 @@ impl Injector {
 
     /// Let go of everything still held (the client went away mid-press).
     pub fn release_all(&mut self) {
+        self.strip_end();
         for sym in self.down.keys().copied().collect::<Vec<_>>() {
             self.key(sym, 0, false);
         }
@@ -482,6 +570,9 @@ impl Injector {
         let _ = crate::wl::flush(&self.conn, Duration::from_secs(1));
     }
 }
+
+/// The middle button (evdev), held for niri's view drag.
+const BTN_MIDDLE: u32 = 0x112;
 
 /// Keys held with nothing from the client for this long: it is gone (a live client pings
 /// every 500 ms, so this is two pings missed and then some), and so are its key releases.

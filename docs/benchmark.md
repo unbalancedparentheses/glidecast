@@ -754,3 +754,42 @@ message.
 - Not measured: the live desktop, and a slow link (the video still carries the animation's
   frames, held behind the cached picture).
 
+
+## Dragging niri's strip (2026-12-02)
+
+A sideways swipe used to send Super + a sideways wheel click per 60 points (niri's
+`focus-column-left/right` bindings): nothing moved under the fingers, then niri's animation
+of a whole column arrived a round trip later. Now (feature bit 256) the server drags niri's
+view as niri's own Mod + middle-button drag does, by as many desktop pixels as the fingers
+moved, and the client draws its picture shifted by what niri's frames don't show yet.
+
+`scripts/bench-strip.sh N`: the real client (`--bench`, key f0000004: 600 points in 400 ms at
+the display's pace, then the fingers lift, back and forth) against a throwaway niri nested in
+a headless sway at 144 Hz on the desktop (1920×1080, five terminals half a screen wide);
+`DELAY=ms` adds that much each way through a UDP relay on the desktop (scripts/udp-delay.py).
+8 swipes each:
+
+| added round trip | the picture moves here | niri's picture moves | drawn ahead of niri's (p50 / p95) | lift to niri's picture showing it all |
+|---|---|---|---|---|
+| +0 (5 ms path) | 8.4 ms | 75 ms | 85 / 128 px | 161 ms |
+| +30 ms | 8.3 ms | 101 ms | 115 / 157 px | 186 ms |
+| +100 ms | 8.3 ms | 159 ms | 242 / 313 px | 256 ms |
+
+- The picture follows the fingers within a frame of the swipe at any round trip; before,
+  nothing moved until niri's own frames came (the middle column; the old path itself
+  couldn't be timed in the nested niri, see below). The part the drag reveals is black until
+  niri's picture of it arrives: at 1950 px/s, 85–240 px wide.
+- niri moves by exactly what is sent: `scripts/test-strip.sh`, the probe dragging to fixed
+  totals and holding each while a screenshot of the nested niri is matched against the first:
+  200, 400, 600, 300, −200 all exact; let go, niri settles on a column.
+- Which part of the drag a frame shows is told by time (a frame presented at P shows the
+  movements sent before P minus one refresh). Checked against the pictures themselves (the
+  client's texture dumped at each frame, GLIDECAST_DRAG_DUMP, its shift found by matching):
+  in the nested niri off by a steady 30–100 px per drag, ahead or behind: a nested niri's
+  frame times aren't vblank times. On a real output (niri draws right after a vblank for the
+  next) the rule should hold within a frame; not measured, nor anything on the live desktop.
+- niri's Mod only comes from a real keyboard: a Wayland virtual keyboard's keys go straight to
+  the focused window and its modifiers never reach niri's bindings (smithay), which is why the
+  Super + wheel path never worked in the nested niri either. The tests hold Super on the
+  outer sway's keyboard, which the nested niri takes as a real one; the live desktop has the
+  server's uinput keyboard.

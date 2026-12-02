@@ -71,7 +71,9 @@ compositor it captures. Bit 4: the overview stream (video stream 1, below). Bit 
 tiles (below). Bit 16: the clipboard (below); the server sets it only if it reaches the
 desktop's clipboard. Bits 32 and 64: scrolling tiles and the picture cache (below). Bit 128:
 the desktop's notifications (below); the server sets it only if it can watch its session
-bus. (That is the last bit of the byte: the next feature needs a second one, appended.)
+bus. The byte is full: bits 256 and up are a second byte, appended to Hello (after
+refresh_hz) and to Welcome (after the Ethernet address); absent, 0. Bit 256: strip drags
+(below; with bit 2).
 
 ### Session
 
@@ -119,7 +121,7 @@ addition can append fields); an unknown type is an error. Messages are at most 1
 
 | Type | Name | Body | Direction |
 |---|---|---|---|
-| 1 | Hello | u16 version, u8 codecs (bits: 1 H.264, 2 HEVC, 4 AV1; the server uses the one it is set to if the client has it, else HEVC, else H.264), str name, u8 features (bits: 1 input datagrams, 2 niri; absent is 0), u16 refresh_hz (the client's display; 0 or absent: unknown) | c → s |
+| 1 | Hello | u16 version, u8 codecs (bits: 1 H.264, 2 HEVC, 4 AV1; the server uses the one it is set to if the client has it, else HEVC, else H.264), str name, u8 features (bits: 1 input datagrams, 2 niri; absent is 0), u16 refresh_hz (the client's display; 0 or absent: unknown), u8 features >> 8 (absent is 0) | c → s |
 | 2 | Ping | u64 client_us | c → s |
 | 3 | KeyframeRequest | u8 loss (1: something was lost, so slow down; 0: nothing decodable yet), u16 stream (absent: 0) | c → s |
 | 8 | Pair | a step byte, then its data (Security, pairing) | both, before Hello |
@@ -128,7 +130,7 @@ addition can append fields); an unknown type is an error. Messages are at most 1
 | 6 | Viewport | u32 source x, y, w, h (desktop pixels), u32 width, height (the pixels it is shown with) | c → s |
 | 7 | NiriRequest | JSON, to the end of the message (a request for niri's IPC socket) | c → s |
 | 6–31 | reserved (6: Viewport, phase 4) | | c → s |
-| 32 | Welcome | u16 version, u32 width, u32 height, str name, u8 features (those of Hello's it uses; absent is 0), 6 bytes: the Ethernet address of its default route (for Wake-on-LAN; zeros or absent: none) | s → c |
+| 32 | Welcome | u16 version, u32 width, u32 height, str name, u8 features (those of Hello's it uses; absent is 0), 6 bytes: the Ethernet address of its default route (for Wake-on-LAN; zeros or absent: none), u8 features >> 8 (absent is 0) | s → c |
 | 33 | Pong | u64 client_us (echoed), u64 server_us | s → c |
 | 34 | StreamStart | u16 stream, u8 codec, u32 width, u32 height, u32 source x, y, w, h, u32 from_frame (the first frame id it applies to; absent is 0) | s → c |
 | 35 | ServerStats | u32 frames, u32 bytes, u32 capture_us, u32 encode_us, u32 keyframes, u32 rate_kbps (pacing), u32 target_kbps (the encoder's), u32 tile_bytes (lossless tiles), u32 display_off (1: the output's display is powered off; trailing fields absent are 0) | s → c |
@@ -142,6 +144,7 @@ addition can append fields); an unknown type is an error. Messages are at most 1
 | 65 | Button | u32 evdev code (0x110 left, 0x111 right, 0x112 middle), u8 down | input |
 | 66 | Scroll | u8 axis (0 vertical, 1 horizontal), f32 value (≈ pixels, + is down/right), i32 discrete (wheel clicks, 0 for a trackpad) | input |
 | 67 | Key | u32 X keysym, u32 evdev code (0 if unknown), u8 down | input |
+| 68 | StripDrag | u8 gesture, u8 end, f32 total (desktop pixels, + moves the picture right) | input |
 | 96 | CursorShape | u32 serial, u16 hot_x, hot_y, width, height, RGBA premultiplied | cursor |
 | 97 | CursorPosition | f32 x, f32 y, u32 serial (0: hidden) | cursor |
 | 98 | NiriEvent | JSON, to the end: one line of niri's event stream | window manager (kind 6) |
@@ -190,7 +193,7 @@ into fragments that each fit one datagram. Every fragment carries the 24-byte he
 | Bytes | Field |
 |---|---|
 | 0 | kind = 0 (video) |
-| 1 | flags: bit 0 keyframe, bit 1 refinement (the previous picture encoded again to sharpen it; not a new capture), bit 2 damage (the frame's data starts with its damage: lossless tiles, below) |
+| 1 | flags: bit 0 keyframe, bit 1 refinement (the previous picture encoded again to sharpen it; not a new capture), bit 2 damage (the frame's data starts with its damage: lossless tiles, below), bit 3 strip (then, after the damage if any: u8 gesture, f32 total; strip drags, below) |
 | 2–3 | u16 stream (0: the main picture; others reserved for an overview and single windows) |
 | 4–7 | u32 frame id, +1 per frame per stream, wrapping |
 | 8–9 | u16 fragment index |
@@ -292,6 +295,27 @@ both sides without saying so: the newest put away, at most `max_for(width, heigh
 first (`glidecast_proto::stash`). The server's copy of the client's texture is trusted per
 tile: where a batch of tiles written into it couldn't be sent, it isn't, and a settle never
 keeps such a tile.
+
+## Strip drags
+
+With feature bit 256 (and bit 2: niri through the server) a sideways swipe on the client,
+fitted, drags niri's strip the way niri's own Mod + middle-button drag does. The client sends
+`StripDrag { gesture, end, total }` input events: a gesture number not seen before starts a
+drag, `total` is how far it has moved so far in desktop pixels (positive: the picture moves
+right, showing what lies to the left), and `end` lets go. Every event carries the whole total,
+so one lost costs nothing once the next arrives. The server holds Super (unless the client
+already does) and the middle button with the pointer in the middle of the output, moves the
+pointer by the difference each time (relative motion: niri wraps the pointer around the output
+during the drag, so it goes past the edges), and on `end` lets go of both and puts the pointer
+back; niri then settles on a column. It notes when each movement went to the compositor.
+
+Each main-stream frame drawn during a drag, and for a second after it ends, has flag bit 3:
+its data says how much of the drag its picture shows, `gesture` and `total` as of one
+refresh of the output before the picture was presented (a compositor draws a frame after one
+vblank for the next). The client draws its picture shifted by what it has sent and the picture
+doesn't show yet, so the strip follows the fingers at once; each picture takes over more of
+the way, and the shift is gone once a picture shows the whole drag. niri's Mod has to come from
+a real keyboard: on a physical output the server's uinput keyboard (Input, above).
 
 ## The clipboard
 
