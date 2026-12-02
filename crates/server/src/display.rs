@@ -23,6 +23,13 @@ impl Power {
         connector(Path::new("/sys/class/drm"), output).map(Power)
     }
 
+    /// Whether `output` is a connector of a GPU here (a real display, so the compositor
+    /// capturing it is the one reading the real input devices), not a headless or nested
+    /// compositor's own. Never from GLIDECAST_DPMS_FILE.
+    pub fn physical(output: &str) -> bool {
+        connector(Path::new("/sys/class/drm"), output).is_some()
+    }
+
     /// The display is off.
     pub fn off(&self) -> bool {
         std::fs::read_to_string(&self.0).is_ok_and(|s| s.trim() == "Off")

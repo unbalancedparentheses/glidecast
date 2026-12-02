@@ -57,6 +57,8 @@ mod session;
 #[cfg(target_os = "linux")]
 mod tiles;
 #[cfg(target_os = "linux")]
+mod uinput;
+#[cfg(target_os = "linux")]
 mod wl;
 #[cfg(target_os = "linux")]
 mod wm;

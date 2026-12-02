@@ -113,9 +113,11 @@ file in the config directory (`~/.config/glidecast`), lines
 of `FROM = TO` (cmd, ctrl, alt, shift), e.g. `cmd = ctrl` and `ctrl = cmd`; and shortcuts
 sent as others, e.g. `cmd+c = ctrl+Insert`, `cmd+v = shift+Insert`, `cmd+x = shift+Delete`
 (the modifiers held are let go around it). niri runs its key bindings only for real
-keyboards, never for a virtual one like glidecast's: a niri binding on Mod+V that pastes
-doesn't fire through glidecast (Mod with the wheel or a click does), so the keys file does
-what such a binding would. The clipboard goes both ways
+keyboards, never for a Wayland virtual one: the server types on a uinput keyboard of its own
+when it can (access to `/dev/uinput`: on NixOS `hardware.uinput.enable` and the `uinput`
+group; the log says which it uses), so every Mod shortcut works; without it, the keys file
+can do what a Mod+V binding would. The server's `--keymap` must then be the desktop's
+layout (us by default). The clipboard goes both ways
 while connected (text and images). The window title shows the version and commit
 (`glidecast --version`). `GLIDECAST_DRY=1` only watches: no input, no window-manager actions.
 

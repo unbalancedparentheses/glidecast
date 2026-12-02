@@ -29,6 +29,7 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 use xkbcommon::xkb;
 
 /// The virtual keyboard's keymap, and where each keysym is on it.
+#[derive(Clone)]
 pub struct Keymap {
     pub keymap: xkb::Keymap,
     /// keysym → (evdev keycode, needs Shift)
@@ -160,8 +161,12 @@ pub struct Injector {
     shift: xkb::ModMask,
     /// The desktop's size: absolute motion is relative to it.
     size: (u32, u32),
-    /// keysym → evdev code it was pressed as, so its release lifts the same key.
-    down: HashMap<u32, u32>,
+    /// keysym → evdev code it was pressed as (and whether on the uinput keyboard), so its
+    /// release lifts the same key.
+    down: HashMap<u32, (u32, bool)>,
+    /// A real keyboard (uinput) for the keys the desktop's layout has, so niri's key
+    /// bindings work; and that layout (the virtual keyboard's keymap grows past it).
+    uinput: Option<(crate::uinput::Uinput, Keymap)>,
     buttons: Vec<u32>,
     start: Instant,
     /// GLIDECAST_VERBOSE: every button, wheel and modifier injected is logged.
@@ -171,7 +176,14 @@ pub struct Injector {
 }
 
 impl Injector {
-    pub fn new(output: &str, size: (u32, u32), keymap: Keymap) -> Result<Injector, String> {
+    /// `real`: the output is a physical one, so its compositor reads the real input devices
+    /// and a uinput keyboard reaches it (else, a headless or nested compositor: never).
+    pub fn new(
+        output: &str,
+        size: (u32, u32),
+        keymap: Keymap,
+        real: bool,
+    ) -> Result<Injector, String> {
         let conn = Connection::connect_to_env().map_err(|e| format!("wayland: {e}"))?;
         let mut queue = conn.new_event_queue();
         let qh = queue.handle();
@@ -202,6 +214,32 @@ impl Injector {
         let keyboard = km.create_virtual_keyboard(&seat, &qh, ());
 
         upload(&keyboard, &keymap)?;
+        let uinput = if !real {
+            eprintln!(
+                "glidecast-server: input: keys through the Wayland virtual keyboard ({output} isn't a physical output)"
+            );
+            None
+        } else if std::env::var_os("GLIDECAST_UINPUT").is_some_and(|v| v == "0") {
+            eprintln!(
+                "glidecast-server: input: keys through the Wayland virtual keyboard (GLIDECAST_UINPUT=0)"
+            );
+            None
+        } else {
+            match crate::uinput::Uinput::new("glidecast keyboard") {
+                Ok(u) => {
+                    eprintln!(
+                        "glidecast-server: input: keys through a uinput keyboard (the compositor's key bindings work); characters the layout lacks through the virtual keyboard"
+                    );
+                    Some((u, keymap.clone()))
+                }
+                Err(e) => {
+                    eprintln!(
+                        "glidecast-server: input: keys through the Wayland virtual keyboard ({e}; niri's key bindings won't fire: the uinput group, or /dev/uinput)"
+                    );
+                    None
+                }
+            }
+        };
         let state = xkb::State::new(&keymap.keymap);
         let shift = 1 << keymap.keymap.mod_get_index(xkb::MOD_NAME_SHIFT);
         // Wait until the compositor has made the devices and taken the keymap: keys sent
@@ -219,6 +257,7 @@ impl Injector {
             shift,
             size,
             down: HashMap::new(),
+            uinput,
             buttons: vec![],
             start: Instant::now(),
             verbose: std::env::var_os("GLIDECAST_VERBOSE").is_some(),
@@ -241,6 +280,35 @@ impl Injector {
 
     fn key(&mut self, keysym: u32, evdev: u32, down: bool) {
         let t = self.time();
+        // On the real keyboard if the desktop's layout has it (Shift added for a shifted
+        // character unless held).
+        if down
+            && let Some((u, base)) = &self.uinput
+            && let Some((code, needs_shift)) = base.find(keysym)
+            && crate::uinput::Uinput::has(code)
+        {
+            let shift_held = self
+                .down
+                .values()
+                .any(|&(c, real)| real && matches!(c, 42 | 54));
+            let add_shift = needs_shift && !shift_held;
+            if add_shift {
+                u.key(crate::uinput::KEY_LEFTSHIFT, true);
+            }
+            u.key(code, true);
+            if add_shift {
+                u.key(crate::uinput::KEY_LEFTSHIFT, false);
+            }
+            self.down.insert(keysym, (code, true));
+            return;
+        }
+        if !down && let Some(&(code, true)) = self.down.get(&keysym) {
+            self.down.remove(&keysym);
+            if let Some((u, _)) = &self.uinput {
+                u.key(code, false);
+            }
+            return;
+        }
         if down {
             let (code, needs_shift) = match self.keymap.find(keysym) {
                 Some(k) => k,
@@ -259,8 +327,8 @@ impl Injector {
             self.state
                 .update_key(xkb::Keycode::new(code + 8), xkb::KeyDirection::Down);
             self.modifiers(0);
-            self.down.insert(keysym, code);
-        } else if let Some(code) = self.down.remove(&keysym) {
+            self.down.insert(keysym, (code, false));
+        } else if let Some((code, _)) = self.down.remove(&keysym) {
             self.keyboard.key(t, code, 0);
             self.state
                 .update_key(xkb::Keycode::new(code + 8), xkb::KeyDirection::Up);
@@ -277,7 +345,7 @@ impl Injector {
             return None;
         }
         let mut state = xkb::State::new(&km.keymap);
-        for &code in self.down.values() {
+        for &(code, _) in self.down.values().filter(|d| !d.1) {
             state.update_key(xkb::Keycode::new(code + 8), xkb::KeyDirection::Down);
         }
         self.state = state;
@@ -508,6 +576,11 @@ mod tests {
         assert_eq!(k.find(0xFFEB), Some((125, false))); // Super_L
         assert_eq!(k.find(0xFF51), Some((105, false))); // Left
         assert_eq!(k.find(0x0100_20AC), None); // € is not on us
+        // All of them within the uinput keyboard's keys (Insert 110 and V 47: ⌘V's paste).
+        assert_eq!(k.find(0xFF63), Some((110, false)));
+        for sym in [0x61, 0x76, 0xFF0D, 0xFFE1, 0xFFEB, 0xFF51, 0xFF63] {
+            assert!(crate::uinput::Uinput::has(k.find(sym).unwrap().0));
+        }
     }
 
     #[test]

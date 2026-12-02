@@ -533,8 +533,10 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
             let heard = shared.heard_us.clone();
             // xkb's state isn't Send: everything input is made on its own thread.
             thread::spawn(move || {
-                let inj = Keymap::new(&keymap.0, &keymap.1)
-                    .and_then(|km| Injector::new(&output, (width, height), km));
+                let inj = Keymap::new(&keymap.0, &keymap.1).and_then(|km| {
+                    let real = crate::display::Power::physical(&output);
+                    Injector::new(&output, (width, height), km, real)
+                });
                 match inj {
                     Ok(inj) => inj.run(rx, heard),
                     Err(e) => eprintln!("glidecast-server: input: {e}"),

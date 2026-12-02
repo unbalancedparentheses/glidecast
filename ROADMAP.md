@@ -202,9 +202,14 @@ arrives; away from home, this is what makes it feel local.
       bindings only for real keyboards (smithay's virtual keyboard goes straight to the
       focused window), so ⌘V as Super+V never reached a niri Mod+V binding (pasting through
       wtype) and nothing was pasted. scripts/test-paste.sh (nested niri, the real client).
-- [ ] niri's key bindings through glidecast (Mod+Enter, Mod+1, …): they need a real keyboard,
-      a uinput device on the server (and access to /dev/uinput); only pointer bindings
-      (Mod+wheel) work now.
+- [x] niri's key bindings through glidecast (Mod+Enter, Mod+1, Mod+V, …): the server types
+      on a uinput keyboard of its own (a real keyboard to niri) whatever the desktop's layout
+      has, and only what it lacks (accents on us) on the Wayland virtual keyboard; only when
+      it captures a physical output (never for a headless or nested test compositor),
+      falling back to the virtual keyboard without /dev/uinput (the log says which).
+      Tested: the keysym → evdev mapping (unit), and the device in a throwaway Linux VM
+      (scripts/test-uinput.sh: Shift+A typed, read back from the kernel). Not tested on the
+      desktop (a uinput key there goes into the live session): by hand.
 
 ## Text input
 
