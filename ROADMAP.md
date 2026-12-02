@@ -254,6 +254,33 @@ arrives; away from home, this is what makes it feel local.
 - [ ] Notification actions (buttons) both ways, and closing one on the desktop closing it
       on the Mac.
 
+## Single windows as Mac windows
+
+A niri window in a Mac window of its own (several at once, the whole-desktop viewer
+optional), focus following the Mac window, a resize resizing it.
+
+- [ ] Capture. Cropping the output's capture to the window works only while it is on
+      screen, and niri's IPC gives no on-screen position for tiled windows
+      (`tile_pos_in_workspace_view` is null for them), only for floating ones. niri's own
+      window screencast does better: it renders the window with its popups
+      (`bbox_with_popups`) into a PipeWire stream at the window's size, for any window of the
+      output, on another workspace or scrolled off the strip too
+      (`render_windows_for_screen_cast` goes through `windows_for_output`). And no dialog:
+      niri implements `org.gnome.Mutter.ScreenCast` on the session bus (the portal's
+      dialog is xdg-desktop-portal-gnome's, in front of it); the server, as the user, calls
+      `CreateSession`, `RecordWindow {window-id}`, `Start` itself and gets
+      `PipeWireStreamAdded(node)`. `scripts/probe-window-cast.sh` checked all of that up to
+      `Start` on a nested niri, which then fails ("no GBM device": niri casts only on its
+      tty backend), so frames, and how often an off-screen window gets frame callbacks to
+      repaint, can be checked only against the real session. Needs: a PipeWire consumer
+      in the server (dmabuf buffers into the VAAPI encoder, as wlr-screencopy's are), a
+      video stream per window (as the overview is a second one: its own encoder, stream
+      ids from 2), and one Mac window per stream on the client.
+- [ ] Focus: a Mac window focused asks niri `FocusWindow`; keys go to the desktop as now.
+- [ ] Size: a Mac window resized sets the window's width (`SetWindowWidth`), and its height
+      (`SetWindowHeight`) only for a floating one; a tiled window's height is its
+      column's share. Open question: float a window when it gets a Mac window of its own.
+
 ## Text input
 
 - [x] Characters as the Mac's layout types them: dead keys (´ a = á), a layout's own letters
