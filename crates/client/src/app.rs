@@ -1169,7 +1169,11 @@ impl App {
             if let Some((dx, phase)) = self.drag_bench.step(now) {
                 self.strip_drag(dx, phase);
             }
-            if self.bench.as_ref().is_some_and(|b| now > b.next + Duration::from_secs(4)) {
+            if self
+                .bench
+                .as_ref()
+                .is_some_and(|b| now > b.next + Duration::from_secs(4))
+            {
                 self.drag_bench.give_up();
             }
             if !self.drag_bench.going()

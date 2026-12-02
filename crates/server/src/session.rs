@@ -1298,7 +1298,13 @@ fn video(
         let mut strip_tag = shared
             .strip_on
             .load(Ordering::Relaxed)
-            .then(|| shared.strip.lock().unwrap().shown(frame.capture_us, frame_us))
+            .then(|| {
+                shared
+                    .strip
+                    .lock()
+                    .unwrap()
+                    .shown(frame.capture_us, frame_us)
+            })
             .flatten();
         if verbose && let Some(t) = strip_tag {
             let newest = shared.strip.lock().unwrap().newest();

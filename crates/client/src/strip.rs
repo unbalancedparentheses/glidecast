@@ -138,7 +138,10 @@ mod tests {
         let t = Instant::now();
         let mut s = Strip::default();
         assert_eq!(s.offset(), 0.0);
-        assert_eq!(s.scroll(30.0, TouchPhase::Started, t), Some((1, false, 30.0)));
+        assert_eq!(
+            s.scroll(30.0, TouchPhase::Started, t),
+            Some((1, false, 30.0))
+        );
         assert_eq!(s.scroll(20.0, TouchPhase::Moved, t), Some((1, false, 50.0)));
         // Nothing shown yet: the whole way locally.
         assert_eq!(s.offset(), 50.0);
@@ -160,7 +163,10 @@ mod tests {
         s.scroll(0.0, TouchPhase::Ended, ms(10));
         // Momentum comes within the grace: still the same drag.
         assert_eq!(s.tick(ms(50)).0, None);
-        assert_eq!(s.scroll(10.0, TouchPhase::Started, ms(60)), Some((1, false, 50.0)));
+        assert_eq!(
+            s.scroll(10.0, TouchPhase::Started, ms(60)),
+            Some((1, false, 50.0))
+        );
         s.scroll(0.0, TouchPhase::Ended, ms(100));
         assert_eq!(s.tick(ms(219)).0, None);
         assert_eq!(s.tick(ms(220)).0, Some((1, true, 50.0)));
@@ -171,7 +177,10 @@ mod tests {
         assert_eq!(s.offset(), 0.0);
         assert_eq!(s.tick(ms(230)), (None, None));
         // The next swipe is another drag.
-        assert_eq!(s.scroll(5.0, TouchPhase::Started, ms(300)), Some((2, false, 5.0)));
+        assert_eq!(
+            s.scroll(5.0, TouchPhase::Started, ms(300)),
+            Some((2, false, 5.0))
+        );
     }
 
     #[test]
@@ -217,7 +226,11 @@ fn env_f64(name: &str, default: f64) -> f64 {
 
 impl Bench {
     pub fn start(&mut self, now: Instant) {
-        let dir = if self.count.is_multiple_of(2) { 1.0 } else { -1.0 };
+        let dir = if self.count.is_multiple_of(2) {
+            1.0
+        } else {
+            -1.0
+        };
         self.count += 1;
         self.now = Some((now, 0.0, dir, None));
     }
@@ -244,7 +257,11 @@ impl Bench {
         let to = points * t / ms;
         let dx = to - *made;
         *made = to;
-        let phase = if dx == to { TouchPhase::Started } else { TouchPhase::Moved };
+        let phase = if dx == to {
+            TouchPhase::Started
+        } else {
+            TouchPhase::Moved
+        };
         Some((dx * *dir, phase))
     }
 
@@ -282,7 +299,9 @@ impl Bench {
         // One sample per 120 Hz frame at most (a window nobody sees can draw much faster).
         if lifted.is_none()
             && self.local.len() == n
-            && self.sampled.is_none_or(|t| now.duration_since(t) >= Duration::from_millis(8))
+            && self
+                .sampled
+                .is_none_or(|t| now.duration_since(t) >= Duration::from_millis(8))
         {
             self.sampled = Some(now);
             self.ahead.push(strip.offset().abs());
@@ -290,7 +309,8 @@ impl Bench {
         if let Some(l) = lifted
             && strip.drag.is_none()
         {
-            self.settled.push(now.duration_since(l).as_secs_f64() * 1000.0);
+            self.settled
+                .push(now.duration_since(l).as_secs_f64() * 1000.0);
             self.now = None;
         }
     }

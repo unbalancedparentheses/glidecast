@@ -359,8 +359,10 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                             .ok()
                             .and_then(|v| v.parse().ok())
                             .unwrap_or(500);
-                        let totals: Vec<f32> =
-                            steps.split(',').filter_map(|t| t.trim().parse().ok()).collect();
+                        let totals: Vec<f32> = steps
+                            .split(',')
+                            .filter_map(|t| t.trim().parse().ok())
+                            .collect();
                         for (i, &total) in totals.iter().enumerate() {
                             let m = Msg::StripDrag {
                                 gesture: 1,

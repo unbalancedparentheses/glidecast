@@ -11,8 +11,8 @@ use std::collections::HashMap;
 use std::io::Write as _;
 use std::os::fd::AsFd;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use glidecast_proto::wire::Msg;
