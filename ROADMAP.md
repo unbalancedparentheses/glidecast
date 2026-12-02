@@ -145,6 +145,11 @@ adding up.
       is short, FEC when it's long.
 - [ ] Long-term reference frames: after a loss, the next frame builds on one the client
       acknowledged, instead of a keyframe (Zoom, NVIDIA's reference-frame invalidation).
+      Not through ffmpeg's `hevc_vaapi`: it picks every reference itself (the previous
+      frame) and has no option or side data to name another. The GPU and driver can
+      (docs/benchmark.md, 2026-12-02): Mesa 26.3's VAAPI takes the application's DPB (the
+      `reference_frames` it lists stay, long-term flag included) and its one L0 reference
+      from the slice's `ref_pic_list0`, so it needs our own libva encoder (below).
 - [ ] Temporal layers (SVC): frames can be dropped under pressure without breaking the ones
       after them.
 - [ ] State, not a stream (mosh's SSP): after a loss, send the newest picture, never a stale one. Done

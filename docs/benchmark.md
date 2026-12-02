@@ -793,3 +793,36 @@ a headless sway at 144 Hz on the desktop (1920×1080, five terminals half a scre
   Super + wheel path never worked in the nested niri either. The tests hold Super on the
   outer sway's keyboard, which the nested niri takes as a real one; the live desktop has the
   server's uinput keyboard.
+
+## Recovering from a loss without a keyframe: what it would take (2026-12-02)
+
+After a lost frame the client asks for a keyframe (~0.3–0.6 MB of text at 5120×1440, sent
+reliably), and the picture freezes until it arrives. Reference-picture invalidation instead
+encodes the next frame as a P frame against one the client is known to have (it acknowledges
+frames), which costs a normal frame. Through ffmpeg's `hevc_vaapi` that can't be done:
+`vaapi_encode` builds every picture's reference list itself (the previous frame; with
+`-bf 0` and `--gop 0` nothing else is kept) and exposes nothing to name another reference or
+mark one long-term. What the hardware and driver offer (`vainfo -a`, Mesa 26.3.1,
+RX 9060 XT, HEVC Main, EncSlice):
+
+- `EncMaxRefFrames l0=1 l1=0`: one reference per P frame, but any picture still in the DPB:
+  Mesa's VA frontend (`picture_hevc_enc.c`) keeps the application's DPB (each surface listed
+  in `reference_frames` stays, `VA_PICTURE_HEVC_LONG_TERM_REFERENCE` honoured) and takes the
+  L0 reference from the slice's `ref_pic_list0`. So "the next frame against the last one the
+  client acknowledged" is possible on this GPU.
+- `EncIntraRefresh` rolling column / row / P frame: intra refresh instead of keyframes
+  (ROADMAP phase 3½), also not exposed by ffmpeg.
+- `EncRateControlExt`: up to 4 temporal layers (SVC, ROADMAP phase 6).
+- `EncROI`: 32 regions with QP deltas; this one ffmpeg does expose (frame side data
+  `AV_FRAME_DATA_REGIONS_OF_INTEREST`).
+
+An own encoder on libva (the server already owns the dmabufs and the VPP crop/scale through
+ffmpeg's VAAPI frames) would need: the config and context (RC mode, quality level, packed
+headers), a pool of reconstructed surfaces as the DPB, VPS/SPS/PPS and slice headers written
+by us (VA packed headers) with a short-term RPS that names the chosen reference (or
+long-term pictures), POC bookkeeping, the coded buffer read back, and the client's
+acknowledgements per frame id driving which reference to use (frames older than the last
+acknowledged one evicted). ffmpeg's `vaapi_encode_h265.c` and `cbs_h265` are the model; roughly
+1 500–2 500 lines, a few days, with VideoToolbox's handling of a P frame against an older
+picture to verify (it must keep the DPB the RPS names). The same encoder then gives intra
+refresh and temporal layers. Not built: this is the estimate asked for before building it.
