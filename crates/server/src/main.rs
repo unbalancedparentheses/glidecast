@@ -3,6 +3,8 @@
 //! Linux only. See docs/protocol.md.
 //!
 //!   glidecast-server [options]          serve (one client at a time)
+//!   glidecast-server pair               show a PIN for two minutes: `glidecast --pair HOST` on
+//!                                       the client, with it, lets that client in
 //!   glidecast-server allow FINGERPRINT  let a client in (its `glidecast --fingerprint-self`)
 //!   glidecast-server fingerprint        this server's fingerprint, for clients to pin
 //!
@@ -44,6 +46,8 @@ mod clock;
 mod display;
 #[cfg(target_os = "linux")]
 mod encode;
+#[cfg(target_os = "linux")]
+mod host;
 #[cfg(target_os = "linux")]
 mod input;
 #[cfg(target_os = "linux")]

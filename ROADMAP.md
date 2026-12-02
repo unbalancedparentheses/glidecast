@@ -183,6 +183,20 @@ arrives; away from home, this is what makes it feel local.
       permission; a `keys` file renames modifiers (cmd ↔ ctrl). The tap itself is tested by
       hand only (a test can't focus a window on the user's Mac); the mapping is unit-tested.
 
+## Finding and pairing
+
+- [x] Pairing with a PIN (`glidecast-server pair`, `glidecast --pair HOST`): SPAKE2 over the
+      PIN, bound to the TLS session; paired clients in `authorized_clients.paired` (works
+      with Home Manager's read-only list). Tested over loopback QUIC (right and wrong PIN).
+- [x] Discovery: `glidecast` alone lists the tailnet's peers that answer a QUIC handshake on
+      7420, and the servers remembered; pick one.
+- [ ] mDNS (`_glidecast._udp`) for a LAN without Tailscale.
+- [x] Wake-on-LAN: the server reports its Ethernet address in Welcome; `glidecast --wake
+      HOST`, and automatically when a remembered server doesn't answer (then retries for 2
+      min). A broadcast works only on the same LAN; from elsewhere GLIDECAST_WAKE_CMD runs a
+      command on a device that stays on there (ssh to it, `wakeonlan`). Not tried on the
+      real desktop (its NIC's WoL setting is the NixOS config's: `networking.interfaces.<if>.wakeOnLan.enable`).
+
 ## Phase 10: public release
 
 - [ ] Protocol spec (`docs/protocol.md`), packaging (Nix, Homebrew), docs, demo.

@@ -2,8 +2,13 @@
 //! workspaces and windows to jump to. The picture comes over VNC (wayvnc on the desktop's
 //! localhost, through an ssh tunnel; the default) or as video from glidecast-server.
 //!
-//!   glidecast [--port 5901] [--host desktop]
+//!   glidecast                 the glidecast servers found (the tailnet, and those
+//!                             remembered), to pick one
 //!   glidecast --video HOST[:PORT] [--fingerprint HEX] [--host desktop]
+//!   glidecast --pair HOST     pair with the PIN `glidecast-server pair` shows there
+//!   glidecast --wake HOST     Wake-on-LAN (also tried when a remembered server doesn't
+//!                             answer); GLIDECAST_WAKE_CMD='ssh pi wakeonlan {mac}' from afar
+//!   glidecast --port 5901 [--host desktop]   VNC (being removed)
 //!   glidecast --fingerprint-self
 //!   glidecast --version      the version and the commit it was built from (also in the title)
 //!     --port         the local end of the tunnel to wayvnc
@@ -20,6 +25,7 @@
 mod app;
 mod bar;
 mod decode;
+mod hosts;
 mod keys;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -36,18 +42,17 @@ mod zrle;
 use std::process::exit;
 use std::sync::Arc;
 
-use glidecast_proto::wire::DEFAULT_PORT;
 use winit::event_loop::EventLoop;
 
 use crate::app::{Bench, Remote, UserEvent};
 use crate::stats::Stats;
 
 const USAGE: &str = "usage: glidecast [--port N | --video HOST[:PORT] [--fingerprint HEX]] \
-[--host SSH-NAME] [--bench N]\n       glidecast --fingerprint-self\n       glidecast --version\n       \
+[--host SSH-NAME] [--bench N]\n       glidecast --pair HOST\n       glidecast --wake HOST\n       glidecast --fingerprint-self\n       glidecast --version\n       \
 glidecast --decode-bench FILE";
 
 fn main() {
-    let mut port: u16 = 5901;
+    let mut port: Option<u16> = None;
     let mut host = String::from("desktop");
     let mut server: Option<String> = None;
     let mut fingerprint = None;
@@ -67,7 +72,15 @@ fn main() {
             return;
         }
         match (a.as_str(), args.next()) {
-            ("--port", Some(v)) => port = v.parse().unwrap_or_else(|_| usage()),
+            ("--port", Some(v)) => port = Some(v.parse().unwrap_or_else(|_| usage())),
+            ("--pair", Some(v)) => match hosts::pair(&v) {
+                Ok(()) => return,
+                Err(e) => fail(e),
+            },
+            ("--wake", Some(v)) => match hosts::wake(&v) {
+                Ok(()) => return,
+                Err(e) => fail(e),
+            },
             ("--host", Some(v)) => host = v,
             ("--video", Some(v)) => server = Some(v),
             ("--fingerprint", Some(v)) => fingerprint = Some(v),
@@ -87,6 +100,10 @@ fn main() {
         }
     }
     let dry = std::env::var_os("GLIDECAST_DRY").is_some_and(|v| !v.is_empty() && v != "0");
+    // Nothing said: the servers found, to pick from.
+    if server.is_none() && port.is_none() {
+        server = Some(hosts::pick().unwrap_or_else(|| exit(1)));
+    }
 
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     #[cfg(target_os = "macos")]
@@ -109,34 +126,56 @@ fn main() {
     let mut niri_via = None;
     let (remote, stats, desk) = match server {
         Some(addr) => {
-            let addr = if addr
-                .rsplit_once(':')
-                .is_some_and(|(_, p)| p.parse::<u16>().is_ok())
-                && !addr.ends_with(']')
-            {
-                addr
-            } else {
-                format!("{addr}:{DEFAULT_PORT}")
+            let addr = hosts::with_port(&addr);
+            // Set once a connection is made: a failed attempt's end isn't the window's.
+            let live = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let connect = || {
+                let (wake, closed) = (proxy.clone(), proxy.clone());
+                let live = live.clone();
+                let niri_events = std::sync::Mutex::new(proxy.clone());
+                video::connect(
+                    &addr,
+                    fingerprint.clone(),
+                    dry,
+                    move || drop(wake.send_event(UserEvent::Picture)),
+                    move |line| {
+                        if let Some(ev) = niri::Event::parse(&line) {
+                            let _ = niri_events.lock().unwrap().send_event(UserEvent::Niri(ev));
+                        }
+                    },
+                    {
+                        let link = std::sync::Mutex::new(proxy.clone());
+                        move |l| drop(link.lock().unwrap().send_event(UserEvent::Link(l)))
+                    },
+                    move |why| {
+                        if live.load(std::sync::atomic::Ordering::Relaxed) {
+                            drop(closed.send_event(UserEvent::Closed(why)));
+                        }
+                    },
+                )
             };
-            let (wake, closed) = (proxy.clone(), proxy.clone());
-            let niri_events = std::sync::Mutex::new(proxy.clone());
-            let c = video::connect(
-                &addr,
-                fingerprint,
-                dry,
-                move || drop(wake.send_event(UserEvent::Picture)),
-                move |line| {
-                    if let Some(ev) = niri::Event::parse(&line) {
-                        let _ = niri_events.lock().unwrap().send_event(UserEvent::Niri(ev));
+            // A remembered server that doesn't answer may be asleep: wake it (Wake-on-LAN,
+            // if it told us its address) and keep trying for two minutes.
+            let c = match connect() {
+                Ok(c) => c,
+                Err(e) if hosts::mac_for(&addr).is_some() && !e.contains("not authorized") => {
+                    eprintln!("glidecast: {e}; waking {addr}");
+                    if let Err(w) = hosts::wake(&addr) {
+                        fail(format!("{e}; {w}"));
                     }
-                },
-                {
-                    let link = std::sync::Mutex::new(proxy.clone());
-                    move |l| drop(link.lock().unwrap().send_event(UserEvent::Link(l)))
-                },
-                move |why| drop(closed.send_event(UserEvent::Closed(why))),
-            )
-            .unwrap_or_else(|e| fail(e));
+                    let until = std::time::Instant::now() + std::time::Duration::from_secs(120);
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        match connect() {
+                            Ok(c) => break c,
+                            Err(e) if std::time::Instant::now() > until => fail(e),
+                            Err(_) => {}
+                        }
+                    }
+                }
+                Err(e) => fail(e),
+            };
+            live.store(true, std::sync::atomic::Ordering::Relaxed);
             if c.wm {
                 niri_via = Some(c.sender.clone());
             }
@@ -151,7 +190,7 @@ fn main() {
             (remote, c.stats, (c.width, c.height))
         }
         None => {
-            let c = rfb::connect(port, dry).unwrap_or_else(|e| fail(e));
+            let c = rfb::connect(port.unwrap_or(5901), dry).unwrap_or_else(|e| fail(e));
             let desk = (c.width, c.height);
             let remote = Remote::Vnc {
                 sender: c.sender.clone(),

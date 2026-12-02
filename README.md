@@ -58,6 +58,16 @@ glidecast-server --listen 100.x.y.z:7420      # its Tailscale address; UDP 7420
 nix run github:unbalancedparentheses/glidecast -- --video desktop
 ```
 
+Or pair with a PIN instead of copying the fingerprint: `glidecast-server pair` on the
+desktop shows one for two minutes (with the server running), and `glidecast --pair desktop`
+on the viewer asks for it; both remember each other (the server in
+`authorized_clients.paired`, beside a Home Manager `authorized_clients` that stays
+read-only). `glidecast` with no arguments lists the servers on the tailnet and those it
+knows, to pick one. A server tells the viewer its Ethernet address: `glidecast --wake
+desktop` sends Wake-on-LAN, and so does connecting to a remembered server that doesn't
+answer (on the same LAN; from elsewhere, `GLIDECAST_WAKE_CMD='ssh pi wakeonlan {mac}'`
+through a device that stays on there).
+
 The viewer trusts the server's fingerprint the first time and remembers it
 (`~/.config/glidecast/known_servers`); `--fingerprint HEX` pins it instead. To run the
 server as a service, the flake has a Home Manager module:

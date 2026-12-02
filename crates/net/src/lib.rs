@@ -23,6 +23,8 @@ use rustls::crypto::{CryptoProvider, verify_tls12_signature, verify_tls13_signat
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName, UnixTime};
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 
+pub mod pair;
+
 pub use quinn;
 
 /// Where glidecast keeps its keys and trust files: `$XDG_CONFIG_HOME/glidecast`, else
@@ -121,16 +123,30 @@ fn append(path: &Path, line: &str) -> io::Result<()> {
 }
 
 /// The server's list of client fingerprints it lets in: `authorized_clients`, one per line,
-/// anything after it on the line a comment.
+/// anything after it on the line a comment; and those paired with a PIN, in
+/// `authorized_clients.paired` beside it (the first may be read-only, from Home Manager).
 pub struct AuthorizedClients(pub PathBuf);
 
 impl AuthorizedClients {
     pub fn contains(&self, fp: &str) -> bool {
-        lines(&self.0).iter().any(|l| {
-            l.split_whitespace()
-                .next()
-                .is_some_and(|f| normalize(f) == fp)
+        [self.0.clone(), self.paired()].iter().any(|p| {
+            lines(p).iter().any(|l| {
+                l.split_whitespace()
+                    .next()
+                    .is_some_and(|f| normalize(f) == fp)
+            })
         })
+    }
+
+    fn paired(&self) -> PathBuf {
+        let mut p = self.0.clone().into_os_string();
+        p.push(".paired");
+        p.into()
+    }
+
+    /// A client paired with a PIN.
+    pub fn add_paired(&self, fp: &str, comment: &str) -> io::Result<()> {
+        append(&self.paired(), &format!("{} {comment}", normalize(fp)))
     }
 
     pub fn add(&self, fp: &str, comment: &str) -> io::Result<()> {
@@ -600,6 +616,82 @@ mod tests {
             assert_eq!(kind, StreamKind::Control as u8);
             assert_eq!(m, hello);
             assert_eq!(&dg[..], &[1, 2, 3]);
+        });
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    /// Pairing over a real loopback connection: the right PIN pairs, a wrong one doesn't.
+    #[test]
+    fn pairing_over_quic() {
+        let d = tmp("pair");
+        let server_id = Identity::load_or_create(&d, "server").unwrap();
+        let server_fp = server_id.fingerprint();
+        let client_fp = Identity::load_or_create(&d, "client")
+            .unwrap()
+            .fingerprint();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let server = quinn::Endpoint::server(
+                server_config(server_id).unwrap(),
+                "127.0.0.1:0".parse().unwrap(),
+            )
+            .unwrap();
+            let addr = server.local_addr().unwrap();
+            let sfp = server_fp.clone();
+            let accept = tokio::spawn(async move {
+                let mut results = Vec::new();
+                for _ in 0..2 {
+                    let conn = server.accept().await.unwrap().await.unwrap();
+                    let fp = peer_fingerprint(&conn).unwrap();
+                    let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                    let mut kind = [0];
+                    recv.read_exact(&mut kind).await.unwrap();
+                    let Some(Msg::Pair { data }) = read_msg(&mut recv).await.unwrap() else {
+                        panic!("not a pairing");
+                    };
+                    let r =
+                        pair::server(&conn, &mut send, &mut recv, &data, "424242", &fp, &sfp).await;
+                    if r.is_err() {
+                        let _ = write_msg(
+                            &mut send,
+                            &Msg::Error {
+                                message: "wrong PIN".into(),
+                            },
+                        )
+                        .await;
+                    }
+                    results.push(r.is_ok());
+                    let _ = send.finish();
+                    conn.closed().await;
+                }
+                results
+            });
+            let client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            let mut got = Vec::new();
+            for pin in ["424242", "111111"] {
+                let seen = Arc::new(Pin::default());
+                let cfg = client_config(
+                    Identity::load_or_create(&d, "client").unwrap(),
+                    seen.clone(),
+                )
+                .unwrap();
+                let conn = client_ep
+                    .connect_with(cfg, addr, SERVER_NAME)
+                    .unwrap()
+                    .await
+                    .unwrap();
+                let sfp = seen.seen.lock().unwrap().clone().unwrap();
+                let (mut send, mut recv) = conn.open_bi().await.unwrap();
+                send.write_all(&[StreamKind::Control as u8]).await.unwrap();
+                let r = pair::client(&conn, &mut send, &mut recv, pin, &client_fp, &sfp).await;
+                got.push(r.is_ok());
+                conn.close(0u32.into(), b"done");
+            }
+            assert_eq!(got, vec![true, false]);
+            assert_eq!(accept.await.unwrap(), vec![true, false]);
         });
         fs::remove_dir_all(d).unwrap();
     }

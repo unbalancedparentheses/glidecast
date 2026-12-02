@@ -531,6 +531,9 @@ pub enum Msg {
         name: String,
         /// The [`feature`] bits of the Hello the server will use (absent is 0).
         features: u8,
+        /// The desktop's Ethernet address, for waking it later (Wake-on-LAN); zeros: none
+        /// (absent is zeros).
+        mac: [u8; 6],
     },
     Pong {
         client_us: u64,
@@ -565,6 +568,11 @@ pub enum Msg {
     Tiles {
         frame: u32,
         raw_len: u32,
+        data: Vec<u8>,
+    },
+    /// Pairing, both ways, on the control stream instead of Hello (glidecast_net::pair):
+    /// a step's tag byte and its data.
+    Pair {
         data: Vec<u8>,
     },
     /// On the tiles stream, in order with the tiles (`feature::SCROLL`): frame `frame`'s
@@ -642,6 +650,7 @@ impl Msg {
             // 6..=31 control from the client (6 reserved: Viewport, phase 4).
             Msg::Viewport { .. } => 6,
             Msg::NiriRequest(_) => 7,
+            Msg::Pair { .. } => 8,
             Msg::Welcome { .. } => 32,
             Msg::Pong { .. } => 33,
             Msg::StreamStart { .. } => 34,
@@ -701,12 +710,14 @@ impl Msg {
                 height,
                 name,
                 features,
+                mac,
             } => {
                 put16(&mut w, *version);
                 put32(&mut w, *width);
                 put32(&mut w, *height);
                 put_str(&mut w, name);
                 w.push(*features);
+                w.extend_from_slice(mac);
             }
             Msg::Pong {
                 client_us,
@@ -770,6 +781,7 @@ impl Msg {
                 put32(&mut w, *raw_len);
                 w.extend_from_slice(data);
             }
+            Msg::Pair { data } => w.extend_from_slice(data),
             Msg::TileCopy {
                 frame,
                 src,
@@ -886,6 +898,7 @@ impl Msg {
                 height: r.u32()?,
                 name: r.str()?,
                 features: r.u8().unwrap_or(0),
+                mac: r.0.get(..6).map_or([0; 6], |m| m.try_into().unwrap()),
             },
             33 => Msg::Pong {
                 client_us: r.u64()?,
@@ -923,6 +936,7 @@ impl Msg {
                 raw_len: r.u32()?,
                 data: r.0.to_vec(),
             },
+            8 => Msg::Pair { data: r.0.to_vec() },
             39 => {
                 let frame = r.u32()?;
                 let src = [r.u32()?, r.u32()?, r.u32()?, r.u32()?];
@@ -1265,6 +1279,7 @@ mod tests {
             height: 1440,
             name: "DP-1".into(),
             features: 0,
+            mac: [2, 0, 0, 0xab, 0xcd, 0xef],
         });
         roundtrip(Msg::Pong {
             client_us: 5,
@@ -1331,6 +1346,9 @@ mod tests {
         roundtrip(Msg::Clipboard {
             mime: "text/plain;charset=utf-8".into(),
             data: b"hello".to_vec(),
+        });
+        roundtrip(Msg::Pair {
+            data: vec![1, 2, 3],
         });
         roundtrip(Msg::TileCopy {
             frame: 9,

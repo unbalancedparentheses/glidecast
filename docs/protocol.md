@@ -26,6 +26,21 @@ is by SHA-256 fingerprint of the certificate, as with ssh host keys:
   the connection closes; `glidecast-server allow FINGERPRINT` adds it.
   `glidecast --fingerprint-self` prints a client's own.
 
+- **Pairing with a PIN** instead of copying fingerprints. `glidecast-server pair` arms it
+  for two minutes (a `pairing` file, mode 0600, with a six-digit PIN and its expiry) and shows
+  the PIN. A client the server doesn't know may then, on its control stream, send `Pair`
+  (type 8, both directions: a step byte and its data) instead of Hello: SPAKE2 (Ed25519)
+  with the PIN as the password and the client's and server's certificate fingerprints as
+  the identities (step 0: the client's message; 1: the server's, then HMAC-SHA256(key,
+  "server" ‖ exporter); 2: HMAC-SHA256(key, "client" ‖ exporter); 3: done), where the
+  exporter is 32 bytes of the TLS session's keying material (label "glidecast pairing").
+  Each side proves it derived the same key in this TLS session, which only the PIN's holder
+  can: a man in the middle has other certificates on each side, gets one online guess and
+  nothing to try offline. Any outcome disarms pairing. On success the server appends the
+  client's fingerprint to `authorized_clients.paired` (its own file, so a read-only
+  `authorized_clients` from Home Manager stays as it is; both are read) and the client
+  writes the server's to `known_servers`.
+
 TLS 1.3 proves each side holds the private key for the certificate it shows; the pinned
 fingerprints say whose keys those are. There is no CA and no hostname check. The server
 injects input into a desktop session, so client authentication is not optional. Run it on a
@@ -104,12 +119,13 @@ addition can append fields); an unknown type is an error. Messages are at most 1
 | 1 | Hello | u16 version, u8 codecs (bits: 1 H.264, 2 HEVC, 4 AV1; the server uses the one it is set to if the client has it, else HEVC, else H.264), str name, u8 features (bits: 1 input datagrams, 2 niri; absent is 0), u16 refresh_hz (the client's display; 0 or absent: unknown) | c → s |
 | 2 | Ping | u64 client_us | c → s |
 | 3 | KeyframeRequest | u8 loss (1: something was lost, so slow down; 0: nothing decodable yet), u16 stream (absent: 0) | c → s |
+| 8 | Pair | a step byte, then its data (Security, pairing) | both, before Hello |
 | 4 | Config | u32 bitrate_kbps (the most the video may use; 0 = no cap), u16 max_fps (0 = unchanged) | c → s |
 | 5 | ClientStats | u32 frames, u32 lost, u32 latency_us (median), u32 decode_us | c → s |
 | 6 | Viewport | u32 source x, y, w, h (desktop pixels), u32 width, height (the pixels it is shown with) | c → s |
 | 7 | NiriRequest | JSON, to the end of the message (a request for niri's IPC socket) | c → s |
 | 6–31 | reserved (6: Viewport, phase 4) | | c → s |
-| 32 | Welcome | u16 version, u32 width, u32 height, str name, u8 features (those of Hello's it uses; absent is 0) | s → c |
+| 32 | Welcome | u16 version, u32 width, u32 height, str name, u8 features (those of Hello's it uses; absent is 0), 6 bytes: the Ethernet address of its default route (for Wake-on-LAN; zeros or absent: none) | s → c |
 | 33 | Pong | u64 client_us (echoed), u64 server_us | s → c |
 | 34 | StreamStart | u16 stream, u8 codec, u32 width, u32 height, u32 source x, y, w, h, u32 from_frame (the first frame id it applies to; absent is 0) | s → c |
 | 35 | ServerStats | u32 frames, u32 bytes, u32 capture_us, u32 encode_us, u32 keyframes, u32 rate_kbps (pacing), u32 target_kbps (the encoder's), u32 tile_bytes (lossless tiles), u32 display_off (1: the output's display is powered off; trailing fields absent are 0) | s → c |

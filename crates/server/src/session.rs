@@ -24,7 +24,7 @@ use crate::tiles::Tiles;
 const USAGE: &str = "usage: glidecast-server [--listen ADDR:PORT] [--output NAME] [--device PATH] \
 [--codec hevc|h264|av1] [--rc vbr|cqp|qvbr] [--bitrate KBPS] [--qp N] [--fps N] [--gop N] [--rate MBPS] [--max-rate MBPS] \
 [--refine N] [--reliable none|keyframes|all] [--shm] [--keymap LAYOUT[:VARIANT]] \
-[--view-only] [--wake-display]\n       glidecast-server allow FINGERPRINT [COMMENT]\n       glidecast-server fingerprint";
+[--view-only] [--wake-display]\n       glidecast-server pair\n       glidecast-server allow FINGERPRINT [COMMENT]\n       glidecast-server fingerprint";
 
 #[derive(Clone)]
 struct Config {
@@ -158,6 +158,24 @@ pub fn main() {
             println!("allowed {fp}");
             return;
         }
+        Some("pair") => {
+            // Arm pairing for the running server; wait until it is used or expires.
+            let pin = net::pair::arm(&dir).unwrap_or_else(|e| die(e));
+            println!(
+                "PIN {pin}: on the client, glidecast --pair THIS-HOST (within {} s)",
+                net::pair::ARMED_FOR.as_secs()
+            );
+            let start = std::time::Instant::now();
+            while net::pair::armed(&dir).is_some() && start.elapsed() < net::pair::ARMED_FOR {
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            if net::pair::armed(&dir).is_some() {
+                net::pair::disarm(&dir);
+                die("nobody paired; run it again for a new PIN");
+            }
+            println!("pairing over (the server's log says whether a client paired)");
+            return;
+        }
         Some("fingerprint") => {
             let id = Identity::load_or_create(&dir, "server").unwrap_or_else(|e| die(e));
             println!("{}", id.fingerprint());
@@ -176,7 +194,8 @@ pub fn main() {
 
 async fn serve(config: Config, dir: std::path::PathBuf) {
     let id = Identity::load_or_create(&dir, "server").unwrap_or_else(|e| die(e));
-    eprintln!("glidecast-server: fingerprint {}", id.fingerprint());
+    let server_fp = id.fingerprint();
+    eprintln!("glidecast-server: fingerprint {server_fp}");
     let socket = net::udp_socket(config.listen).unwrap_or_else(|e| die(e));
     let endpoint = quinn::Endpoint::new(
         quinn::EndpointConfig::default(),
@@ -199,6 +218,7 @@ async fn serve(config: Config, dir: std::path::PathBuf) {
             _ = term.recv() => break,
         };
         let (config, auth, current) = (config.clone(), auth.clone(), current.clone());
+        let (dir, server_fp) = (dir.clone(), server_fp.clone());
         tokio::spawn(async move {
             let remote = incoming.remote_address();
             let conn = match incoming.await {
@@ -206,6 +226,24 @@ async fn serve(config: Config, dir: std::path::PathBuf) {
                 Err(e) => return eprintln!("glidecast-server: {remote}: handshake: {e}"),
             };
             let fp = net::peer_fingerprint(&conn).unwrap_or_default();
+            if !auth.contains(&fp)
+                && let Some(pin) = net::pair::armed(&dir)
+            {
+                // Pairing armed (glidecast-server pair): this client may prove the PIN.
+                match pair(&conn, &pin, &fp, &server_fp).await {
+                    Ok(()) => {
+                        let _ = auth.add_paired(&fp, &format!("paired from {remote}"));
+                        eprintln!("glidecast-server: {remote}: client {fp} paired");
+                        conn.close(0u32.into(), b"paired");
+                    }
+                    Err(e) => {
+                        eprintln!("glidecast-server: {remote}: pairing failed: {e}");
+                        conn.close(1u32.into(), format!("pairing failed: {e}").as_bytes());
+                    }
+                }
+                net::pair::disarm(&dir);
+                return;
+            }
             if !auth.contains(&fp) {
                 eprintln!(
                     "glidecast-server: {remote}: refused client {fp}; to let it in: \
@@ -230,6 +268,36 @@ async fn serve(config: Config, dir: std::path::PathBuf) {
     }
     endpoint.wait_idle().await;
     tokio::time::sleep(Duration::from_millis(200)).await;
+}
+
+/// A client not yet let in pairs: its control stream starts with a Pair, not a Hello.
+async fn pair(
+    conn: &quinn::Connection,
+    pin: &str,
+    fp: &str,
+    server_fp: &str,
+) -> Result<(), String> {
+    let (mut send, mut recv) = tokio::time::timeout(Duration::from_secs(10), conn.accept_bi())
+        .await
+        .map_err(|_| "no control stream")?
+        .map_err(|e| e.to_string())?;
+    let mut kind = [0];
+    recv.read_exact(&mut kind)
+        .await
+        .map_err(|e| e.to_string())?;
+    let first = tokio::time::timeout(Duration::from_secs(10), net::read_msg(&mut recv))
+        .await
+        .map_err(|_| "nothing said")?
+        .map_err(|e| e.to_string())?;
+    let Some(Msg::Pair { data }) = first else {
+        return Err("not authorized, and not pairing".into());
+    };
+    tokio::time::timeout(
+        Duration::from_secs(30),
+        net::pair::server(conn, &mut send, &mut recv, &data, pin, fp, server_fp),
+    )
+    .await
+    .map_err(|_| "pairing took too long")?
 }
 
 /// The connected client, if any, and its session's state.
@@ -433,6 +501,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         height,
         name: output.clone(),
         features,
+        mac: crate::host::lan_mac(),
     };
     net::write_msg(&mut send, &welcome)
         .await

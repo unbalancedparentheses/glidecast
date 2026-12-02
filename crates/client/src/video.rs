@@ -524,8 +524,11 @@ impl Net {
                     width: w,
                     height: h,
                     features: f,
+                    mac,
                     ..
                 }) => {
+                    // Its Ethernet address, to wake it some other time.
+                    crate::hosts::remember_mac(&self.addr, mac);
                     (width, height) = (w, h);
                     datagrams = f & features & feature::INPUT_DATAGRAMS != 0;
                     clipboard = f & features & feature::CLIPBOARD != 0;

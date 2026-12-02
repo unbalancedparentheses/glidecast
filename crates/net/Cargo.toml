@@ -17,3 +17,4 @@ socket2 = "0.6"
 tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros", "io-util"] }
 # glidecast-probe only: lossless tiles.
 zstd = "0.13"
+spake2 = "0.4"
