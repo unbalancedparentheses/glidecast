@@ -86,6 +86,15 @@ pub fn typed(logical: &Key, plain: &Key, mods: ModifiersState) -> Option<char> {
     }
 }
 
+/// The character a keysym types, if it is one (the inverse of [`char_keysym`]).
+pub fn keysym_char(sym: u32) -> Option<char> {
+    match sym {
+        0x20..0x7F | 0xA0..0x100 => char::from_u32(sym),
+        s if s & 0xFF00_0000 == 0x0100_0000 => char::from_u32(s & 0x00FF_FFFF),
+        _ => None,
+    }
+}
+
 /// The keysym for a key event, or None for keys the desktop has no use for (dead keys, Fn).
 pub fn keysym(
     code: Option<KeyCode>,
@@ -243,6 +252,10 @@ mod tests {
         assert_eq!(char_keysym('é'), Some(0xE9));
         assert_eq!(char_keysym('€'), Some(0x0100_20AC));
         assert_eq!(char_keysym('\u{8}'), None);
+        for c in ['a', 'é', 'ñ', '€', ' '] {
+            assert_eq!(char_keysym(c).and_then(keysym_char), Some(c));
+        }
+        assert_eq!(keysym_char(0xFF0D), None);
     }
 
     #[test]

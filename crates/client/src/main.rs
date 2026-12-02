@@ -27,6 +27,7 @@ mod keys;
 #[cfg(target_os = "macos")]
 mod macos;
 mod niri;
+mod predict;
 mod render;
 mod stats;
 mod tiles;
@@ -178,6 +179,7 @@ fn main() {
                 regions: c.regions,
                 overview: c.overview,
                 lossless: c.lossless,
+                predict: c.predict,
             };
             (remote, c.stats, (c.width, c.height))
         }

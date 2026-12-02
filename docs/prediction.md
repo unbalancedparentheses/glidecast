@@ -5,7 +5,16 @@ or in an editor is drawn at the remote cursor at once, faint or underlined until
 picture shows it, and dropped then. mosh can do it because it runs the terminal emulator on
 both ends: it knows the cursor cell and the font. glidecast sees pixels. This note is about
 what can tell the client where the cursor is and how big a cell is, robustly, and what that
-leaves to build. Nothing here is implemented yet.
+leaves to build.
+
+**Status:** implemented in the client (`crates/client/src/predict.rs`, the state machine,
+unit-tested; drawn by `Bar::guesses` through the renderer's prediction layer), on by default,
+`GLIDECAST_PREDICT=0` turns it off. Guesses are drawn in a local font, light grey and
+underlined, centred in the learned cell: the glyph cache from lossless tiles (below) is not
+done yet (the client keeps no CPU copy of the tiles), nor colours taken from the terminal.
+`--bench` reports "key to guess drawn" and how many guesses were confirmed or wrong; use
+letters (GLIDECAST_BENCH_KEYS=61,62,63,…), since BackSpace disarms. Not measured yet (the
+desktop was offline).
 
 ## Candidates
 

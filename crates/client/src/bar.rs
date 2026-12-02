@@ -346,6 +346,42 @@ impl Bar {
         (img.px, (w, h))
     }
 
+    /// Typing prediction's characters (predict.rs): a strip of cells `cw` × `ch` device
+    /// pixels, each character in its cell, light and underlined (it is a guess), on nothing.
+    pub fn guesses(&mut self, chars: &[char], cw: f64, ch: f64) -> (Vec<u8>, (u32, u32)) {
+        let (w, h) = (
+            ((cw * chars.len() as f64).ceil() as u32).max(1),
+            (ch.ceil() as u32).max(1),
+        );
+        let mut img = Canvas {
+            px: vec![0; (w * h * 4) as usize],
+            w,
+            h,
+        };
+        let saved = self.scale;
+        self.scale = 1.0;
+        let size = (ch * 0.72) as f32;
+        let mut buf = [0u8; 4];
+        for (i, c) in chars.iter().enumerate() {
+            let t: &str = c.encode_utf8(&mut buf);
+            let tw = self.measure(t, size);
+            let x = cw * i as f64 + ((cw - tw) / 2.0).max(0.0);
+            self.text_at(&mut img, t, size, x, ch * 0.08, [200, 200, 200, 230]);
+            // The underline: a guess, not the desktop's own picture yet.
+            let thick = (ch / 14.0).max(1.0);
+            img.fill(
+                cw * i as f64 + 1.0,
+                ch - thick,
+                cw - 2.0,
+                thick,
+                0.0,
+                [200, 200, 200, 160],
+            );
+        }
+        self.scale = saved;
+        (img.px, (w, h))
+    }
+
     /// `text` with its top-left at device pixel (`x`, `top`).
     fn text_at(
         &mut self,

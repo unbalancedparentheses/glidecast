@@ -92,6 +92,7 @@ pub enum Remote {
         regions: video::Regions,
         overview: video::Slot,
         lossless: crate::tiles::Shared,
+        predict: crate::predict::Shared,
     },
 }
 
@@ -128,6 +129,9 @@ pub struct Bench {
     /// The display's refresh rate as answers arrived (macOS, while asking for 120 Hz).
     hz: Vec<f64>,
     missed: u32,
+    /// Typing prediction: key to its guess drawn, ms; and the predictor's tally at the end.
+    guessed: Vec<f64>,
+    pub predicted: (u64, u64),
 }
 
 impl Bench {
@@ -153,6 +157,8 @@ impl Bench {
             glass: vec![],
             hz: vec![],
             missed: 0,
+            guessed: vec![],
+            predicted: (0, 0),
         }
     }
 
@@ -173,6 +179,22 @@ impl Bench {
             p(0.0),
             p(1.0)
         );
+        if !self.guessed.is_empty() || self.predicted != (0, 0) {
+            let g = &mut self.guessed;
+            g.sort_by(f64::total_cmp);
+            let q = |x: f64| {
+                g.get(((g.len().max(1) - 1) as f64 * x).round() as usize)
+                    .copied()
+            };
+            println!(
+                "bench {backend}: key to guess drawn, {} samples: p50 {:?} ms, p95 {:?} ms; guesses confirmed {}, wrong {}",
+                g.len(),
+                q(0.5).map(|v| (v * 10.0).round() / 10.0),
+                q(0.95).map(|v| (v * 10.0).round() / 10.0),
+                self.predicted.0,
+                self.predicted.1
+            );
+        }
         // Key to glass: to the frame being on the screen (scan-out started), so the panel's
         // own response is all that is left out.
         let mut on: Vec<f64> = vec![];
@@ -250,6 +272,8 @@ pub struct App {
     keys_down: HashMap<KeyCode, u32>,
     /// Modifiers renamed on the way to the desktop (the config directory's `keys`).
     remap: keys::Remap,
+    /// Typing prediction's guesses drawn last time.
+    guesses_drawn: usize,
     mods: ModifiersState,
     /// Scrolling not yet sent as whole wheel clicks.
     wheel: (f64, f64),
@@ -309,6 +333,7 @@ impl App {
             buttons: 0,
             keys_down: HashMap::new(),
             remap: keys::Remap::load(&glidecast_net::config_dir()),
+            guesses_drawn: 0,
             mods: ModifiersState::empty(),
             wheel: (0.0, 0.0),
             strip: 0.0,
@@ -643,6 +668,7 @@ impl App {
                     self.keys_down.insert(c, sym);
                 }
                 self.send_key(sym, true);
+                self.predict_key(sym);
             }
             ElementState::Released => {
                 if let Some(sym) = code.and_then(|c| self.keys_down.remove(&c)) {
@@ -650,6 +676,66 @@ impl App {
                 }
             }
         }
+    }
+
+    /// Typing prediction: a key pressed. Shift alone says nothing; a character typed with no
+    /// Ctrl, Alt or Super is one to predict; anything else stops predicting.
+    fn predict_key(&self, sym: u32) {
+        let Remote::Video { predict, .. } = &self.remote;
+        if matches!(sym, 0xFFE1 | 0xFFE2 | 0xFFE5) {
+            return;
+        }
+        let plain = !(self.mods.control_key() || self.mods.alt_key() || self.mods.super_key());
+        let ch = plain.then(|| keys::keysym_char(sym)).flatten();
+        predict.lock().unwrap().key(ch, Instant::now());
+    }
+
+    /// Typing prediction's guesses, drawn over the picture where they will appear.
+    fn draw_guesses(&mut self, s: f64, wf: f64, hf: f64) {
+        let Remote::Video { predict, .. } = &self.remote;
+        let (chars, first): (Vec<char>, Option<[u32; 4]>) = {
+            let p = predict.lock().unwrap();
+            (
+                p.shown().map(|g| g.ch).collect(),
+                p.shown().next().map(|g| g.cell),
+            )
+        };
+        let renderer = self.renderer.as_mut().unwrap();
+        let Some(cell) = first else {
+            renderer.set_predict(None);
+            self.guesses_drawn = 0;
+            return;
+        };
+        // Desktop pixels to device pixels, as the picture is drawn.
+        let p = self.vp.picture();
+        let k = p.w / self.vp.desk.w * s;
+        let (cw, ch) = (f64::from(cell[2]) * k, f64::from(cell[3]) * k);
+        // A new guess: how long after its key (the benchmark).
+        if chars.len() > self.guesses_drawn
+            && let Some(b) = &mut self.bench
+            && let Some(t) = b.sent
+        {
+            b.guessed.push(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        self.guesses_drawn = chars.len();
+        let (img, size) = self.bar.guesses(&chars, cw, ch);
+        renderer.set_predict(Some((&img, size)));
+        let (x, y) = (
+            p.x * s + f64::from(cell[0]) * k,
+            p.y * s + f64::from(cell[1]) * k,
+        );
+        renderer.predict_draw = Some(Draw {
+            rect: [
+                (x / wf * 2.0 - 1.0) as f32,
+                (1.0 - y / hf * 2.0) as f32,
+                ((x + f64::from(size.0)) / wf * 2.0 - 1.0) as f32,
+                (1.0 - (y + f64::from(size.1)) / hf * 2.0) as f32,
+            ],
+            step: [0.0; 2],
+            taps: 1,
+            nearest: true,
+            bright: 1.0,
+        });
     }
 
     /// Let go of everything held, so leaving the window doesn't leave Super stuck down there.
@@ -829,6 +915,7 @@ impl App {
                     bright: 1.0,
                 }
             });
+        self.draw_guesses(s, wf, hf);
         let glass = self.renderer.as_mut().unwrap().render(desk, bar, overlay);
 
         if fresh {
@@ -925,6 +1012,10 @@ impl App {
             return true;
         }
         if b.left == 0 {
+            let Remote::Video { predict, .. } = &self.remote;
+            let p = predict.lock().unwrap();
+            b.predicted = (p.confirmed, p.wrong);
+            drop(p);
             b.report(backend);
             return false;
         }
@@ -933,6 +1024,7 @@ impl App {
         b.turn += 1;
         b.sent = Some(now);
         self.send_key(sym, true);
+        self.predict_key(sym);
         self.send_key(sym, false);
         true
     }

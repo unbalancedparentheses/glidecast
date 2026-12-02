@@ -96,7 +96,10 @@ Open UDP 7420 on the tunnel's interface only.
 | ⌃⌥ K | system shortcuts (⌘Tab, ⌘Space, ⌘\`, ⌃→, …) to the desktop or to the Mac; on by default once allowed (below) |
 | the bar | a workspace: go there; a window: focus it, centre its column, zoom onto it |
 
-Every other key goes to the desktop, ⌘ as Super (niri's Mod). Shortcuts macOS keeps for
+Every other key goes to the desktop, ⌘ as Super (niri's Mod). Typed into a terminal, a
+character shows at once at the cursor, light and underlined, until the desktop's own picture
+of it arrives (mosh-style prediction, learned from the echoes; `GLIDECAST_PREDICT=0` turns it
+off). Shortcuts macOS keeps for
 itself (⌘Tab, ⌘Space, ⌘\`, ⌘⇧3, ⌃ with an arrow or a digit) reach the desktop too once
 glidecast is allowed in System Settings › Privacy & Security › Accessibility (⌃⌥K asks for
 it; without it they stay the Mac's): an event tap takes them only while the glidecast window

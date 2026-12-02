@@ -154,6 +154,10 @@ pub struct Renderer {
     bar: Option<Quad>,
     overlay: Option<Quad>,
     overlay_uniforms: wgpu::Buffer,
+    /// Typing prediction's characters (predict.rs), and where they go this frame.
+    predict: Option<Quad>,
+    predict_uniforms: wgpu::Buffer,
+    pub predict_draw: Option<Draw>,
     yuv: Yuv,
     /// Lossless tiles (tiles.rs): their pipeline, and textures once tiles come.
     tiles: TileLayer,
@@ -365,6 +369,9 @@ impl Renderer {
             layer,
             overlay: None,
             overlay_uniforms: uniforms(),
+            predict: None,
+            predict_uniforms: uniforms(),
+            predict_draw: None,
             yuv,
             tiles: TileLayer::new(&device),
             linear: sampler(wgpu::FilterMode::Linear),
@@ -851,6 +858,25 @@ impl Renderer {
         self.write(&self.overlay.as_ref().unwrap().texture, a, data);
     }
 
+    /// Typing prediction's image (a strip of predicted characters), or None.
+    pub fn set_predict(&mut self, img: Option<(&[u8], (u32, u32))>) {
+        let Some((data, size)) = img else {
+            self.predict = None;
+            self.predict_draw = None;
+            return;
+        };
+        if self.predict.as_ref().is_none_or(|q| q.size != size) {
+            self.predict = Some(self.quad(size, &self.predict_uniforms));
+        }
+        let a = Area {
+            x: 0,
+            y: 0,
+            w: size.0 as usize,
+            h: size.1 as usize,
+        };
+        self.write(&self.predict.as_ref().unwrap().texture, a, data);
+    }
+
     /// The overlay's size in device pixels, if shown.
     pub fn overlay_size(&self) -> Option<(u32, u32)> {
         self.overlay.as_ref().map(|q| q.size)
@@ -976,6 +1002,7 @@ impl Renderer {
             pass.set_pipeline(&self.pipeline);
             for (draw, quad, buf) in [
                 (Some(desk), &self.desk, &self.desk_uniforms),
+                (self.predict_draw, &self.predict, &self.predict_uniforms),
                 (bar, &self.bar, &self.bar_uniforms),
                 (overlay, &self.overlay, &self.overlay_uniforms),
             ] {

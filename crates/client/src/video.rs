@@ -155,6 +155,8 @@ pub struct Connection {
     pub overview: Slot,
     /// Lossless tiles, when the server sends them (tiles.rs).
     pub lossless: crate::tiles::Shared,
+    /// Typing prediction, fed each main frame's damage (predict.rs).
+    pub predict: crate::predict::Shared,
 }
 
 /// Connect to the server at `addr` (host:port), trusting `fingerprint` or what
@@ -191,8 +193,13 @@ pub fn connect(
     let size = Arc::new(AtomicU32::new(0));
     let regions: Regions = Arc::default();
     let lossless: crate::tiles::Shared = Arc::default();
+    // Typing prediction unless GLIDECAST_PREDICT=0.
+    let predict: crate::predict::Shared = Arc::new(Mutex::new(crate::predict::Predictor::new(
+        std::env::var_os("GLIDECAST_PREDICT").is_some_and(|v| v == "0"),
+    )));
     let net_side = Net {
         lossless: lossless.clone(),
+        predict: predict.clone(),
         addr: addr.to_string(),
         id,
         pin: pin.clone(),
@@ -258,6 +265,7 @@ pub fn connect(
         regions,
         overview,
         lossless,
+        predict,
     })
 }
 
@@ -278,6 +286,7 @@ struct Net {
     size: Arc<AtomicU32>,
     regions: Regions,
     lossless: crate::tiles::Shared,
+    predict: crate::predict::Shared,
     /// The current session got its Welcome; a reconnect is under way.
     welcomed: std::sync::atomic::AtomicBool,
     reconnecting: std::sync::atomic::AtomicBool,
@@ -564,16 +573,19 @@ impl Net {
         let (key_tx, mut key_rx) = unbounded_channel();
         let decoder = |stream: u16, slot: &Slot| {
             let (tx, rx) = mpsc::channel::<(wire::Frame, u64)>();
-            let (slot, stats, wake, key, lossless) = (
+            let (slot, stats, wake, key, lossless, predict) = (
                 slot.clone(),
                 self.stats.clone(),
                 self.wake.clone(),
                 key_tx.clone(),
                 self.lossless.clone(),
+                self.predict.clone(),
             );
             thread::Builder::new()
                 .name(format!("decode {stream}"))
-                .spawn(move || decode_loop(codec, stream, rx, slot, stats, wake, key, lossless))
+                .spawn(move || {
+                    decode_loop(codec, stream, rx, slot, stats, wake, key, lossless, predict)
+                })
                 .unwrap();
             tx
         };
@@ -949,6 +961,7 @@ fn decode_loop(
     wake: Wake,
     key: UnboundedSender<u16>,
     lossless: crate::tiles::Shared,
+    predict: crate::predict::Shared,
 ) {
     // The overview's frames count for neither the frame rate nor decode times.
     let main = stream == wire::STREAM_MAIN;
@@ -981,6 +994,17 @@ fn decode_loop(
                 Ok((d, rest)) => {
                     if let Some(l) = lossless.lock().unwrap().as_mut() {
                         l.frame(f.head.frame, f.head.keyframe(), &d);
+                    }
+                    // What changed, for typing prediction (refinements change nothing).
+                    if main && !f.head.refine() {
+                        let rects: Option<Vec<[u32; 4]>> = match &d {
+                            Damage::All => None,
+                            Damage::Rects(r) => Some(r.iter().map(|r| r.map(u32::from)).collect()),
+                        };
+                        predict
+                            .lock()
+                            .unwrap()
+                            .frame(rects.as_deref(), Instant::now());
                     }
                     data = rest;
                 }
