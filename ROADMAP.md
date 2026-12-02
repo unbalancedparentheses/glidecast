@@ -112,8 +112,9 @@ adding up.
       changing (whole-window repaints) are kept the same way. A screen of text scrolled a
       line every 300 ms: 40 of 40 handled, tiles sent 16 125 → 2 946; scrolling fast, exact
       7 ms after the last change instead of 150 (docs/benchmark.md). Headless sway only.
-      **Off by default for now** (`GLIDECAST_SCROLL=1` on the server turns it on): on the
-      live desktop, scrolling a terminal's scrollback stopped working with it (2cb2e76).
+      (Off by default for a day, 45f1b21: scrolling a terminal had stopped working on the
+      live desktop; not this, it turned out, but the client's wheel going to where the
+      pointer last was, d02f288.)
 - [ ] ~~4:4:4 chroma~~: not possible on the RX 9060 XT: its encoder has only 4:2:0 profiles
       (HEVC Main/Main10, AV1 Profile 0; docs/benchmark.md). Lossless tiles (above) instead.
 - [ ] Mixed coding, as RDP's graphics pipeline does: text and UI regions lossless, moving
