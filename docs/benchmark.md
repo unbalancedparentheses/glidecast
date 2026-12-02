@@ -724,3 +724,33 @@ buttons held, modifiers), the client what each scroll became (pan, clicks, and w
 desktop). If the wheel arrives over the terminal and still nothing happens, it is the
 application: a TUI that turned mouse reporting on (tmux's WheelUpPane then hands it the
 wheel) and ignores it.
+
+## The picture cache (2026-12-02)
+
+`scripts/bench-stash.sh 12`: a throwaway niri nested in a headless sway (1920×1080, niri's
+animations on at the desktop's slowdown 0.8), a terminal of different text on workspaces 1
+and 2, the server on loopback and the probe with lossless tiles; the workspace switched 12
+times, 1.5 s apart, through the nested niri's socket. Times are from just before
+`niri msg action focus-workspace` (a process start included) to the probe getting the
+message.
+
+| | tiles sent | shown from the cache | action → cached picture up, p50 | action → settled, p50 |
+|---|---|---|---|---|
+| `STASH=0` | 6 630 | — | — | — |
+| with the cache (20 ms wake-up) | 527 | 11 of 12 (510 tiles each) | 23 ms | 364 ms |
+| with the cache, woken at once | 527 | 11 of 12 | **8 ms** (max 9) | 364 ms |
+
+- The first switch has nothing cached yet; each one after shows the whole workspace at once
+  (all 510 tiles) and finds all 510 still exact when niri's animation ends (~340 ms after
+  the switch; settling waits for 80 ms without a frame changing most of the screen).
+- The capture thread waited for news up to 20 ms at a time; it now has an eventfd that the
+  niri events and a new viewport ring.
+- The tiles in the end are exact against a screenshot (510 of 510; the nested niri's
+  capture comes upside down, so the screenshot is turned over to compare).
+- The real client against the same setup: switches shown from the cache, no errors; its
+  picture wasn't compared (the upside-down capture).
+- Memory: each kept workspace is a desktop-sized copy on each side (29 MB at 5120×1440),
+  at most as many as fit in 128 MB (4 there, 8 at 1920×1080).
+- Not measured: the live desktop, and a slow link (the video still carries the animation's
+  frames, held behind the cached picture).
+

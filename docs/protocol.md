@@ -133,6 +133,8 @@ addition can append fields); an unknown type is an error. Messages are at most 1
 | 37 | NiriReply | JSON, to the end: niri's answer to the oldest unanswered NiriRequest | s → c |
 | 38 | Tiles | u32 frame, u32 raw_len, then to the end the next piece of the zstd stream (below) | tiles (kind 5) |
 | 39 | TileCopy | u32 frame, u32 x, y, w, h (the rows to move), u32 dst_y (where they land), u32 count, count × u32 tile index (the tiles to show) | tiles (kind 5) |
+| 40 | TileStash | u32 frame, u64 save, u64 load (niri workspace ids; 0: none), u8 hold | tiles (kind 5) |
+| 41 | TileSettle | u32 frame, u32 count, count × u32 tile index (the tiles to show) | tiles (kind 5) |
 | 64 | PointerMotion | f32 x, f32 y (desktop pixels) | input |
 | 65 | Button | u32 evdev code (0x110 left, 0x111 right, 0x112 middle), u8 down | input |
 | 66 | Scroll | u8 axis (0 vertical, 1 horizontal), f32 value (≈ pixels, + is down/right), i32 discrete (wheel clicks, 0 for a trackpad) | input |
@@ -269,6 +271,23 @@ tiles the client has and equal to the new picture pixel for pixel. Only what scr
 to go still. With no shift, a `TileCopy` with `dst_y` equal to `y` (a move of nothing) lists
 the tiles damaged that didn't change, which stay shown: a window repainting all of itself,
 blank lines scrolling.
+
+**The picture cache** (feature bit 64, with bits 8, 32 and 2). Each side keeps, per niri
+workspace left, a copy of its tile texture (and the client, which tiles it showed). When
+niri makes another workspace active on the captured output (its event stream), the server
+sends `TileStash { save, load, hold }` on the tiles stream, in order with the rest: both put
+the texture away under `save` and, if `load` was put away, copy it back into the texture.
+Nothing stays shown; with `hold` (`load` was there), the client shows at once the tiles
+`load` showed when it was left, over whatever the video shows (niri's animation), and no
+frame's damage hides them. When frames stop changing most of the screen for 80 ms (the
+animation is over; at most 1.5 s), the server compares the capture with its copy and sends
+`TileSettle { frame, keep }`: the held tiles go, but for `keep`, shown as of `frame` as
+kept tiles are (unless a later frame damaged them). Which workspaces are kept is the same on
+both sides without saying so: the newest put away, at most `max_for(width, height)` of them
+(as many desktop-sized copies as fit in 128 MB, 1 to 8: 4 at 5120×1440), the oldest going
+first (`glidecast_proto::stash`). The server's copy of the client's texture is trusted per
+tile: where a batch of tiles written into it couldn't be sent, it isn't, and a settle never
+keeps such a tile.
 
 ## The clipboard
 

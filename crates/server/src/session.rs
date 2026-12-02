@@ -324,6 +324,16 @@ struct Shared {
     /// niri's active workspace on the captured output (0: not known), for the picture
     /// cache (feature::STASH; the niri events task keeps it).
     workspace: Arc<AtomicU64>,
+    /// Ends the capture thread's wait at once (a workspace switch, a new viewport).
+    bell: std::sync::OnceLock<crate::capture::Bell>,
+}
+
+impl Shared {
+    fn ring(&self) {
+        if let Some(b) = self.bell.get() {
+            b.ring();
+        }
+    }
 }
 
 /// A client's viewport: the desktop region (x, y, w, h) and its size in pixels.
@@ -638,6 +648,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                             } = m
                             {
                                 *shared_dg.view.lock().unwrap() = Some((source, (width, height)));
+                                shared_dg.ring();
                                 continue;
                             }
                             let _ = tx.send(m);
@@ -659,7 +670,14 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
     // niri's events to the client, and its requests to niri.
     let niri_events = niri.clone().map(|path| {
         let conn = conn.clone();
-        let track = stash.then(|| (output_name.clone(), shared.workspace.clone()));
+        let track = stash.then(|| {
+            let shared = shared.clone();
+            let on: crate::wm::OnWorkspace = Box::new(move |id| {
+                shared.workspace.store(id, Ordering::Relaxed);
+                shared.ring();
+            });
+            (output_name.clone(), on)
+        });
         tokio::spawn(async move {
             if let Err(e) = crate::wm::events(path, conn, track).await {
                 eprintln!("glidecast-server: niri events: {e}");
@@ -708,6 +726,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                 }
                 Ok(Some(Msg::Viewport { source, width, height })) => {
                     *shared.view.lock().unwrap() = Some((source, (width, height)));
+                    shared.ring();
                 }
                 Ok(Some(Msg::ClientStats(s))) => {
                     if s.lost > 0 {
@@ -860,6 +879,7 @@ fn video(
             return;
         }
     };
+    let _ = shared.bell.set(cap.bell());
     let _ = ready.send(Ok((w, h, cap.output_name.clone())));
     // Lossless tiles: still regions sent exactly (tiles.rs). The video under them then needs
     // no sharpening: no refinements.

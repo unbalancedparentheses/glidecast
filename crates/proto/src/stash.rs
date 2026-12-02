@@ -3,36 +3,47 @@
 //! [`crate::wire::Msg::TileStash`] messages in the same order to a [`Stashes`], so they
 //! keep (and drop) the same ones without saying so.
 
-/// How many workspaces are kept at most (each is a desktop-sized copy of the tiles: 29 MB
-/// at 5120×1440, on each side).
+/// How many workspaces are kept at most.
 pub const MAX: usize = 8;
+/// The most their copies take, on each side: each is a desktop-sized copy of the tiles (29
+/// MB at 5120×1440: 4 kept; 8 at 1920×1080).
+pub const BUDGET: u64 = 128 << 20;
+
+/// How many workspaces a desktop of `width` × `height` keeps (both sides work it out alike).
+pub fn max_for(width: u32, height: u32) -> usize {
+    let one = u64::from(width) * u64::from(height) * 4;
+    (BUDGET / one.max(1)).clamp(1, MAX as u64) as usize
+}
 
 /// The workspaces put away, least recently put away first.
 pub struct Stashes<T> {
     kept: Vec<(u64, T)>,
-}
-
-impl<T> Default for Stashes<T> {
-    fn default() -> Self {
-        Stashes { kept: Vec::new() }
-    }
+    max: usize,
 }
 
 impl<T> Stashes<T> {
+    /// At most `max` kept ([`max_for`]).
+    pub fn new(max: usize) -> Self {
+        Stashes {
+            kept: Vec::new(),
+            max: max.max(1),
+        }
+    }
+
     /// Whether workspace `id` is put away.
     pub fn has(&self, id: u64) -> bool {
         id != 0 && self.kept.iter().any(|(k, _)| *k == id)
     }
 
     /// Put `id`'s tiles away (replacing what was kept for it). The one put away longest ago
-    /// goes when there are more than [`MAX`]: returned, to free.
+    /// goes when there are more than its most: returned, to free.
     pub fn save(&mut self, id: u64, t: T) -> Option<T> {
         if id == 0 {
             return Some(t);
         }
         self.kept.retain(|(k, _)| *k != id);
         self.kept.push((id, t));
-        (self.kept.len() > MAX).then(|| self.kept.remove(0).1)
+        (self.kept.len() > self.max).then(|| self.kept.remove(0).1)
     }
 
     /// Take `id`'s tiles out (they are the live ones now; kept no longer).
@@ -56,7 +67,10 @@ mod tests {
 
     #[test]
     fn keeps_the_last_ones_put_away() {
-        let mut s = Stashes::default();
+        assert_eq!(max_for(5120, 1440), 4);
+        assert_eq!(max_for(1920, 1080), 8);
+        assert_eq!(max_for(16384, 16384), 1);
+        let mut s = Stashes::new(MAX);
         for id in 1..=MAX as u64 {
             assert!(s.save(id, id * 10).is_none());
         }

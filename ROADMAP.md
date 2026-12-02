@@ -95,8 +95,13 @@ adding up.
       while the view is part of the desktop), drawn under the viewport's picture: zooming out
       and panning show what lies outside as it is now (≤~100 ms old), blurred until the
       viewport's own picture comes. ~0.4 Mbit/s measured with text changing all over.
-- [ ] A client cache of every workspace and window's last picture (as RDP caches bitmaps):
-      going back to one is instant, and only what changed since is sent.
+- [x] A client cache of every workspace's last picture (as RDP caches bitmaps): going back
+      to one shows it at once (its exact tiles, over niri's animation, until it ends), and
+      only what changed since is sent (docs/protocol.md, feature bit 64). A throwaway nested
+      niri, 12 switches: the cached picture up 8 ms after niri's action, settled 364 ms
+      after (the animation), tiles sent 6 630 → 527, exact in the end. Not yet: windows
+      (only workspaces), the live desktop, and a link where it matters (the video still
+      sends the animation).
 - [x] Damage-driven: no frame when nothing changed (wlr-screencopy `copy_with_damage`).
 
 ## Phase 5: sharp text

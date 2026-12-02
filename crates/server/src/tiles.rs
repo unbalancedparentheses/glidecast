@@ -109,7 +109,7 @@ impl Tiles {
                 Vec::new()
             },
             trusted: vec![false; grid.len()],
-            stashes: Stashes::default(),
+            stashes: Stashes::new(glidecast_proto::stash::max_for(size.0, size.1)),
             broken: false,
         }
     }

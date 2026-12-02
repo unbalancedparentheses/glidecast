@@ -10,8 +10,6 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use glidecast_net::{self as net, quinn};
 use glidecast_proto::wire::{Msg, StreamKind};
@@ -122,12 +120,16 @@ pub fn error(msg: &str) -> String {
 }
 
 /// niri's event stream to the client, a message per line, until either side ends.
+/// Told the id of the workspace now active on the output followed.
+pub type OnWorkspace = Box<dyn Fn(u64) + Send + Sync>;
+
 /// niri's events to the client, as they come. `track`: an output's name, and where to keep
-/// the id of the workspace active on it (the picture cache, feature::STASH).
+/// what to call with the id of the workspace active on it whenever it says (the picture
+/// cache, feature::STASH).
 pub async fn events(
     path: PathBuf,
     conn: quinn::Connection,
-    track: Option<(String, Arc<AtomicU64>)>,
+    track: Option<(String, OnWorkspace)>,
 ) -> Result<(), String> {
     let mut workspaces = Workspaces::default();
     let s = UnixStream::connect(&path)
@@ -150,10 +152,10 @@ pub async fn events(
         if s.read_line(&mut line).await.map_err(|e| e.to_string())? == 0 {
             return Err("niri closed its event stream".into());
         }
-        if let Some((output, active)) = &track
+        if let Some((output, on)) = &track
             && let Some(id) = workspaces.event(line.trim_end(), output)
         {
-            active.store(id, Ordering::Relaxed);
+            on(id);
         }
         // A client that stopped reading them (the probe) doesn't stop the tracking.
         if let Some(o) = &mut out {

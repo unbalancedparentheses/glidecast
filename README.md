@@ -137,8 +137,9 @@ actions, input, clipboard, reconnecting after sleep or a network change, and sta
 On a metered network (a phone's hotspot, Low Data Mode) the Mac caps the video at 4 Mbit/s
 (`GLIDECAST_MAX_KBPS` sets a cap, `GLIDECAST_DATA_SAVER=0` turns it off).
 
-Next, in order: instant workspace switches and smooth strip scrolling
-from a picture cache, loss recovery without keyframes, adapters for sway and Hyprland, and
+A workspace come back to shows at once from a picture cache (each side keeps the last exact
+picture of the workspaces left). Next, in order: smooth strip scrolling
+from that cache, loss recovery without keyframes, adapters for sway and Hyprland, and
 single windows as their own streams once niri can capture them. See [ROADMAP.md](ROADMAP.md).
 
 ## Numbers

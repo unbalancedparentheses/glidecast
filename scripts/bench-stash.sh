@@ -72,9 +72,16 @@ appeared() {
 }
 sw=$(appeared)
 before=$(ls "$XDG_RUNTIME_DIR" | grep -E '^wayland-[0-9]+$' || true)
+rm -f niri.log
 WAYLAND_DISPLAY=$sw NIRI_SOCKET= nohup timeout 290 "$dir/niri/bin/niri" -c "$dir/niri.kdl" \
   > niri.log 2>&1 < /dev/null &
-export WAYLAND_DISPLAY=$(appeared)
+# niri says which display it made (a stale socket of an earlier one may share the name).
+for _ in $(seq 1 40); do
+  nd=$(grep -oE 'listening on Wayland socket: wayland-[0-9]+' niri.log | grep -oE 'wayland-[0-9]+$' || true)
+  [ -n "$nd" ] && break
+  sleep 0.5
+done
+export WAYLAND_DISPLAY=$nd
 sleep 2
 export NIRI_SOCKET=$(ls "$XDG_RUNTIME_DIR"/niri."$WAYLAND_DISPLAY".*.sock | head -1)
 niri() { "$dir/niri/bin/niri" msg "$@"; }

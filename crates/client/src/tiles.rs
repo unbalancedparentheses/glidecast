@@ -92,7 +92,7 @@ impl Lossless {
             mask: vec![0; n],
             mask_dirty: true,
             ops: Vec::new(),
-            stashes: Stashes::default(),
+            stashes: Stashes::new(glidecast_proto::stash::max_for(width, height)),
             free_slots: Vec::new(),
             slots: 0,
             holding: None,

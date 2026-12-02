@@ -160,6 +160,19 @@ pub struct Capturer {
     /// What changed in the last frame `next` returned, since the one before; None: unknown,
     /// take it as all of it (a plain copy, or a compositor that says nothing).
     damage: Option<Vec<[u32; 4]>>,
+    /// Rung (an eventfd) to end a wait at once, for `wake` to be asked again: a workspace
+    /// switch or a new viewport, instead of up to 20 ms later.
+    bell: std::sync::Arc<OwnedFd>,
+}
+
+/// Ends a [`Capturer`]'s current wait (it then checks `stop` and `wake`).
+#[derive(Clone)]
+pub struct Bell(std::sync::Arc<OwnedFd>);
+
+impl Bell {
+    pub fn ring(&self) {
+        let _ = rustix::io::write(&*self.0, &1u64.to_ne_bytes());
+    }
 }
 
 // Wayland objects and mapped buffers, used by one thread at a time: moved to another only
@@ -245,7 +258,19 @@ impl Capturer {
             last: None,
             with_damage: false,
             damage: None,
+            bell: std::sync::Arc::new(
+                rustix::event::eventfd(
+                    0,
+                    rustix::event::EventfdFlags::CLOEXEC | rustix::event::EventfdFlags::NONBLOCK,
+                )
+                .map_err(|e| format!("eventfd: {e}"))?,
+            ),
         })
+    }
+
+    /// What ends this capturer's waits early.
+    pub fn bell(&self) -> Bell {
+        Bell(self.bell.clone())
     }
 
     /// The output's refresh rate in Hz, if the compositor said.
@@ -312,7 +337,10 @@ impl Capturer {
                 continue;
             };
             let fd = guard.connection_fd();
-            let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+            let mut fds = [
+                PollFd::new(&fd, PollFlags::IN),
+                PollFd::new(&*self.bell, PollFlags::IN),
+            ];
             // Until the deadline, not past it (a pass of tiles, a refinement wait on it).
             // At most 20 ms at a time: `stop` (and a frame's wake-up) is checked between.
             let left = timeout.map_or(Duration::from_millis(20), |t| {
@@ -327,7 +355,13 @@ impl Capturer {
                 Err(rustix::io::Errno::INTR) => 0,
                 Err(e) => return Err(e.to_string()),
             };
-            if ready > 0 {
+            let rung = fds[1].revents().contains(PollFlags::IN);
+            let readable = fds[0].revents().contains(PollFlags::IN);
+            if rung {
+                let mut b = [0u8; 8];
+                let _ = rustix::io::read(&*self.bell, &mut b);
+            }
+            if ready > 0 && readable {
                 match guard.read() {
                     Ok(_) => {}
                     Err(e) if crate::wl::would_block(&e) => {}

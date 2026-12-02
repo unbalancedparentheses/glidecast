@@ -220,7 +220,7 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
     let mut t_damaged: Vec<Option<u32>> = vec![];
     // The picture cache (feature::STASH), as the client keeps it: the canvas and what was
     // shown, per workspace left; tiles held from it while a switch is shown.
-    let mut stashes: glidecast_proto::stash::Stashes<(Vec<u8>, Vec<bool>)> = Default::default();
+    let mut stashes: Option<glidecast_proto::stash::Stashes<(Vec<u8>, Vec<bool>)>> = None;
     let mut t_held: Vec<bool> = vec![];
     let mut holding: Option<Instant> = None;
     // Switches: how many tiles each showed from the cache; for each settle, the time since
@@ -550,6 +550,9 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                     let was: Vec<bool> = (0..g.len())
                         .map(|i| t_shown[i].is_some() || t_held[i])
                         .collect();
+                    let stashes = stashes.get_or_insert_with(|| {
+                        glidecast_proto::stash::Stashes::new(glidecast_proto::stash::max_for(size.0, size.1))
+                    });
                     let _ = stashes.save(*save, (canvas.clone(), was));
                     t_shown.fill(None);
                     t_held.fill(false);
