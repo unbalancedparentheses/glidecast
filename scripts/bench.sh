@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
-# Key-to-screen benchmark, VNC against video, run from the client machine (docs/benchmark.md).
+# Key-to-screen benchmark of the video path, run from the client machine (docs/benchmark.md).
 #
 # On the desktop it starts a throwaway headless sway (no outputs, no input devices, its own
 # sockets: nothing appears on the real screen, nothing reaches the real session) with a foot
-# terminal running `cat`, then wayvnc and glidecast-server on it. Here, the client types into
-# it and times each key to the first new picture on screen, over VNC and then over video.
+# terminal running `cat`, then glidecast-server on it. Here, the client types into it and
+# times each key to the first new picture on screen. (VNC was compared here until the client
+# dropped it: docs/benchmark.md has those numbers.)
 # Everything it started is stopped at the end (and is bounded by timeouts anyway).
 #
 #   scripts/bench.sh [N]                  N keys each (default 40): x and BackSpace by turns
 #   FILL=1 KEYS=ff0d scripts/bench.sh     fill the terminal with text first; Enter scrolls it
 #   LOCAL=1 scripts/bench.sh              the server from this working tree (copied over)
-#   ONLY=video scripts/bench.sh           one backend (vnc or video)
-#   DUMP=1 ONLY=video scripts/bench.sh    after the keys, what the client's desktop texture
+#   DUMP=1 scripts/bench.sh               after the keys, what the client's desktop texture
 #                                         holds against a screenshot of the test desktop:
 #                                         how many 64x64 tiles are pixel-exact (lossless tiles)
 #
@@ -33,20 +33,18 @@ if [ -n "${LOCAL:-}" ]; then
     "$(git rev-parse --show-toplevel)/" "$DESKTOP:.cache/glidecast-bench-src/"
   FLAKE=path:.cache/glidecast-bench-src
 fi
-PORT=7421 VNC=5911 TUNNEL=5912
+PORT=7421
 export GLIDECAST_BENCH_KEYS=${KEYS:-78,ff08}
 
 stop() {
-  kill "${tunnel:-}" 2>/dev/null || true
   ssh "$DESKTOP" bash -s <<'REMOTE'
 pkill -f '[g]lidecast-bench/server/bin/glidecast-server' || true
-pkill -f '[g]lidecast-bench-wayvncctl' || true
 pkill -f '[g]lidecast-bench/sway.config' || true
 REMOTE
 }
 trap stop EXIT
 
-FP=$(ssh "$DESKTOP" ADDR="$ADDR" PORT=$PORT VNC=$VNC FILL="${FILL:-}" FLAKE="$FLAKE" ME="$ME" \
+FP=$(ssh "$DESKTOP" ADDR="$ADDR" PORT=$PORT FILL="${FILL:-}" FLAKE="$FLAKE" ME="$ME" \
   SERVER_ARGS="'${SERVER_ARGS:-}'" bash -s <<'REMOTE'
 set -e
 case $FLAKE in path:/*) ;; path:*) FLAKE=path:$HOME/${FLAKE#path:} ;; esac
@@ -65,8 +63,6 @@ WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDER_DRM_DEVICE=$gpu WAYLA
 sleep 4
 export WAYLAND_DISPLAY=$(comm -13 <(echo "$before") <(ls "$XDG_RUNTIME_DIR" | grep -E '^wayland-[0-9]+$') | head -1)
 echo "$WAYLAND_DISPLAY" > display
-nohup timeout 290 nix shell nixpkgs#wayvnc -c wayvnc -C /dev/null \
-  -S "$XDG_RUNTIME_DIR/glidecast-bench-wayvncctl" 127.0.0.1 "$VNC" > wayvnc.log 2>&1 < /dev/null &
 nix build -o server "$FLAKE#server" >&2
 # Its own identity and clients ($XDG_CONFIG_HOME/glidecast, in this directory).
 "$dir/server/bin/glidecast-server" allow "$ME" bench >/dev/null
@@ -87,18 +83,11 @@ REMOTE
 )
 
 
-ssh -f -N -o ExitOnForwardFailure=yes -L $TUNNEL:localhost:$VNC "$DESKTOP"
-tunnel=$(pgrep -f "L $TUNNEL:localhost:$VNC" | head -1)
-if [ "${ONLY:-vnc}" = vnc ]; then
-  "$CLIENT" --port $TUNNEL --bench "$N" 2>&1 | grep '^bench' || echo "vnc: no result"
-fi
 if [ -n "${DUMP:-}" ]; then
   export GLIDECAST_DUMP=$(mktemp -t glidecast-dump).ppm
 fi
-if [ "${ONLY:-video}" = video ]; then
-  "$CLIENT" --video "$ADDR:$PORT" --fingerprint "$FP" --bench "$N" 2>&1 \
-    | grep -E "${GREP:-^bench|glidecast:}" || echo "video: no result"
-fi
+"$CLIENT" --video "$ADDR:$PORT" --fingerprint "$FP" --bench "$N" 2>&1 \
+  | grep -E "${GREP:-^bench|glidecast:}" || echo "video: no result"
 if [ -n "${DUMP:-}" ] && [ -f "$GLIDECAST_DUMP" ]; then
   shot=$(mktemp -t glidecast-shot).ppm
   ssh "$DESKTOP" 'cd ~/.cache/glidecast-bench && XDG_RUNTIME_DIR=/run/user/$(id -u) WAYLAND_DISPLAY=$(cat display) nix shell nixpkgs#grim -c grim -t ppm -' > "$shot"

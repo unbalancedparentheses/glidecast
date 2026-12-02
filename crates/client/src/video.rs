@@ -55,7 +55,7 @@ pub fn region_of(regions: &Regions, stream: u16, frame: u32) -> Option<[u32; 4]>
         .map(|(_, _, src)| *src)
 }
 
-/// Input to the desktop, from any thread; the same calls as the VNC side's.
+/// Input to the desktop, from any thread.
 pub struct Sender {
     tx: UnboundedSender<Msg>,
     dry: bool,

@@ -1,6 +1,5 @@
 //! glidecast's client: the niri desktop in a window, fitted and zoomable, with a bar of its
-//! workspaces and windows to jump to. The picture comes over VNC (wayvnc on the desktop's
-//! localhost, through an ssh tunnel; the default) or as video from glidecast-server.
+//! workspaces and windows to jump to, as video from glidecast-server.
 //!
 //!   glidecast                 the glidecast servers found (the tailnet, and those
 //!                             remembered), to pick one
@@ -8,10 +7,8 @@
 //!   glidecast --pair HOST     pair with the PIN `glidecast-server pair` shows there
 //!   glidecast --wake HOST     Wake-on-LAN (also tried when a remembered server doesn't
 //!                             answer); GLIDECAST_WAKE_CMD='ssh pi wakeonlan {mac}' from afar
-//!   glidecast --port 5901 [--host desktop]   VNC (being removed)
 //!   glidecast --fingerprint-self
 //!   glidecast --version      the version and the commit it was built from (also in the title)
-//!     --port         the local end of the tunnel to wayvnc
 //!     --video        a glidecast server (UDP port 7420 unless given)
 //!     --fingerprint  the server's certificate fingerprint; without it, the one remembered in
 //!                    known_servers, or else the first one seen (trust on first use)
@@ -31,13 +28,11 @@ mod keys;
 mod macos;
 mod niri;
 mod render;
-mod rfb;
 mod stats;
 mod tiles;
 mod video;
 #[cfg(target_os = "macos")]
 mod vt;
-mod zrle;
 
 use std::process::exit;
 use std::sync::Arc;
@@ -45,14 +40,12 @@ use std::sync::Arc;
 use winit::event_loop::EventLoop;
 
 use crate::app::{Bench, Remote, UserEvent};
-use crate::stats::Stats;
 
-const USAGE: &str = "usage: glidecast [--port N | --video HOST[:PORT] [--fingerprint HEX]] \
+const USAGE: &str = "usage: glidecast [--video HOST[:PORT] [--fingerprint HEX]] \
 [--host SSH-NAME] [--bench N]\n       glidecast --pair HOST\n       glidecast --wake HOST\n       glidecast --fingerprint-self\n       glidecast --version\n       \
 glidecast --decode-bench FILE";
 
 fn main() {
-    let mut port: Option<u16> = None;
     let mut host = String::from("desktop");
     let mut server: Option<String> = None;
     let mut fingerprint = None;
@@ -72,7 +65,6 @@ fn main() {
             return;
         }
         match (a.as_str(), args.next()) {
-            ("--port", Some(v)) => port = Some(v.parse().unwrap_or_else(|_| usage())),
             ("--pair", Some(v)) => match hosts::pair(&v) {
                 Ok(()) => return,
                 Err(e) => fail(e),
@@ -101,7 +93,7 @@ fn main() {
     }
     let dry = std::env::var_os("GLIDECAST_DRY").is_some_and(|v| !v.is_empty() && v != "0");
     // Nothing said: the servers found, to pick from.
-    if server.is_none() && port.is_none() {
+    if server.is_none() {
         server = Some(hosts::pick().unwrap_or_else(|| exit(1)));
     }
 
@@ -189,16 +181,7 @@ fn main() {
             };
             (remote, c.stats, (c.width, c.height))
         }
-        None => {
-            let c = rfb::connect(port.unwrap_or(5901), dry).unwrap_or_else(|e| fail(e));
-            let desk = (c.width, c.height);
-            let remote = Remote::Vnc {
-                sender: c.sender.clone(),
-                pending: Default::default(),
-                connection: Some(c),
-            };
-            (remote, Arc::new(Stats::new("vnc")), desk)
-        }
+        None => unreachable!("a server was picked above"),
     };
 
     let mut app = app::App::new(proxy, remote, stats, desk, host, dry, bench.map(Bench::new));

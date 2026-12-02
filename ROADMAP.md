@@ -55,7 +55,8 @@ Everything is measured against these targets:
 - [x] Client: VideoToolbox → Metal with no copies: our own VTDecompressionSession (real
       time), its IOSurface's planes sampled as Metal textures. 5.6 → 3.3 ms a frame at typing
       pace, and no upload (docs/benchmark.md).
-- [ ] Replace VNC as the default (after measuring on the home LAN).
+- [x] Replace VNC: the client's VNC backend is gone (rfb.rs, zrle.rs, `--port`); video is
+      the only path, niri through the server (ssh only as a fallback).
 
 ## Phase 3½: the latency pipeline
 

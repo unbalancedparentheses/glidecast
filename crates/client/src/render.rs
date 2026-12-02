@@ -1,5 +1,5 @@
-//! Drawing: the desktop as one texture on a quad, the bar as another. The VNC reader's changed
-//! rectangles are the only uploads; zooming and panning just move the quad.
+//! Drawing: the desktop as one texture on a quad, the bar as another. Decoded pictures go
+//! into the desktop texture; zooming and panning just move the quad.
 //!
 //! Zoomed out (5120 px into a laptop window) each screen pixel averages the desktop pixels
 //! under it, a grid of up to 6x6 samples, instead of picking one and shimmering as the picture
@@ -14,7 +14,13 @@ use winit::window::Window;
 use glidecast_proto::tiles::Grid;
 
 use crate::decode::{Nv12, Picture};
-use crate::zrle::Area;
+/// A rectangle of the desktop texture, in pixels.
+pub struct Area {
+    pub x: usize,
+    pub y: usize,
+    pub w: usize,
+    pub h: usize,
+}
 
 const SHADER: &str = r"
 struct U { rect: vec4<f32>, step: vec2<f32>, taps: i32, bright: f32 };
@@ -208,7 +214,7 @@ struct TileLayer {
     any: bool,
 }
 
-/// The texture format of both the desktop's pixels (as VNC sends them) and the bar's.
+/// The texture format of the lossless tiles and the bar.
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8Unorm;
 
 impl Renderer {
@@ -460,13 +466,6 @@ impl Renderer {
     /// A new desktop texture, black (the shader makes it opaque) until pixels arrive.
     pub fn set_desk_size(&mut self, width: usize, height: usize) {
         self.desk = Some(self.quad((width as u32, height as u32), &self.desk_uniforms));
-    }
-
-    /// New pixels for part of the desktop.
-    pub fn upload(&self, a: Area, data: &[u8]) {
-        if let Some(q) = &self.desk {
-            self.write(&q.texture, a, data);
-        }
     }
 
     /// The bar's freshly painted image.

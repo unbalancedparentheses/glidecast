@@ -118,7 +118,6 @@ otherwise the viewer says the display is off, and a key or a pointer move wakes 
 Early, and in daily use on one niri desktop from one MacBook. What works: capture, hardware
 encode and decode, the viewport and overview streams, lossless text, the niri bar and
 actions, input, clipboard, reconnecting after sleep or a network change, and stats (⌃⌥S).
-The client still has a VNC backend (`--port`), being removed.
 
 On a metered network (a phone's hotspot, Low Data Mode) the Mac caps the video at 4 Mbit/s
 (`GLIDECAST_MAX_KBPS` sets a cap, `GLIDECAST_DATA_SAVER=0` turns it off).

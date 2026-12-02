@@ -15,7 +15,7 @@
 //! Pinch and double tap are the Mac trackpad's (winit has them only there); the shortcuts and
 //! scrolling work everywhere.
 //!
-//! The picture comes from VNC (wayvnc) or from a glidecast server as video; the window works
+//! The picture comes from a glidecast server as video; the window works
 //! the same over either.
 
 use std::collections::HashMap;
@@ -36,13 +36,10 @@ use crate::bar::{self, Bar, Target};
 use crate::keys::{self, Shortcut};
 use crate::niri::{self, Niri};
 use crate::render::{Draw, Glass, Renderer};
-use crate::rfb::{self, Pending, Update};
 use crate::stats::{Stats, now_us};
 use crate::video;
 
 pub enum UserEvent {
-    /// The VNC reader has updates pending.
-    Frame,
     /// A video picture is waiting: drawn at once, not on the next redraw.
     Picture,
     /// The connection ended, and why.
@@ -88,12 +85,6 @@ struct Animation {
 
 /// Where the picture comes from and input goes.
 pub enum Remote {
-    Vnc {
-        sender: Arc<rfb::Sender>,
-        pending: Pending,
-        /// Until the window exists and its reader starts.
-        connection: Option<rfb::Connection>,
-    },
     Video {
         sender: Arc<video::Sender>,
         slot: video::Slot,
@@ -107,14 +98,12 @@ pub enum Remote {
 impl Remote {
     fn pointer(&self, x: f64, y: f64, buttons: u8) {
         match self {
-            Remote::Vnc { sender, .. } => sender.pointer(x, y, buttons),
             Remote::Video { sender, .. } => sender.pointer(x, y, buttons),
         }
     }
 
     fn key(&self, keysym: u32, down: bool) {
         match self {
-            Remote::Vnc { sender, .. } => sender.key(keysym, down),
             Remote::Video { sender, .. } => sender.key(keysym, down),
         }
     }
@@ -680,28 +669,11 @@ impl App {
         let Some(renderer) = self.renderer.as_mut() else {
             return;
         };
-        let mut resized = false;
-        // New pixels this time, and for video the picture's capture time.
+        // New pixels this time, and the picture's capture time.
         let mut fresh = false;
         let mut captured = None;
         let mut parts = None;
         match &self.remote {
-            Remote::Vnc { pending, .. } => {
-                let updates = std::mem::take(&mut *pending.lock().unwrap());
-                for u in updates {
-                    match u {
-                        Update::Resize { width, height } => {
-                            renderer.set_desk_size(width, height);
-                            self.vp.desk = Size::new(width as f64, height as f64);
-                            resized = true;
-                        }
-                        Update::Pixels { area, data } => {
-                            renderer.upload(area, &data);
-                            fresh = true;
-                        }
-                    }
-                }
-            }
             Remote::Video {
                 slot,
                 regions,
@@ -745,10 +717,6 @@ impl App {
                 }
             }
         }
-        if resized {
-            self.fit(false);
-        }
-
         if let Some(a) = &self.animation {
             let t = a.start.elapsed().as_secs_f64() / ANIMATION.as_secs_f64();
             self.vp.at = a.from.lerp(a.to, ease_out(t));
@@ -866,9 +834,7 @@ impl App {
         if fresh {
             self.active();
             let latency = captured.and_then(|c| {
-                let Remote::Video { clock, .. } = &self.remote else {
-                    return None;
-                };
+                let Remote::Video { clock, .. } = &self.remote;
                 let off = clock.lock().unwrap().offset()?;
                 Some(now_us() as i64 + off - c as i64)
             });
@@ -918,9 +884,7 @@ impl App {
     /// pixels), so it sends that and no more. At most every 100 ms; the last change always
     /// goes (`about_to_wait` comes back for it). Returns when to try again, if waiting.
     fn send_viewport(&mut self) -> Option<Instant> {
-        let Remote::Video { sender, .. } = &self.remote else {
-            return None;
-        };
+        let Remote::Video { sender, .. } = &self.remote;
         let r = self.vp.visible();
         let s = self.scale_factor() * self.vp.at.scale;
         let source = [
@@ -945,10 +909,7 @@ impl App {
 
     /// `--bench`: the next key, when it is time; false when done.
     fn bench_step(&mut self) -> bool {
-        let backend = match self.remote {
-            Remote::Vnc { .. } => "vnc",
-            Remote::Video { .. } => "video",
-        };
+        let backend = "video";
         let Some(b) = &mut self.bench else {
             return true;
         };
@@ -1019,21 +980,6 @@ impl App {
             self.vp.at = self.vp.showing(r);
         }
 
-        if let Remote::Vnc {
-            pending,
-            connection,
-            ..
-        } = &mut self.remote
-        {
-            let connection = connection.take().expect("started once");
-            let (wake, closed) = (self.proxy.clone(), self.proxy.clone());
-            connection.start(
-                pending.clone(),
-                self.stats.clone(),
-                move || drop(wake.send_event(UserEvent::Frame)),
-                move |why| drop(closed.send_event(UserEvent::Closed(why))),
-            );
-        }
         let proxy = self.proxy.clone();
         self.niri
             .start(move |ev| drop(proxy.send_event(UserEvent::Niri(ev))));
@@ -1079,7 +1025,6 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::Frame => self.redraw(),
             UserEvent::Picture => self.draw(),
             UserEvent::Closed(why) => {
                 eprintln!("glidecast: {why}");

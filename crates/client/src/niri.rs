@@ -1,6 +1,7 @@
 //! The niri side: what's on the desktop, from niri's event stream, and actions sent back.
 //! With a glidecast server that offers it (video), both go over the QUIC connection: the
-//! server talks to niri's socket, an action is one message. Otherwise (VNC), over ssh: one
+//! server talks to niri's socket, an action is one message. Otherwise (a server without
+//! niri's socket, or GLIDECAST_NIRI_SSH=1), over ssh: one
 //! long-lived `niri msg -j event-stream`, and a `niri msg action` per action. niri doesn't say where a tiled window sits on the
 //! screen (tile_pos_in_workspace_view is null for them), so to show one, glidecast focuses it
 //! and has niri centre its column: then it's in the middle, as wide as its tile.
