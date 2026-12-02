@@ -447,10 +447,12 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
     // turns them off, to compare).
     let lossless = features & wire::feature::LOSSLESS != 0
         && std::env::var_os("GLIDECAST_LOSSLESS").is_none_or(|v| v != "0");
-    // Scrolled content keeps its tiles (GLIDECAST_SCROLL=0 here: never).
+    // Scrolled content keeps its tiles: off unless GLIDECAST_SCROLL=1 here, for now (on the
+    // live desktop, scrolling a terminal's scrollback stopped working with it, 2cb2e76;
+    // being looked into).
     let scroll = lossless
         && features & wire::feature::SCROLL != 0
-        && std::env::var_os("GLIDECAST_SCROLL").is_none_or(|v| v != "0");
+        && std::env::var_os("GLIDECAST_SCROLL").is_some_and(|v| v == "1");
     // The capture side starts here: the output's size answers the Hello.
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     // The video thread's announcements (a new viewport's StreamStart) for the control stream.

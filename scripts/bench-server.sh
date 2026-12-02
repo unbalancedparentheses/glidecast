@@ -87,6 +87,8 @@ export WAYLAND_DISPLAY=$(comm -13 <(echo "$before") <(ls "$XDG_RUNTIME_DIR" | gr
 fp=$("$dir/server/bin/glidecast-server" fingerprint)
 # shellcheck disable=SC2086
 [ -n "$VERBOSE" ] && export GLIDECAST_VERBOSE=1
+# Scroll detection is off in the server unless asked for (for now): on here unless SCROLL=0.
+export GLIDECAST_SCROLL=${SCROLL:-1}
 nohup timeout 590 "$dir/server/bin/glidecast-server" --listen 127.0.0.1:7422 $SERVER_ARGS \
   > server.log 2>&1 < /dev/null &
 sleep 2
