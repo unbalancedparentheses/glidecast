@@ -111,6 +111,8 @@ mod mac {
     /// UNUserNotificationCenter can be used: we run as a bundle with an identifier.
     static BUNDLED: OnceLock<bool> = OnceLock::new();
     static SEQ: AtomicU64 = AtomicU64::new(0);
+    /// macOS said no to UNUserNotificationCenter: osascript instead.
+    static DENIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
     define_class!(
         // SAFETY: NSObject has no subclassing requirements; Delegate has no Drop.
@@ -170,8 +172,9 @@ mod mac {
         std::mem::forget(delegate); // the center holds it weakly; it lives as long as we do
         let asked = RcBlock::new(|ok: Bool, _e: *mut NSError| {
             if !ok.as_bool() {
+                DENIED.store(true, Ordering::Relaxed);
                 eprintln!(
-                    "glidecast: notifications not allowed (System Settings › Notifications › Glidecast)"
+                    "glidecast: notifications not allowed (System Settings › Notifications › Glidecast); through osascript"
                 );
             }
         });
@@ -182,7 +185,7 @@ mod mac {
     }
 
     pub fn post(n: Note) {
-        if bundled() {
+        if bundled() && !DENIED.load(Ordering::Relaxed) {
             post_bundled(n);
         } else {
             post_osascript(&n);
@@ -215,9 +218,15 @@ mod mac {
         }
         let id = NSString::from_str(&super::identifier(seq, n.window));
         let req = UNNotificationRequest::requestWithIdentifier_content_trigger(&id, &c, None);
-        let added = RcBlock::new(|e: *mut NSError| {
+        // Not allowed (denied, or macOS won't ask: an app it doesn't know as launched, a
+        // signature it dislikes): shown through osascript instead, without the click.
+        let added = RcBlock::new(move |e: *mut NSError| {
             if let Some(e) = unsafe { e.as_ref() } {
-                eprintln!("glidecast: notification: {}", e.localizedDescription());
+                eprintln!(
+                    "glidecast: notification: {}; through osascript",
+                    e.localizedDescription()
+                );
+                post_osascript(&n);
             }
         });
         UNUserNotificationCenter::currentNotificationCenter()
