@@ -1021,6 +1021,7 @@ fn decode_loop(
 /// The data saver's cap on the video: with the network metered (macOS: expensive or
 /// constrained, a phone's hotspot or Low Data Mode), the server's quality-defined bitrate
 /// stays under this.
+#[cfg(target_os = "macos")]
 const DATA_SAVER_KBPS: u32 = 4000;
 
 /// The most the server may use, kbit/s (0: no cap): GLIDECAST_MAX_KBPS, else the data
