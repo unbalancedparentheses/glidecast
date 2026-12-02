@@ -41,7 +41,11 @@ impl Decoder {
         if std::env::var_os("GLIDECAST_FFMPEG_DECODE").is_none()
             && std::env::var_os("GLIDECAST_SOFTWARE_DECODE").is_none()
         {
-            return crate::vt::Decoder::new(codec_).map(Decoder::VideoToolbox);
+            // AV1 (asked for with the server's --codec av1) goes through ffmpeg (its
+            // VideoToolbox hwaccel): vt.rs speaks HEVC and H.264.
+            if codec_ != codec::AV1 {
+                return crate::vt::Decoder::new(codec_).map(Decoder::VideoToolbox);
+            }
         }
         Ffmpeg::new(codec_).map(Decoder::Ffmpeg)
     }
@@ -235,6 +239,7 @@ pub fn codecs() -> u8 {
     for (id, bit) in [
         (ff::AVCodecID::AV_CODEC_ID_HEVC, codec::HEVC),
         (ff::AVCodecID::AV_CODEC_ID_H264, codec::H264),
+        (ff::AVCodecID::AV_CODEC_ID_AV1, codec::AV1),
     ] {
         if !unsafe { ff::avcodec_find_decoder(id) }.is_null() {
             bits |= bit;
@@ -248,6 +253,7 @@ impl Ffmpeg {
         let id = match codec_ {
             codec::HEVC => ff::AVCodecID::AV_CODEC_ID_HEVC,
             codec::H264 => ff::AVCodecID::AV_CODEC_ID_H264,
+            codec::AV1 => ff::AVCodecID::AV_CODEC_ID_AV1,
             c => return Err(format!("no decoder for codec {c}")),
         };
         unsafe {

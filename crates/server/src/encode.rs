@@ -30,6 +30,9 @@ pub type Result<T> = std::result::Result<T, String>;
 pub enum Codec {
     H264,
     Hevc,
+    /// AV1 (Profile 0). Measured worse than HEVC on this hardware (docs/benchmark.md): only
+    /// by asking for it (`--codec av1`).
+    Av1,
 }
 
 impl Codec {
@@ -37,6 +40,7 @@ impl Codec {
         match self {
             Codec::H264 => c"h264_vaapi",
             Codec::Hevc => c"hevc_vaapi",
+            Codec::Av1 => c"av1_vaapi",
         }
     }
 
@@ -45,6 +49,7 @@ impl Codec {
         match self {
             Codec::H264 => codec::H264,
             Codec::Hevc => codec::HEVC,
+            Codec::Av1 => codec::AV1,
         }
     }
 }
@@ -198,6 +203,10 @@ impl Encoder {
     /// Encode only `view.crop` of each frame, at `view.out` (None: all of it, as it is). A new
     /// crop costs nothing (the GPU's scaler reads the frame's crop fields); a new output size
     /// starts the encoder again, with a keyframe.
+    pub fn codec(&self) -> Codec {
+        self.settings.codec
+    }
+
     pub fn set_view(&mut self, view: Option<View>) {
         self.view = view;
     }

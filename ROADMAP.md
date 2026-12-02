@@ -109,8 +109,10 @@ adding up.
       (HEVC Main/Main10, AV1 Profile 0; docs/benchmark.md). Lossless tiles (above) instead.
 - [ ] Mixed coding, as RDP's graphics pipeline does: text and UI regions lossless, moving
       regions as video, chosen per region from damage history.
-- [ ] Screen-content coding: AV1 (palette, intra block copy; the RX 9060 XT encodes it, Apple
-      Silicon M3+ decodes it) measured against HEVC on terminals and editors.
+- [x] Screen-content coding: AV1 measured against HEVC on terminal clips: through Mesa's
+      VAAPI on the RX 9060 XT it is ~5 dB worse at equal size and encodes at half the speed
+      (no palette or intra block copy exposed), so HEVC stays; `--codec av1` exists
+      (docs/benchmark.md).
 
 ## Phase 6: hostile networks
 

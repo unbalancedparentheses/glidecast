@@ -99,7 +99,7 @@ addition can append fields); an unknown type is an error. Messages are at most 1
 
 | Type | Name | Body | Direction |
 |---|---|---|---|
-| 1 | Hello | u16 version, u8 codecs (bits: 1 H.264, 2 HEVC, 4 AV1), str name, u8 features (bits: 1 input datagrams, 2 niri; absent is 0), u16 refresh_hz (the client's display; 0 or absent: unknown) | c → s |
+| 1 | Hello | u16 version, u8 codecs (bits: 1 H.264, 2 HEVC, 4 AV1; the server uses the one it is set to if the client has it, else HEVC, else H.264), str name, u8 features (bits: 1 input datagrams, 2 niri; absent is 0), u16 refresh_hz (the client's display; 0 or absent: unknown) | c → s |
 | 2 | Ping | u64 client_us | c → s |
 | 3 | KeyframeRequest | u8 loss (1: something was lost, so slow down; 0: nothing decodable yet), u16 stream (absent: 0) | c → s |
 | 4 | Config | u32 bitrate_kbps, u16 max_fps (0 = unchanged) | c → s |

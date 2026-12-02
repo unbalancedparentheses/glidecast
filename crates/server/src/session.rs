@@ -22,7 +22,7 @@ use crate::pace::Pacer;
 use crate::tiles::Tiles;
 
 const USAGE: &str = "usage: glidecast-server [--listen ADDR:PORT] [--output NAME] [--device PATH] \
-[--codec hevc|h264] [--bitrate KBPS] [--qp N] [--fps N] [--gop N] [--rate MBPS] [--max-rate MBPS] \
+[--codec hevc|h264|av1] [--bitrate KBPS] [--qp N] [--fps N] [--gop N] [--rate MBPS] [--max-rate MBPS] \
 [--refine N] [--reliable none|keyframes|all] [--shm] [--keymap LAYOUT[:VARIANT]] \
 [--view-only]\n       glidecast-server allow FINGERPRINT [COMMENT]\n       glidecast-server fingerprint";
 
@@ -96,6 +96,7 @@ fn parse() -> Config {
                 c.settings.codec = match val().as_str() {
                     "hevc" | "h265" => Codec::Hevc,
                     "h264" | "avc" => Codec::H264,
+                    "av1" => Codec::Av1,
                     _ => usage(),
                 }
             }
@@ -318,6 +319,14 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         .await;
         return Err(message);
     }
+    // The codec asked for (--codec), else HEVC, else H.264: whichever the client decodes.
+    let mut config = config;
+    if let Some(c) = [config.settings.codec, Codec::Hevc, Codec::H264]
+        .into_iter()
+        .find(|c| codecs & c.wire() != 0)
+    {
+        config.settings.codec = c;
+    }
     if codecs & config.settings.codec.wire() == 0 {
         let message = format!(
             "the client can't decode {}",
@@ -350,7 +359,6 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
 
     // No more frames a second than the client's display shows (the output's own rate caps
     // it too, in the video thread).
-    let mut config = config;
     if refresh_hz > 0 {
         config.settings.max_fps = config.settings.max_fps.min(u32::from(refresh_hz));
     }
@@ -613,7 +621,7 @@ fn video(
         .lock()
         .unwrap()
         .take()
-        .filter(|w| w.since.elapsed() < WARM_FOR);
+        .filter(|w| w.since.elapsed() < WARM_FOR && w.enc.codec() == config.settings.codec);
     let started = (|| {
         if let Some(Warm {
             mut cap,

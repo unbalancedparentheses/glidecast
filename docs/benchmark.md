@@ -493,3 +493,31 @@ at the Mac's size; loopback) and `scripts/bench.sh DUMP=1` (the real client on t
   4.40 → 4.55 ms (bench-server, within noise).
 - The video's own bitrate no longer climbs with the link while tiles are on (it changed only
   at refinements); the bitrate policy is the next step.
+
+## AV1 against HEVC (2026-12-01)
+
+The RX 9060 XT encodes AV1 (Profile 0) through Mesa's VAAPI, and the M5 Max decodes it.
+Offline first: lossless clips of terminal workloads recorded from a headless sway at
+1920×1080 (wf-recorder, FFV1), each encoded with `hevc_vaapi` and `av1_vaapi` as the server
+does (no B-frames, one keyframe, async depth 1), a sweep of constant QP, and the server's VBR
+at 10 Mbit/s; PSNR in RGB against the source, encode speed from ffmpeg's wall clock.
+
+| Scrolling output, 446 frames | size | PSNR (RGB) | keyframe | encode |
+|---|---|---|---|---|
+| HEVC QP 24 | 206 kB | 50.1 dB | 190 kB | ~590 fps |
+| HEVC QP 28 | 172 kB | 46.1 dB | 158 kB | |
+| AV1 q 70 | 228 kB | 47.1 dB | 197 kB | ~300 fps |
+| AV1 q 100 | 197 kB | 44.4 dB | 171 kB | |
+| HEVC VBR 10 Mbit/s | 230 kB | 52.5 dB | 190 kB | |
+| AV1 VBR 10 Mbit/s | 319 kB | 51.6 dB | 130 kB | |
+
+At equal size HEVC is ~5 dB better on text, and encodes twice as fast; on the typing clip
+AV1 was worse still (31 dB average against HEVC's 48, the same at every quality setting: it
+doesn't converge on a still screen of text), and its smaller VBR keyframe is a blurrier one.
+End to end (`SERVER_ARGS="--codec av1" scripts/bench.sh`, the client decoding through
+ffmpeg's VideoToolbox hwaccel): server capture to sent 1.9 → 3.7 ms, key to screen p50
+14.9 → 17.3 ms; decode the same (1.9–2.0 ms).
+
+So HEVC stays the default. `--codec av1` exists for other hardware (the server takes the
+codec asked for if the client decodes it, else HEVC, else H.264); the Mac decodes it through
+ffmpeg, not vt.rs. No padding quirk showed at 1920×1080 (the decoded size was exact).
