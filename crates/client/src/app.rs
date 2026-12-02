@@ -614,12 +614,11 @@ impl App {
             }
             MouseScrollDelta::LineDelta(x, y) => (f64::from(x), f64::from(y), false),
         };
-        // Zoomed onto a window, it already fills the view: scrolling is for what's in it (a
-        // terminal's scrollback), and ⌥ pans. Zoomed anywhere else, scrolling pans, and ⌥
-        // sends it to the desktop.
+        // Scrolling is for what's under the pointer (a terminal's scrollback), zoomed or not;
+        // zoomed, ⌥ + scroll pans the view.
         let on_window = matches!(self.mode, Mode::Window(_));
         let zoomed = self.vp.at.scale > self.vp.fit_scale() * 1.01;
-        if zoomed && precise && on_window == self.mods.alt_key() {
+        if zoomed && precise && self.mods.alt_key() {
             if self.verbose {
                 eprintln!("glidecast: scroll: ({dx:.1}, {dy:.1}) pans the view (zoomed)");
             }

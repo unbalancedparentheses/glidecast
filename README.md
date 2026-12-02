@@ -88,7 +88,7 @@ Open UDP 7420 on the tunnel's interface only.
 | | |
 |---|---|
 | pinch | zoom around the pointer |
-| two-finger scroll | scrolls the window under the pointer, fitted or zoomed onto a window (⌥ pans); zoomed anywhere else, pans (⌥ scrolls) |
+| two-finger scroll | scrolls the window under the pointer, zoomed or not; zoomed, ⌥ + scroll pans |
 | sideways swipe, fitted | moves along niri's strip, a column at a time (niri: bind `Mod+WheelScrollLeft/Right` to `focus-column-left/right`) |
 | two-finger double tap | zoom onto the window under the pointer; again, back to the whole desktop |
 | ⌃⌥ 0 · 1 · = · - | fit · one desktop pixel per point · zoom in · zoom out |
