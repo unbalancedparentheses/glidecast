@@ -107,6 +107,8 @@ pub enum Shortcut {
     Bar,
     Stats,
     Quit,
+    /// System shortcuts (⌘Tab, ⌘Space, …) to the desktop or to the Mac.
+    Capture,
 }
 
 /// Ctrl+Alt (and nothing else) + key: glidecast's own.
@@ -126,8 +128,92 @@ pub fn shortcut(plain: &Key, mods: ModifiersState) -> Option<Shortcut> {
         "b" => Shortcut::Bar,
         "s" => Shortcut::Stats,
         "q" => Shortcut::Quit,
+        "k" => Shortcut::Capture,
         _ => return None,
     })
+}
+
+/// macOS event flags (CGEventFlags) the shortcut capture looks at.
+pub mod mac_flags {
+    pub const CONTROL: u64 = 0x4_0000;
+    pub const ALTERNATE: u64 = 0x8_0000;
+    pub const COMMAND: u64 = 0x10_0000;
+}
+
+/// Whether a key (a macOS virtual key code, with its flags) is one the Mac would keep for
+/// itself, to be sent to the desktop instead while the viewer is focused and capture is on:
+/// anything with ⌘ (⌘Tab, ⌘Space, ⌘`, ⌘⇧3, …: niri's Mod), and ⌃ with an arrow or a digit
+/// (Spaces, Mission Control). glidecast's own ⌃⌥ shortcuts stay local.
+pub fn system_shortcut(keycode: u16, flags: u64) -> bool {
+    use mac_flags::*;
+    if flags & COMMAND != 0 {
+        return true;
+    }
+    if flags & CONTROL != 0 && flags & ALTERNATE == 0 {
+        // Arrows (123–126) and the digit row (18–29, without 24 '=' and 27 '-').
+        return matches!(keycode, 123..=126 | 18..=23 | 25 | 26 | 28 | 29);
+    }
+    false
+}
+
+/// Modifiers swapped or renamed on the way to the desktop, from `keys` in the config
+/// directory: lines of `FROM = TO` (cmd, ctrl, alt, shift; `#` comments), e.g. `cmd = ctrl`
+/// and `ctrl = cmd` for a desktop used with Ctrl where the Mac has ⌘. Applied to the keysyms
+/// sent, left and right apart; glidecast's own shortcuts go by the keys as pressed.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Remap(Vec<(u32, u32)>);
+
+impl Remap {
+    pub fn parse(text: &str) -> Result<Remap, String> {
+        let pair = |name: &str| -> Result<[u32; 2], String> {
+            Ok(match name.trim().to_lowercase().as_str() {
+                "cmd" | "command" | "super" | "mod" => [0xFFEB, 0xFFEC],
+                "ctrl" | "control" => [0xFFE3, 0xFFE4],
+                "alt" | "option" | "opt" => [0xFFE9, 0xFFEA],
+                "shift" => [0xFFE1, 0xFFE2],
+                other => return Err(format!("unknown modifier {other:?}")),
+            })
+        };
+        let mut map = Vec::new();
+        for (n, line) in text.lines().enumerate() {
+            let line = line.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            let (from, to) = line
+                .split_once('=')
+                .ok_or_else(|| format!("line {}: expected FROM = TO", n + 1))?;
+            let (from, to) = (
+                pair(from).map_err(|e| format!("line {}: {e}", n + 1))?,
+                pair(to).map_err(|e| format!("line {}: {e}", n + 1))?,
+            );
+            map.push((from[0], to[0]));
+            map.push((from[1], to[1]));
+        }
+        Ok(Remap(map))
+    }
+
+    /// The config directory's `keys` file, if there is one (an error in it is reported, and
+    /// nothing remapped).
+    pub fn load(dir: &std::path::Path) -> Remap {
+        match std::fs::read_to_string(dir.join("keys")) {
+            Ok(t) => Remap::parse(&t).unwrap_or_else(|e| {
+                eprintln!(
+                    "glidecast: {}: {e}; no keys remapped",
+                    dir.join("keys").display()
+                );
+                Remap::default()
+            }),
+            Err(_) => Remap::default(),
+        }
+    }
+
+    pub fn apply(&self, sym: u32) -> u32 {
+        self.0
+            .iter()
+            .find(|(from, _)| *from == sym)
+            .map_or(sym, |&(_, to)| to)
+    }
 }
 
 #[cfg(test)]
@@ -188,5 +274,32 @@ mod tests {
         assert_eq!(shortcut(&ch("q"), ca | ModifiersState::SHIFT), None);
         assert_eq!(shortcut(&ch("q"), ModifiersState::SUPER), None);
         assert_eq!(shortcut(&ch("x"), ca), None);
+    }
+
+    #[test]
+    fn system_shortcuts() {
+        use mac_flags::*;
+        assert!(system_shortcut(48, COMMAND)); // ⌘Tab
+        assert!(system_shortcut(49, COMMAND)); // ⌘Space
+        assert!(system_shortcut(20, COMMAND | 0x2_0000)); // ⌘⇧3
+        assert!(system_shortcut(124, CONTROL)); // ⌃→
+        assert!(system_shortcut(18, CONTROL)); // ⌃1
+        assert!(!system_shortcut(124, CONTROL | ALTERNATE)); // ⌃⌥: glidecast's own
+        assert!(!system_shortcut(29, CONTROL | ALTERNATE)); // ⌃⌥0: fit
+        assert!(!system_shortcut(0, CONTROL)); // ⌃A: an ordinary key
+        assert!(!system_shortcut(0, 0));
+        assert!(!system_shortcut(24, CONTROL)); // ⌃=
+    }
+
+    #[test]
+    fn remap() {
+        let r = Remap::parse("# swap\ncmd = ctrl\nctrl = cmd # back\n\n").unwrap();
+        assert_eq!(r.apply(0xFFEB), 0xFFE3);
+        assert_eq!(r.apply(0xFFEC), 0xFFE4);
+        assert_eq!(r.apply(0xFFE3), 0xFFEB);
+        assert_eq!(r.apply(0x61), 0x61);
+        assert!(Remap::parse("cmd ctrl").is_err());
+        assert!(Remap::parse("cmd = hyper").is_err());
+        assert_eq!(Remap::parse("").unwrap(), Remap::default());
     }
 }

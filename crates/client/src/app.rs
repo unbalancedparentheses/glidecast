@@ -70,6 +70,14 @@ const STRIP_STEP: f64 = 60.0;
 
 const TITLE: &str = concat!("glidecast ", env!("GLIDECAST_VERSION"));
 /// `--bench`'s window, so nobody takes it for their viewer.
+/// Whether system shortcuts go to the desktop (macOS: the event tap is taking them).
+fn capturing() -> bool {
+    #[cfg(target_os = "macos")]
+    return crate::macos::capture::on();
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
 const BENCH_TITLE: &str = "glidecast BENCHMARK — test desktop, closes itself";
 
 struct Animation {
@@ -251,6 +259,8 @@ pub struct App {
     buttons: u8,
     /// Keys down on the desktop, by physical key, so each release matches its press.
     keys_down: HashMap<KeyCode, u32>,
+    /// Modifiers renamed on the way to the desktop (the config directory's `keys`).
+    remap: keys::Remap,
     mods: ModifiersState,
     /// Scrolling not yet sent as whole wheel clicks.
     wheel: (f64, f64),
@@ -309,6 +319,7 @@ impl App {
             cursor: Point::default(),
             buttons: 0,
             keys_down: HashMap::new(),
+            remap: keys::Remap::load(&glidecast_net::config_dir()),
             mods: ModifiersState::empty(),
             wheel: (0.0, 0.0),
             strip: 0.0,
@@ -339,7 +350,7 @@ impl App {
 
     fn send_key(&self, keysym: u32, down: bool) {
         self.active();
-        self.remote.key(keysym, down);
+        self.remote.key(self.remap.apply(keysym), down);
     }
 
     fn send_pointer(&self, x: f64, y: f64, buttons: u8) {
@@ -466,6 +477,18 @@ impl App {
                 self.redraw();
             }
             Shortcut::Quit => event_loop.exit(),
+            Shortcut::Capture => {
+                #[cfg(target_os = "macos")]
+                {
+                    let on = crate::macos::capture::set(!crate::macos::capture::on());
+                    eprintln!(
+                        "glidecast: system shortcuts (⌘Tab, ⌘Space, …) go to {}",
+                        if on { "the desktop" } else { "the Mac" }
+                    );
+                }
+                self.title.clear();
+                self.hover_bar();
+            }
         }
     }
 
@@ -511,11 +534,13 @@ impl App {
             None
         };
         let base = if self.bench.is_some() {
-            BENCH_TITLE
+            BENCH_TITLE.to_string()
+        } else if capturing() {
+            format!("{TITLE} — ⌘ keys to the desktop (⌃⌥K)")
         } else {
-            TITLE
+            TITLE.to_string()
         };
-        let title = tip.map_or_else(|| base.to_string(), |t| format!("{base} — {t}"));
+        let title = tip.map_or_else(|| base.clone(), |t| format!("{base} — {t}"));
         if title != self.title
             && let Some(w) = &self.window
         {
@@ -1024,8 +1049,17 @@ impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_none() {
             #[cfg(target_os = "macos")]
-            crate::macos::install_menu();
+            {
+                crate::macos::install_menu();
+                // System shortcuts to the desktop: on by default once the permission is
+                // there (never asked for here: ⌃⌥K asks). Never for a benchmark.
+                if self.bench.is_none() && crate::macos::capture::allowed() {
+                    crate::macos::capture::set(true);
+                }
+            }
             self.create_window(event_loop);
+            self.title.clear();
+            self.hover_bar();
         }
     }
 

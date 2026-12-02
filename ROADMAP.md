@@ -167,6 +167,13 @@ arrives; away from home, this is what makes it feel local.
 - [ ] Input through libei (GNOME, KDE).
 - [ ] Headless virtual outputs.
 
+## The Mac client
+
+- [x] System shortcuts to the desktop (⌘Tab, ⌘Space, ⌘\`, ⌃→, …): an event tap, only while
+      the viewer is focused, toggled with ⌃⌥K, on by default with the Accessibility
+      permission; a `keys` file renames modifiers (cmd ↔ ctrl). The tap itself is tested by
+      hand only (a test can't focus a window on the user's Mac); the mapping is unit-tested.
+
 ## Phase 10: public release
 
 - [ ] Protocol spec (`docs/protocol.md`), packaging (Nix, Homebrew), docs, demo.

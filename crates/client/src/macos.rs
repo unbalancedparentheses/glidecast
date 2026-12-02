@@ -323,6 +323,133 @@ pub fn metered() -> Option<bool> {
     }
 }
 
+/// System shortcuts to the desktop: an event tap that, while capture is on and this app is
+/// the active one with a key window, takes the keys macOS would keep (⌘Tab, ⌘Space, ⌘`,
+/// ⌃→, …; [`crate::keys::system_shortcut`]) before the system does and hands them to our
+/// window as ordinary key events (so they go to the desktop like any other). Any other key,
+/// and every key while another app is active, passes untouched. Needs the Accessibility
+/// permission (System Settings › Privacy & Security › Accessibility); without it nothing is
+/// taken and those shortcuts stay the Mac's.
+pub mod capture {
+    use std::ffi::c_void;
+    use std::ptr::{NonNull, null_mut};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSEvent};
+    use objc2_core_foundation::{CFMachPort, CFRunLoop, kCFRunLoopCommonModes};
+    use objc2_core_graphics::{
+        CGEvent, CGEventField, CGEventTapLocation, CGEventTapOptions, CGEventTapPlacement,
+        CGEventTapProxy, CGEventType,
+    };
+
+    static ON: AtomicBool = AtomicBool::new(false);
+    static TAP: AtomicPtr<CFMachPort> = AtomicPtr::new(null_mut());
+
+    /// Whether the permission is there (no prompt).
+    pub fn allowed() -> bool {
+        objc2_core_graphics::CGPreflightPostEventAccess()
+    }
+
+    /// Whether keys are being taken (capture on and the tap running).
+    pub fn on() -> bool {
+        ON.load(Ordering::Relaxed) && !TAP.load(Ordering::Relaxed).is_null()
+    }
+
+    /// Turn capture on or off. On without the permission asks macOS for it (its own dialog,
+    /// once) and stays off: true if capture is now on.
+    pub fn set(want: bool) -> bool {
+        if !want {
+            ON.store(false, Ordering::Relaxed);
+            return false;
+        }
+        if !allowed() {
+            objc2_core_graphics::CGRequestPostEventAccess();
+            eprintln!(
+                "glidecast: to send ⌘Tab, ⌘Space and the like to the desktop, allow glidecast in \
+                 System Settings › Privacy & Security › Accessibility, then ⌃⌥K"
+            );
+            return false;
+        }
+        if TAP.load(Ordering::Relaxed).is_null() && !start() {
+            return false;
+        }
+        ON.store(true, Ordering::Relaxed);
+        true
+    }
+
+    fn start() -> bool {
+        let mask = (1u64 << CGEventType::KeyDown.0) | (1u64 << CGEventType::KeyUp.0);
+        let Some(tap) = (unsafe {
+            CGEvent::tap_create(
+                CGEventTapLocation::SessionEventTap,
+                CGEventTapPlacement::HeadInsertEventTap,
+                CGEventTapOptions::Default,
+                mask,
+                Some(callback),
+                null_mut(),
+            )
+        }) else {
+            eprintln!("glidecast: no event tap (permission?): system shortcuts stay the Mac's");
+            return false;
+        };
+        let Some(source) = CFMachPort::new_run_loop_source(None, Some(&tap), 0) else {
+            return false;
+        };
+        let Some(main) = CFRunLoop::main() else {
+            return false;
+        };
+        main.add_source(Some(&source), unsafe { kCFRunLoopCommonModes });
+        CGEvent::tap_enable(&tap, true);
+        // Lives as long as the process (so does its run loop source).
+        TAP.store(
+            objc2_core_foundation::CFRetained::into_raw(tap).as_ptr(),
+            Ordering::Relaxed,
+        );
+        std::mem::forget(source);
+        true
+    }
+
+    unsafe extern "C-unwind" fn callback(
+        _: CGEventTapProxy,
+        ty: CGEventType,
+        event: NonNull<CGEvent>,
+        _: *mut c_void,
+    ) -> *mut CGEvent {
+        let pass = event.as_ptr();
+        // macOS turns a slow tap off; turn it back on.
+        if ty == CGEventType::TapDisabledByTimeout || ty == CGEventType::TapDisabledByUserInput {
+            if let Some(tap) = unsafe { TAP.load(Ordering::Relaxed).as_ref() } {
+                CGEvent::tap_enable(tap, true);
+            }
+            return pass;
+        }
+        if !ON.load(Ordering::Relaxed) || (ty != CGEventType::KeyDown && ty != CGEventType::KeyUp) {
+            return pass;
+        }
+        let ev = unsafe { event.as_ref() };
+        let flags = CGEvent::flags(Some(ev)).0;
+        let code = CGEvent::integer_value_field(Some(ev), CGEventField::KeyboardEventKeycode);
+        if !crate::keys::system_shortcut(code as u16, flags) {
+            return pass;
+        }
+        // Only while we are the active app, into our key window: focus elsewhere, nothing
+        // is taken.
+        let Some(mtm) = MainThreadMarker::new() else {
+            return pass;
+        };
+        let app = NSApplication::sharedApplication(mtm);
+        if !app.isActive() {
+            return pass;
+        }
+        let (Some(window), Some(ns)) = (app.keyWindow(), NSEvent::eventWithCGEvent(ev)) else {
+            return pass;
+        };
+        window.sendEvent(&ns);
+        null_mut()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

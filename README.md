@@ -83,13 +83,22 @@ Open UDP 7420 on the tunnel's interface only.
 | two-finger double tap | zoom onto the window under the pointer; again, back to the whole desktop |
 | ⌃⌥ 0 · 1 · = · - | fit · one desktop pixel per point · zoom in · zoom out |
 | ⌃⌥ F · B · S · Q | follow niri's focus · the bar · stats · quit |
+| ⌃⌥ K | system shortcuts (⌘Tab, ⌘Space, ⌘\`, ⌃→, …) to the desktop or to the Mac; on by default once allowed (below) |
 | the bar | a workspace: go there; a window: focus it, centre its column, zoom onto it |
 
-Every other key goes to the desktop, ⌘ as Super (niri's Mod). The clipboard goes both ways
+Every other key goes to the desktop, ⌘ as Super (niri's Mod). Shortcuts macOS keeps for
+itself (⌘Tab, ⌘Space, ⌘\`, ⌘⇧3, ⌃ with an arrow or a digit) reach the desktop too once
+glidecast is allowed in System Settings › Privacy & Security › Accessibility (⌃⌥K asks for
+it; without it they stay the Mac's): an event tap takes them only while the glidecast window
+is the focused one, and the title says so. Modifiers can be renamed on the way in a `keys`
+file in the config directory (`~/.config/glidecast`), lines
+of `FROM = TO` (cmd, ctrl, alt, shift), e.g. `cmd = ctrl` and `ctrl = cmd`. The clipboard goes both ways
 while connected (text and images). The window title shows the version and commit
 (`glidecast --version`). `GLIDECAST_DRY=1` only watches: no input, no window-manager actions.
 
 Server options worth knowing: `--bitrate KBPS` (the floor, 10000), `--max-rate MBPS` (100),
+`--qp N` (24: the best quality the bitrate is spent on; keyframes and still screens stay
+small on a fast link),
 `--fps N` (120, capped by the viewer's display), `--view-only`, `--keymap LAYOUT[:VARIANT]`.
 
 ## Status
@@ -99,7 +108,10 @@ encode and decode, the viewport and overview streams, lossless text, the niri ba
 actions, input, clipboard, reconnecting after sleep or a network change, and stats (⌃⌥S).
 The client still has a VNC backend (`--port`), being removed.
 
-Next, in order: a quality-targeted bitrate and a data saver for metered networks, typing
+On a metered network (a phone's hotspot, Low Data Mode) the Mac caps the video at 4 Mbit/s
+(`GLIDECAST_MAX_KBPS` sets a cap, `GLIDECAST_DATA_SAVER=0` turns it off).
+
+Next, in order: typing
 prediction (mosh-style local echo), instant workspace switches and smooth strip scrolling
 from a picture cache, loss recovery without keyframes, adapters for sway and Hyprland, and
 single windows as their own streams once niri can capture them. See [ROADMAP.md](ROADMAP.md).
