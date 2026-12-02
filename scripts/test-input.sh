@@ -57,16 +57,18 @@ export WAYLAND_DISPLAY=$(comm -13 <(echo "$before") <(ls "$XDG_RUNTIME_DIR" | gr
 export GLIDECAST_FINGERPRINT=$("$dir/server/bin/glidecast-server" fingerprint)
 nohup timeout 280 "$dir/server/bin/glidecast-server" --listen 127.0.0.1:7423 > server.log 2>&1 < /dev/null &
 sleep 2
+# What foot's `cat` wrote (truncating the file under it leaves NULs where it was).
+typed() { tr -d '\0' < typed.txt; }
 probe() { timeout 60 "$dir/probe/bin/glidecast-probe" 127.0.0.1:7423 "$@" > /dev/null 2>> probe.log || true; }
 
 # 1. Text, as datagrams, through loss.
 text=$(for i in $(seq 1 20); do printf 'line %02d: The quick brown fox jumps over the lazy dog!\n' "$i"; done)
 GLIDECAST_LOSS=$LOSS GLIDECAST_PROBE_TYPE="$text"$'\n' probe 15
 sleep 1
-if [ "$(cat typed.txt)" = "$text" ]; then
+if [ "$(typed)" = "$text" ]; then
   echo "test 1 ok: 20 lines typed through ${LOSS} loss arrived exactly"
 else
-  echo "test 1 FAILED: typed text differs"; diff <(echo "$text") typed.txt | head -10
+  echo "test 1 FAILED: typed text differs"; diff <(echo "$text") <(typed) | head -10
 fi
 
 # 2. A client that dies holding x.
@@ -75,7 +77,7 @@ GLIDECAST_PROBE_HOLD=78 probe 30
 sleep 12
 GLIDECAST_PROBE_TYPE=$'\n' probe 3
 sleep 1
-n=$(tr -cd x < typed.txt | wc -c)
+n=$(typed | tr -cd x | wc -c)
 if [ "$n" -le 40 ]; then
   echo "test 2 ok: a key held by a client that vanished repeated $n times"
 else
@@ -87,7 +89,7 @@ fi
 GLIDECAST_PROBE_HOLD=78 probe 30
 GLIDECAST_PROBE_TYPE=$'\n' probe 3
 sleep 1
-n=$(tr -cd x < typed.txt | wc -c)
+n=$(typed | tr -cd x | wc -c)
 if [ "$n" -le 3 ]; then
   echo "test 3 ok: replaced by a new client, the held key went at once ($n x)"
 else
@@ -99,10 +101,10 @@ fi
 : > typed.txt
 GLIDECAST_PROBE_BURST=1 GLIDECAST_PROBE_TYPE="$text"$'\n' probe 15
 sleep 1
-if [ "$(cat typed.txt)" = "$text" ]; then
+if [ "$(typed)" = "$text" ]; then
   echo "test 4 ok: 20 lines typed in bursts with pointer motion between keys arrived exactly"
 else
-  echo "test 4 FAILED: typed in bursts, the text differs"; diff <(echo "$text") typed.txt | head -10
+  echo "test 4 FAILED: typed in bursts, the text differs"; diff <(echo "$text") <(typed) | head -10
 fi
 
 # 5. Many clients one after another (reconnects), each typing a line after a pause: every
@@ -114,10 +116,10 @@ for i in 1 2 3 4 5 6; do
 done
 sleep 1
 want=$(for i in 1 2 3 4 5 6; do echo "session $i"; done)
-if [ "$(cat typed.txt)" = "$want" ]; then
+if [ "$(typed)" = "$want" ]; then
   echo "test 5 ok: six sessions in a row each typed their line"
 else
-  echo "test 5 FAILED: sessions in a row"; diff <(echo "$want") typed.txt | head -10
+  echo "test 5 FAILED: sessions in a row"; diff <(echo "$want") <(typed) | head -10
 fi
 # 6. Characters the server's keymap (us) lacks: Spanish, accents, € (keys added to the
 #    virtual keyboard's keymap as they come).
@@ -125,10 +127,10 @@ fi
 es='¿Qué año? ¡Señor Muñoz, pingüino, café! 5 € — ÁÉÍÓÚ Ñ ü'
 GLIDECAST_PROBE_TYPE="$es"$'\n' probe 6
 sleep 1
-if [ "$(cat typed.txt)" = "$es" ]; then
+if [ "$(typed)" = "$es" ]; then
   echo "test 6 ok: Spanish and € typed exactly"
 else
-  echo "test 6 FAILED: Spanish"; diff <(echo "$es") typed.txt | head -10
+  echo "test 6 FAILED: Spanish"; diff <(echo "$es") <(typed) | head -10
 fi
 grep -E 'letting go|input:|no key for' server.log || true
 REMOTE
