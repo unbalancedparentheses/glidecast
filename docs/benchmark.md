@@ -696,3 +696,31 @@ headless sway and foot at 1920×1080, Tailscale's direct path:
   desktop's own picture and doesn't change with prediction (the runs differ by the path's
   noise). The point is the gap between the two, which grows with the round trip: not
   measured over a long path yet.
+
+## Scrolling a terminal on niri (2026-12-02)
+
+On the live desktop, two-finger scrolling over a terminal (foot running tmux, mouse on) did
+nothing at times, while the sideways swipe (Super + a sideways wheel click, a niri binding)
+worked; it seemed to work right after the viewer restarted. Not scroll detection: it
+happened with it off on both sides.
+
+`scripts/test-scroll.sh` drives a throwaway niri (nested in a headless sway; the desktop's
+Mod+Wheel bindings and tmux's WheelUpPane binding) with the real client, its trackpad
+scrolls going through what the window does with them (`--bench` keys f0000001–3), after
+accented characters, a sideways swipe and Super. Every step scrolled tmux (copy mode, 25
+lines back), and the probe's wheel did too whatever the axis events looked like (discrete
+or not, wheel or finger source): niri takes the virtual pointer's wheel. The one way found
+to make it do nothing is the pointer not being over the terminal: the wheel goes where the
+pointer last was. The client keeps the pointer where winit last reported it, and after it
+left the window (CursorLeft) that was (-1, -1), clamped to the desktop's top-left corner,
+until the pointer moved again: a window brought back to the front under a still pointer
+(⌘Tab, a Space switch) sent its scrolls there. Now, on the Mac, a scroll asks AppKit where
+the pointer is over the window; a scroll with the pointer nowhere is dropped, not sent to
+the corner.
+
+Unconfirmed as the live cause. To see it live, `GLIDECAST_VERBOSE=1` on both sides: the
+server logs every button, wheel and key it injects (with where the pointer is, keys and
+buttons held, modifiers), the client what each scroll became (pan, clicks, and where on the
+desktop). If the wheel arrives over the terminal and still nothing happens, it is the
+application: a TUI that turned mouse reporting on (tmux's WheelUpPane then hands it the
+wheel) and ignores it.

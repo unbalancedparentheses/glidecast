@@ -11,6 +11,9 @@
 #   scripts/bench.sh [N]                  N keys each (default 40): x and BackSpace by turns
 #   FILL=1 KEYS=ff0d scripts/bench.sh     fill the terminal with text first; Enter scrolls it
 #   LOCAL=1 scripts/bench.sh              the server from this working tree (copied over)
+#   SIZE=5120x1440 scripts/bench.sh       the test desktop's size (default 1920x1080)
+#   CMD='watch -n 0.05 seq 80' scripts/bench.sh   what the terminal runs (default cat)
+#   SCROLL=0 scripts/bench.sh             the server without scroll detection (on otherwise)
 #   DUMP=1 scripts/bench.sh               after the keys, what the client's desktop texture
 #                                         holds against a screenshot of the test desktop:
 #                                         how many 64x64 tiles are pixel-exact (lossless tiles)
@@ -45,27 +48,30 @@ REMOTE
 trap stop EXIT
 
 FP=$(ssh "$DESKTOP" ADDR="$ADDR" PORT=$PORT FILL="${FILL:-}" FLAKE="$FLAKE" ME="$ME" \
+  SIZE="${SIZE:-1920x1080}" CMD="$(printf '%s' "${CMD:-cat}" | base64 | tr -d '\n')" SCROLL="${SCROLL:-1}" \
   SERVER_ARGS="'${SERVER_ARGS:-}'" bash -s <<'REMOTE'
 set -e
 case $FLAKE in path:/*) ;; path:*) FLAKE=path:$HOME/${FLAKE#path:} ;; esac
 dir=~/.cache/glidecast-bench; mkdir -p "$dir"; cd "$dir"
-cat > sway.config <<'C'
-output HEADLESS-1 resolution 1920x1080 bg #202830 solid_color
+printf '%s' "$CMD" | base64 -d > cmd.sh
+cat > sway.config <<C
+output HEADLESS-1 resolution $SIZE bg #202830 solid_color
 default_border none
-exec foot -o font=monospace:size=14 cat
+exec foot -o font=monospace:size=14 sh $dir/cmd.sh
 C
 export XDG_RUNTIME_DIR=/run/user/$(id -u) XDG_CONFIG_HOME=$dir
 gpu=$(ls /dev/dri/renderD* | head -1)
 before=$(ls "$XDG_RUNTIME_DIR" | grep -E '^wayland-[0-9]+$' || true)
 WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDER_DRM_DEVICE=$gpu WAYLAND_DISPLAY= \
   SWAYSOCK=$XDG_RUNTIME_DIR/glidecast-bench-sway.sock nohup timeout 300 \
-  nix shell nixpkgs#sway nixpkgs#foot -c sway -c "$dir/sway.config" > sway.log 2>&1 < /dev/null &
+  nix shell nixpkgs#sway nixpkgs#foot nixpkgs#procps nixpkgs#tmux -c sway -c "$dir/sway.config" > sway.log 2>&1 < /dev/null &
 sleep 4
 export WAYLAND_DISPLAY=$(comm -13 <(echo "$before") <(ls "$XDG_RUNTIME_DIR" | grep -E '^wayland-[0-9]+$') | head -1)
 echo "$WAYLAND_DISPLAY" > display
 nix build -o server "$FLAKE#server" >&2
 # Its own identity and clients ($XDG_CONFIG_HOME/glidecast, in this directory).
 "$dir/server/bin/glidecast-server" allow "$ME" bench >/dev/null
+export GLIDECAST_SCROLL=$SCROLL
 # shellcheck disable=SC2086
 nohup timeout 290 "$dir/server/bin/glidecast-server" --listen "$ADDR:$PORT" $SERVER_ARGS \
   > server.log 2>&1 < /dev/null &

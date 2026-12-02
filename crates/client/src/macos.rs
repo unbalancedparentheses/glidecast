@@ -181,6 +181,24 @@ pub fn invisible(window: &winit::window::Window) {
     }
 }
 
+/// Where the pointer is over `window`'s view now (points, from its top left), asked of
+/// AppKit rather than taken from the last move winit reported: a window that came to the
+/// front under a pointer that hasn't moved since (⌘Tab, a Space switch) gets wheel events
+/// without ever having been told where the pointer is.
+pub fn pointer_in(window: &winit::window::Window) -> Option<(f64, f64)> {
+    use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    let RawWindowHandle::AppKit(h) = window.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    let view: &NSView = unsafe { h.ns_view.cast().as_ref() };
+    let w = view.window()?;
+    let p = view.convertPoint_fromView(w.mouseLocationOutsideOfEventStream(), None);
+    let b = view.bounds();
+    let y = if view.isFlipped() { p.y } else { b.size.height - p.y };
+    let inside = p.x >= 0.0 && p.x <= b.size.width && y >= 0.0 && y <= b.size.height;
+    inside.then_some((p.x, y))
+}
+
 /// The main screen's highest refresh rate (120 on ProMotion).
 pub fn max_fps() -> Option<u16> {
     let mtm = MainThreadMarker::new()?;

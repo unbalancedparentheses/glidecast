@@ -267,6 +267,8 @@ pub struct App {
 
     /// The pointer, in view points from the window's top-left.
     cursor: Point,
+    /// GLIDECAST_VERBOSE: what the trackpad's scrolls turned into.
+    verbose: bool,
     buttons: u8,
     /// Keys down on the desktop, by physical key, so each release matches its press.
     keys_down: HashMap<KeyCode, u32>,
@@ -334,6 +336,7 @@ impl App {
             shown: None,
             zoom_after_click: None,
             cursor: Point::default(),
+            verbose: std::env::var_os("GLIDECAST_VERBOSE").is_some(),
             buttons: 0,
             keys_down: HashMap::new(),
             remap: keys::Remap::load(&glidecast_net::config_dir()),
@@ -582,6 +585,22 @@ impl App {
     }
 
     fn scroll(&mut self, delta: MouseScrollDelta) {
+        // The pointer is over the window (that's where wheel events go), wherever winit last
+        // saw it: after a CursorLeft with no move since (the window came back to the front
+        // under a still pointer), the wheel went to the desktop's corner, not to the window
+        // under the pointer.
+        #[cfg(target_os = "macos")]
+        if self.bench.is_none()
+            && let Some((x, y)) = self.window.as_ref().and_then(|w| crate::macos::pointer_in(w))
+        {
+            self.cursor = Point::new(x, y);
+        }
+        if self.cursor.x < 0.0 {
+            if self.verbose {
+                eprintln!("glidecast: scroll: the pointer isn't over the picture; dropped");
+            }
+            return;
+        }
         if self.over_bar() {
             return;
         }
@@ -598,6 +617,9 @@ impl App {
         let on_window = matches!(self.mode, Mode::Window(_));
         let zoomed = self.vp.at.scale > self.vp.fit_scale() * 1.01;
         if zoomed && precise && on_window == self.mods.alt_key() {
+            if self.verbose {
+                eprintln!("glidecast: scroll: ({dx:.1}, {dy:.1}) pans the view (zoomed)");
+            }
             self.animation = None;
             if on_window {
                 self.mode = Mode::Free;
@@ -632,7 +654,20 @@ impl App {
         let k = if precise { 1.0 / 12.0 } else { 1.0 };
         self.wheel.0 += dx * k;
         self.wheel.1 += dy * k;
+        // A delta that wasn't a number would stop the wheel for good.
+        if !(self.wheel.0.is_finite() && self.wheel.1.is_finite()) {
+            self.wheel = (0.0, 0.0);
+        }
         let at = self.vp.to_desk(self.cursor);
+        if self.verbose {
+            eprintln!(
+                "glidecast: scroll: ({dx:.1}, {dy:.1}){} at desktop ({:.0}, {:.0}), {:.2} clicks pending",
+                if precise { " points" } else { " lines" },
+                at.x,
+                at.y,
+                self.wheel.1
+            );
+        }
         while self.wheel.1.abs() >= 1.0 {
             let up = self.wheel.1 > 0.0;
             self.click(if up { 8 } else { 16 }, at); // X buttons 4 (up) and 5 (down)
@@ -1048,6 +1083,25 @@ impl App {
         let sym = b.keys[b.turn % b.keys.len()];
         b.turn += 1;
         b.sent = Some(now);
+        // Not keys: a trackpad's two-finger scroll in the middle of the window, through what
+        // the window does with it (App::scroll): f0000001 up a notch (12 points), f0000002
+        // down, f0000003 a sideways swipe of one column (Mod + a sideways wheel click).
+        if let 0xF000_0001..=0xF000_0003 = sym {
+            if let Some(w) = &self.window {
+                let size = w.inner_size().to_logical::<f64>(w.scale_factor());
+                self.cursor = Point::new(size.width / 4.0, size.height / 3.0);
+            }
+            let s = self.scale_factor();
+            let (dx, dy) = match sym {
+                0xF000_0001 => (0.0, 12.0),
+                0xF000_0002 => (0.0, -12.0),
+                _ => (STRIP_STEP + 1.0, 0.0),
+            };
+            self.scroll(winit::event::MouseScrollDelta::PixelDelta(
+                winit::dpi::PhysicalPosition::new(dx * s, dy * s),
+            ));
+            return true;
+        }
         self.send_key(sym, true);
         self.predict_key(sym);
         self.send_key(sym, false);

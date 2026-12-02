@@ -371,7 +371,24 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                     && first.is_some_and(|f| f.elapsed() > Duration::from_secs(2))
                     && let Some(sym) = b.next()
                 {
-                    let keys = [true, false].map(|down| Msg::Key { keysym: sym, evdev: 0, down });
+                    // f0000001 / f0000002: a wheel click up / down over the middle of the
+                    // screen (a terminal's scrollback), not a key.
+                    let keys: Vec<Msg> = match sym {
+                        0xF000_0001 | 0xF000_0002 => {
+                            let up = sym == 0xF000_0001;
+                            vec![
+                                Msg::PointerMotion { x: size.0 as f32 / 4.0, y: size.1 as f32 / 3.0 },
+                                Msg::Scroll {
+                                    axis: 0,
+                                    value: if up { -15.0 } else { 15.0 },
+                                    discrete: if up { -1 } else { 1 },
+                                },
+                            ]
+                        }
+                        _ => [true, false]
+                            .map(|down| Msg::Key { keysym: sym, evdev: 0, down })
+                            .to_vec(),
+                    };
                     if datagrams {
                         send_datagrams(&conn, &inputs, &keys);
                     } else {

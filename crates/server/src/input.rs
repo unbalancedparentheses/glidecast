@@ -164,6 +164,10 @@ pub struct Injector {
     down: HashMap<u32, u32>,
     buttons: Vec<u32>,
     start: Instant,
+    /// GLIDECAST_VERBOSE: every button, wheel and modifier injected is logged.
+    verbose: bool,
+    /// Where the pointer was put last (desktop pixels), for the log.
+    at: (u32, u32),
 }
 
 impl Injector {
@@ -217,6 +221,8 @@ impl Injector {
             down: HashMap::new(),
             buttons: vec![],
             start: Instant::now(),
+            verbose: std::env::var_os("GLIDECAST_VERBOSE").is_some(),
+            at: (0, 0),
         })
     }
 
@@ -282,11 +288,21 @@ impl Injector {
 
     pub fn handle(&mut self, m: &Msg) {
         let t = self.time();
+        if self.verbose && !matches!(m, Msg::PointerMotion { .. }) {
+            let mods = self.state.serialize_mods(xkb::STATE_MODS_EFFECTIVE);
+            eprintln!(
+                "glidecast-server: input: {m:?} (pointer at {:?}, keys down {:?}, buttons {:?}, mods {mods:#x})",
+                self.at,
+                self.down.keys().map(|k| format!("{k:#x}")).collect::<Vec<_>>(),
+                self.buttons
+            );
+        }
         match *m {
             Msg::PointerMotion { x, y } => {
                 let (w, h) = self.size;
                 let x = x.clamp(0.0, w.saturating_sub(1) as f32) as u32;
                 let y = y.clamp(0.0, h.saturating_sub(1) as f32) as u32;
+                self.at = (x, y);
                 self.pointer.motion_absolute(t, x, y, w, h);
                 self.pointer.frame();
             }

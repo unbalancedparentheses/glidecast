@@ -24,6 +24,8 @@
 #                                               compared with a screenshot, pixel for pixel
 #   LINGER=20000 N=0 scripts/bench-server.sh    20 s more after the last key (idle, or CMD's
 #                                               output: bitrates)
+#   ALPHA=0.88 BG=... scripts/bench-server.sh   a translucent terminal (the wallpaper shows
+#                                               through: text scrolls over a picture that doesn't)
 #   BG=~/Pictures/x.png scripts/bench-server.sh  that image as the wallpaper and the terminal a
 #                                               1600x900 window over it (a desktop's mix)
 #   SCROLL=0 LOSSLESS=1 scripts/bench-server.sh  tiles without scroll detection (to compare)
@@ -49,7 +51,7 @@ SERVER=$FLAKE
 ssh "$DESKTOP" N="$N" FILL="${FILL:-}" FLAKE="$FLAKE" SERVER="$SERVER" KEYS="${KEYS:-78,ff08}" \
   SIZE="${SIZE:-1920x1080}" GAP="${GAP:-300}" SERVER_ARGS="'${SERVER_ARGS:-}'" \
   GLIDECAST_ENCODER_OPTS="'${ENCODER_OPTS:-}'" LOSS="${LOSS:-0}" \
-  INPUT_STREAM="${INPUT_STREAM:-}" VERBOSE="${VERBOSE:-}" LOSSLESS="${LOSSLESS:-}" LINGER="${LINGER:-}" VIEW="${VIEW:-}" OVERVIEW="${OVERVIEW:-}" ZOOMOUT="${ZOOMOUT:-}" BG="${BG:-}" CAP="${CAP:-}" SCROLL="${SCROLL:-}" KEYFRAMES="${KEYFRAMES:-}" PSNR="${PSNR:-}" CMD="'${CMD:-cat}'" bash -s <<'REMOTE'
+  INPUT_STREAM="${INPUT_STREAM:-}" VERBOSE="${VERBOSE:-}" LOSSLESS="${LOSSLESS:-}" LINGER="${LINGER:-}" VIEW="${VIEW:-}" OVERVIEW="${OVERVIEW:-}" ZOOMOUT="${ZOOMOUT:-}" BG="${BG:-}" CAP="${CAP:-}" SCROLL="${SCROLL:-}" KEYFRAMES="${KEYFRAMES:-}" PSNR="${PSNR:-}" ALPHA="${ALPHA:-1.0}" CMD="'${CMD:-cat}'" bash -s <<'REMOTE'
 set -e
 FLAKE=path:$HOME/${FLAKE#path:}
 case $SERVER in path:*) SERVER=$FLAKE ;; esac
@@ -68,7 +70,7 @@ cat > sway.config <<C
 output HEADLESS-1 resolution $SIZE@144Hz bg $bg
 default_border none
 $float
-exec foot -o font=monospace:size=14 sh -c '$CMD'
+exec foot -o font=monospace:size=14 -o colors.alpha=$ALPHA sh -c '$CMD'
 C
 export XDG_RUNTIME_DIR=/run/user/$(id -u) XDG_CONFIG_HOME=$dir GLIDECAST_ENCODER_OPTS
 gpu=$(ls /dev/dri/renderD* | head -1)
