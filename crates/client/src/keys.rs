@@ -134,6 +134,7 @@ pub fn shortcut(plain: &Key, mods: ModifiersState) -> Option<Shortcut> {
 }
 
 /// macOS event flags (CGEventFlags) the shortcut capture looks at.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub mod mac_flags {
     pub const CONTROL: u64 = 0x4_0000;
     pub const ALTERNATE: u64 = 0x8_0000;
@@ -144,6 +145,7 @@ pub mod mac_flags {
 /// itself, to be sent to the desktop instead while the viewer is focused and capture is on:
 /// anything with ⌘ (⌘Tab, ⌘Space, ⌘`, ⌘⇧3, …: niri's Mod), and ⌃ with an arrow or a digit
 /// (Spaces, Mission Control). glidecast's own ⌃⌥ shortcuts stay local.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub fn system_shortcut(keycode: u16, flags: u64) -> bool {
     use mac_flags::*;
     if flags & COMMAND != 0 {
