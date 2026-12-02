@@ -591,7 +591,10 @@ impl App {
         // under the pointer.
         #[cfg(target_os = "macos")]
         if self.bench.is_none()
-            && let Some((x, y)) = self.window.as_ref().and_then(|w| crate::macos::pointer_in(w))
+            && let Some((x, y)) = self
+                .window
+                .as_ref()
+                .and_then(|w| crate::macos::pointer_in(w))
         {
             self.cursor = Point::new(x, y);
         }

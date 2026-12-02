@@ -293,7 +293,10 @@ impl Injector {
             eprintln!(
                 "glidecast-server: input: {m:?} (pointer at {:?}, keys down {:?}, buttons {:?}, mods {mods:#x})",
                 self.at,
-                self.down.keys().map(|k| format!("{k:#x}")).collect::<Vec<_>>(),
+                self.down
+                    .keys()
+                    .map(|k| format!("{k:#x}"))
+                    .collect::<Vec<_>>(),
                 self.buttons
             );
         }

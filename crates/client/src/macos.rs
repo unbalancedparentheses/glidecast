@@ -194,7 +194,11 @@ pub fn pointer_in(window: &winit::window::Window) -> Option<(f64, f64)> {
     let w = view.window()?;
     let p = view.convertPoint_fromView(w.mouseLocationOutsideOfEventStream(), None);
     let b = view.bounds();
-    let y = if view.isFlipped() { p.y } else { b.size.height - p.y };
+    let y = if view.isFlipped() {
+        p.y
+    } else {
+        b.size.height - p.y
+    };
     let inside = p.x >= 0.0 && p.x <= b.size.width && y >= 0.0 && y <= b.size.height;
     inside.then_some((p.x, y))
 }
