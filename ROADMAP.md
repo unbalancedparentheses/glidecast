@@ -135,6 +135,15 @@ adding up.
 - [ ] State, not a stream (mosh's SSP): after a loss, send the newest picture, never a stale one. Done
       for a link that falls behind: capture skips to the newest picture (logged).
 - [ ] Degrade overview first, then viewport fps, then resolution.
+- [x] The desk monitor powered off by an idle daemon (swayidle → `niri msg action
+      power-off-monitors`): niri stops sending windows frame callbacks, so they stop drawing
+      and the capture freezes (copies still complete; nothing changes). The server reads the
+      connector's DPMS state from sysfs and the client says "the desktop's display is off"
+      instead of freezing silently; niri powers on at any input, glidecast's virtual
+      keyboard and pointer included (and that input resets the idle timer, so it doesn't go
+      off while used remotely); `--wake-display` powers it on as soon as it goes off while a
+      client is connected. Not observed on the live desktop yet (sysfs and niri's code
+      read; the server side unit-tested). Long term: a headless virtual output of its own.
 - [x] Survive Wi-Fi changes and sleep: QUIC keep-alive and migration (a fresh socket on
       waking), and when the connection dies the client keeps its picture, dimmed, and
       reconnects with backoff forever; the server hands a reconnecting client its warm

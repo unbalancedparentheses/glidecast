@@ -465,6 +465,9 @@ pub struct ServerStats {
     pub target_kbps: u32,
     /// Bytes of lossless tiles since the last report (absent is 0).
     pub tile_bytes: u32,
+    /// 1: the captured output's display is powered off (DPMS: an idle daemon's power-off),
+    /// so the compositor has stopped drawing most of it; any input wakes it (absent is 0).
+    pub display_off: u32,
 }
 
 /// Statistics the client sends about once a second (the server logs them).
@@ -735,6 +738,7 @@ impl Msg {
                     s.rate_kbps,
                     s.target_kbps,
                     s.tile_bytes,
+                    s.display_off,
                 ] {
                     put32(&mut w, v);
                 }
@@ -880,6 +884,7 @@ impl Msg {
                 rate_kbps: r.u32()?,
                 target_kbps: r.u32().unwrap_or(0),
                 tile_bytes: r.u32().unwrap_or(0),
+                display_off: r.u32().unwrap_or(0),
             }),
             36 => Msg::Error { message: r.str()? },
             7 => Msg::NiriRequest(r.rest()),
@@ -1242,6 +1247,7 @@ mod tests {
             rate_kbps: 10_000,
             target_kbps: 6_000,
             tile_bytes: 123,
+            display_off: 1,
         }));
         roundtrip(Msg::Error {
             message: "busy".into(),

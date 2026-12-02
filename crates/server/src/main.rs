@@ -30,6 +30,9 @@
 //!   --shm                capture to shared memory instead of dmabufs
 //!   --keymap LAYOUT[:VARIANT]  the virtual keyboard's layout (default us)
 //!   --view-only          inject no input
+//!   --wake-display       when the display powers off (an idle daemon) while a client is
+//!                        connected, power it on again (niri); otherwise the client says
+//!                        it is off, and any input from it wakes it (niri wakes on input)
 
 #[cfg(target_os = "linux")]
 mod capture;
@@ -37,6 +40,8 @@ mod capture;
 mod clipboard;
 #[cfg(target_os = "linux")]
 mod clock;
+#[cfg(target_os = "linux")]
+mod display;
 #[cfg(target_os = "linux")]
 mod encode;
 #[cfg(target_os = "linux")]

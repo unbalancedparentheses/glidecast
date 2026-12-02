@@ -99,7 +99,9 @@ while connected (text and images). The window title shows the version and commit
 Server options worth knowing: `--bitrate KBPS` (the floor, 10000), `--max-rate MBPS` (100),
 `--qp N` (24: the best quality the bitrate is spent on; keyframes and still screens stay
 small on a fast link),
-`--fps N` (120, capped by the viewer's display), `--view-only`, `--keymap LAYOUT[:VARIANT]`.
+`--fps N` (120, capped by the viewer's display), `--view-only`, `--wake-display` (power
+the desk monitor on again when an idle daemon turns it off while a client is connected;
+otherwise the viewer says the display is off, and a key or a pointer move wakes it), `--keymap LAYOUT[:VARIANT]`.
 
 ## Status
 

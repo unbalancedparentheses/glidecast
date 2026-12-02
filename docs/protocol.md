@@ -112,7 +112,7 @@ addition can append fields); an unknown type is an error. Messages are at most 1
 | 32 | Welcome | u16 version, u32 width, u32 height, str name, u8 features (those of Hello's it uses; absent is 0) | s → c |
 | 33 | Pong | u64 client_us (echoed), u64 server_us | s → c |
 | 34 | StreamStart | u16 stream, u8 codec, u32 width, u32 height, u32 source x, y, w, h, u32 from_frame (the first frame id it applies to; absent is 0) | s → c |
-| 35 | ServerStats | u32 frames, u32 bytes, u32 capture_us, u32 encode_us, u32 keyframes, u32 rate_kbps (pacing), u32 target_kbps (the encoder's), u32 tile_bytes (lossless tiles) | s → c |
+| 35 | ServerStats | u32 frames, u32 bytes, u32 capture_us, u32 encode_us, u32 keyframes, u32 rate_kbps (pacing), u32 target_kbps (the encoder's), u32 tile_bytes (lossless tiles), u32 display_off (1: the output's display is powered off; trailing fields absent are 0) | s → c |
 | 36 | Error | str message (the connection closes after it) | s → c |
 | 37 | NiriReply | JSON, to the end: niri's answer to the oldest unanswered NiriRequest | s → c |
 | 38 | Tiles | u32 frame, u32 raw_len, then to the end the next piece of the zstd stream (below) | tiles (kind 5) |

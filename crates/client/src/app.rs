@@ -797,7 +797,17 @@ impl App {
         });
         // The stats overlay, top left, repainted twice a second; or, while the connection is
         // down, a note of it in the middle.
-        if self.stats_shown || self.link_down.is_some() {
+        // The desktop's display powered off (its idle daemon): said in the middle, as a
+        // lost connection is, rather than a picture that silently stopped.
+        let display_off = self.link_down.is_none()
+            && self
+                .stats
+                .lock()
+                .unwrap()
+                .server
+                .as_ref()
+                .is_some_and(|s| s.display_off != 0);
+        if self.stats_shown || self.link_down.is_some() || display_off {
             let due = self
                 .stats_painted
                 .is_none_or(|t| t.elapsed() >= Duration::from_millis(500));
@@ -806,6 +816,10 @@ impl App {
                     Some((since, why)) => vec![
                         format!("reconnecting… {} s", since.elapsed().as_secs()),
                         why.clone(),
+                    ],
+                    None if display_off && !self.stats_shown => vec![
+                        "the desktop's display is off".into(),
+                        "a key or a pointer move wakes it".into(),
                     ],
                     None => {
                         let mut st = self.stats.lock().unwrap();
@@ -830,7 +844,7 @@ impl App {
             .overlay_size()
             .map(|(ow, oh)| {
                 let (ow, oh) = (f64::from(ow), f64::from(oh));
-                let (x, y) = if self.link_down.is_some() {
+                let (x, y) = if self.link_down.is_some() || (display_off && !self.stats_shown) {
                     (
                         ((wf - ow) / 2.0).round(),
                         ((f64::from(top) - oh) / 2.0).round(),

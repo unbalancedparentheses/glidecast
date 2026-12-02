@@ -151,6 +151,9 @@ impl Stats {
                 f64::from(s.rate_kbps) / 1000.0,
                 f64::from(s.target_kbps) / 1000.0
             ));
+            if s.display_off != 0 {
+                out.push("the desktop's display is off (a key wakes it)".into());
+            }
             if s.tile_bytes > 0 {
                 out.push(format!(
                     "lossless tiles: {:.2} Mbit/s",

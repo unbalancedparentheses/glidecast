@@ -24,7 +24,7 @@ use crate::tiles::Tiles;
 const USAGE: &str = "usage: glidecast-server [--listen ADDR:PORT] [--output NAME] [--device PATH] \
 [--codec hevc|h264|av1] [--rc vbr|cqp|qvbr] [--bitrate KBPS] [--qp N] [--fps N] [--gop N] [--rate MBPS] [--max-rate MBPS] \
 [--refine N] [--reliable none|keyframes|all] [--shm] [--keymap LAYOUT[:VARIANT]] \
-[--view-only]\n       glidecast-server allow FINGERPRINT [COMMENT]\n       glidecast-server fingerprint";
+[--view-only] [--wake-display]\n       glidecast-server allow FINGERPRINT [COMMENT]\n       glidecast-server fingerprint";
 
 #[derive(Clone)]
 struct Config {
@@ -35,6 +35,8 @@ struct Config {
     shm: bool,
     keymap: (String, String),
     view_only: bool,
+    /// Power the display on (niri) when it goes off while a client is connected.
+    wake_display: bool,
     /// Pacing, bit/s: where it starts, how high it may go.
     rate: u64,
     max_rate: u64,
@@ -80,6 +82,7 @@ fn parse() -> Config {
         shm: false,
         keymap: ("us".into(), String::new()),
         view_only: false,
+        wake_display: false,
         rate: 10_000_000,
         max_rate: 100_000_000,
         refine: 3,
@@ -129,6 +132,7 @@ fn parse() -> Config {
                 c.keymap = (l.into(), v.into());
             }
             "--view-only" => c.view_only = true,
+            "--wake-display" => c.wake_display = true,
             _ => usage(),
         }
     }
@@ -286,6 +290,7 @@ impl Accum {
             rate_kbps: (a.rate / 1000) as u32,
             target_kbps: (a.target / 1000) as u32,
             tile_bytes: 0,
+            display_off: 0,
         }
     }
 }
@@ -438,6 +443,11 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
     net::write_msg(&mut send, &start)
         .await
         .map_err(|e| e.to_string())?;
+
+    // The output's display power (DPMS), where the kernel says it.
+    let power = crate::display::Power::find(&output);
+    let mut display_off = false;
+    let output_name = output.clone();
 
     // Input: from its stream and, if agreed, from datagrams (sequence-numbered, each event
     // applied once and in order), injected on a thread of its own.
@@ -633,6 +643,20 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
             _ = tick.tick() => {
                 let mut s = shared.stats.lock().unwrap().take();
                 s.tile_bytes = shared.tile_bytes.swap(0, Ordering::Relaxed) as u32;
+                // The display powered off (an idle daemon): the client says so instead of
+                // showing a frozen picture; --wake-display powers it on again.
+                let off = power.as_ref().is_some_and(crate::display::Power::off);
+                if off != display_off {
+                    display_off = off;
+                    eprintln!(
+                        "glidecast-server: {output_name}'s display is {}",
+                        if off { "off" } else { "on" }
+                    );
+                    if off && config.wake_display {
+                        crate::display::wake().await;
+                    }
+                }
+                s.display_off = off as u32;
                 if net::write_msg(&mut send, &Msg::ServerStats(s)).await.is_err() {
                     break Ok(());
                 }
