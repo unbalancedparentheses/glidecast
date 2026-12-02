@@ -1,0 +1,85 @@
+# Typing prediction: where the cursor is
+
+Phase 7's first step is mosh's local echo: a printable key typed into a terminal at a prompt
+or in an editor is drawn at the remote cursor at once, faint or underlined until the real
+picture shows it, and dropped then. mosh can do it because it runs the terminal emulator on
+both ends: it knows the cursor cell and the font. glidecast sees pixels. This note is about
+what can tell the client where the cursor is and how big a cell is, robustly, and what that
+leaves to build. Nothing here is implemented yet.
+
+## Candidates
+
+**1. The text-input protocol (`zwp_text_input_v3`).** Applications that take text tell the
+compositor their cursor rectangle (`set_cursor_rectangle`), for input methods to place their
+candidate windows; foot sends the cursor cell, GTK and Qt the caret. niri implements text
+input and input methods (smithay's `TextInputManagerState`, `InputMethodManagerState`). But
+the rectangle reaches only an input method (`zwp_input_method_v2`), and only as
+`zwp_input_popup_surface_v2.text_input_rectangle`, in the coordinates of the popup that the
+compositor places next to it: an input method is never told where on the output that is.
+And there is one input method per seat: glidecast taking that role would push out the user's
+own (fcitx5) and change how every text field behaves. Rejected: it gives a position only
+relative to a surface we can't place, at the price of the user's IME.
+
+**2. Per-terminal integration.** foot, kitty and wezterm can report the cursor (escape
+sequences answered to the application, kitty's remote control), but only to programs running
+inside them, not to a viewer outside; and a shell hook (OSC 133 prompts, OSC 7) reaches the
+terminal, not us. It would mean one integration per terminal, inside the user's shell
+config. Rejected as the base; maybe later as a precision boost.
+
+**3. Accessibility (AT-SPI).** GTK and Qt export caret positions to AT-SPI; terminals mostly
+don't (foot doesn't implement it), and positions there are window-relative with no window
+origin on Wayland. Rejected.
+
+**4. The picture itself: learn from the echoes (chosen).** The server already sends, with
+every frame, what changed (damage rectangles, `feature::LOSSLESS`), and the client already
+has pixel-exact tiles of still regions. When a printable key goes out at time t and the next
+frame that changed anything changes only a small area (a cell or two: the glyph, the old and
+new cursor), that area is the echo: it says where the cursor was (the glyph's cell), where it
+is now (the cell to its right), and the cell's size. Two echoes in a row on one line, one cell
+apart, confirm the cell width; the cell height is the damage's height. No protocol, no
+compositor or terminal support, and it works the same in foot, kitty, a browser's text
+field (where it simply never gets two confirmations in a row and stays off).
+
+## The rules (mosh's, on pixels)
+
+- **Arm** only after two consecutive printable keys each confirmed by an echo of one cell,
+  the second exactly one cell right of the first, in the same row. Then the prediction for the
+  next key is the cell right of the last echo.
+- **Predict** a printable key (no Ctrl, Alt or Super; not Enter, Tab, arrows, BackSpace) while
+  armed: draw it at once in the predicted cell, faint, underlined.
+- **Confirm** when a frame's damage covers the predicted cell (and little else): drop the
+  drawing (the real glyph is in the video, then in the tiles), and move the prediction one cell.
+- **Disarm** on anything else: a non-printable key, a frame with damage elsewhere or larger
+  than a few cells (output, a redraw, a scroll), a prediction unconfirmed after a timeout
+  (RTT + 100 ms: a password prompt, an editor in normal mode), the pointer clicking, the
+  viewport changing, a lost frame. Everything predicted is erased; arming starts over.
+- **Several in flight**: keys typed before the echoes come are predicted one cell apart,
+  each confirmed in order; the first one that fails disarms and erases them all.
+
+## The glyphs
+
+A predicted character should look like the terminal's. The client can do better than a
+local font: every confirmed echo's cell is, once still, a lossless tile (exact pixels); a
+cache of (character → cell pixels, with the colours of that line) lets the next `e` be drawn
+with the very pixels the terminal drew. A character not seen yet is drawn with cosmic-text
+(the bar's font machinery) in a monospace face scaled to the cell height, faint: it is
+replaced within a round trip anyway.
+
+## What it needs
+
+- Client: the damage of each frame in order with the keys sent (the network thread has
+  both; the frame's `server_us`/`capture_us` against the key's send time places the echo
+  after the key), a predictor state machine (`predict.rs`: armed/disarmed, cells, the
+  pending list, the glyph cache), and an overlay pass in the renderer (a small texture per
+  predicted cell, drawn after the tiles).
+- Server: nothing new. Damage must be precise, which it is on sway and niri (wlr-screencopy
+  damage), and per frame (tiles on).
+- Tests: the predictor as a pure state machine fed (key, damage) sequences recorded from the
+  headless sway (`bench-server.sh` with VERBOSE prints damage), so every rule above is a unit
+  test; then bench.sh with a delay (GLIDECAST_LOSS-style added latency) for key-to-glyph.
+
+## Expected effect
+
+Key to glyph drops from a round trip plus encode and decode (~15 ms on the LAN, the RTT plus
+that away from home) to one frame of the client (~8 ms at 120 Hz), for steady typing in a
+terminal; the first two keys of a word after any other action still wait for the echo.

@@ -156,7 +156,10 @@ Show on the client what will very likely happen, then correct it when the real p
 arrives; away from home, this is what makes it feel local.
 
 - [ ] Typing: draw the typed character at the cursor, in the terminal's font, at once (mosh's
-      local echo), for terminals that are at a prompt or in an editor.
+      local echo), for terminals that are at a prompt or in an editor. Designed
+      ([docs/prediction.md](docs/prediction.md)): the cursor and cell size learned from the
+      echoes' damage (text-input-v3 only reaches an input method, relative to a popup it
+      can't place), armed after two confirmed echoes, glyphs from the lossless tiles.
 - [ ] Scrolling: move the picture already there at once; fill in the revealed lines as they
       arrive.
 - [ ] niri's actions (focus a column, switch workspace, move a window): played locally from
