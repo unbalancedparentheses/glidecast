@@ -1,124 +1,134 @@
 # glidecast
 
-**A map of your desktop, not a monitor cable: stream what you look at, glide over the rest.**
+**A remote desktop where the viewer decides what is streamed.**
 
-Remote desktops stream whole monitors at a fixed size. That falls apart when the desktop is
-much bigger than the screen you view it from: a 5120×1440 ultrawide, three monitors, or a
-[niri](https://github.com/YaLTeR/niri) strip that scrolls sideways forever, seen from a laptop.
+Your laptop tells the Linux desktop which part of the screen it is looking at, and at what
+size. The desktop captures just that, encodes it on its GPU and sends it over QUIC. Zooming
+and panning are instant on your side, text that stops moving becomes pixel-exact, and a bar
+of the window manager's workspaces and windows lets you jump instead of hunting.
 
-glidecast turns it around: **the viewer decides what is streamed.** Your client tells the
-Linux desktop which part it is looking at and at what size. The desktop captures and encodes
-just that, on its GPU, and sends it over QUIC. Zooming and panning happen instantly on your
-side, from a cheap live overview of everything. What stops moving sharpens to lossless. And
-because glidecast talks to the window manager, you jump to workspaces and windows instead of
-hunting for them.
+It is built for desktops much bigger than the screen you view them from: a 5120×1440
+ultrawide, several monitors, or a [niri](https://github.com/YaLTeR/niri) strip that scrolls
+sideways forever, seen from a MacBook.
 
-## What makes it different
+## Why
 
-Each idea exists somewhere; nothing puts them together, built around the viewport:
+- **Only what you look at, at your size.** A laptop window over a 5120-pixel desktop gets a
+  laptop window's worth of pixels: about half the bandwidth of streaming the whole monitor,
+  and a faster encode.
+- **Sharp text, little bandwidth.** Video for what moves; regions still for 150 ms are resent
+  as exact pixels (palette + zstd, with a memory of what was already sent). A terminal costs
+  0.1–0.6 Mbit/s.
+- **Knows your window manager.** Workspaces and windows in a bar; click one to go there and
+  zoom onto it. Your view follows focus if you want it to.
 
-| | glidecast | Moonlight / Parsec | Teradici, Citrix, Amazon DCV | VNC |
+| | glidecast | Moonlight / Sunshine | RustDesk | VNC |
 |---|---|---|---|---|
 | Hardware video, low latency over UDP | yes | yes | yes | no |
-| Text sharpens to lossless when still | yes | no (Parsec: paid 4:4:4) | yes | always lossless, slow |
+| Text pixel-exact when still | yes | no | no | yes, always (slow) |
 | Streams only the viewport, at your size | **yes** | no | no | no |
 | Live overview, instant local zoom and pan | **yes** | no | no | no |
-| Window-manager aware (workspaces, windows, focus) | **yes** | no | no | no |
-| Single windows, even off-screen, as their own streams | yes | no | Citrix (apps) | no |
-| Open source | yes | Moonlight/Sunshine | no | yes |
+| Window-manager aware (workspaces, windows) | **yes** | no | no | no |
+| Mature, many platforms | not yet | yes | yes | yes |
 
-## Status
+## Requirements
 
-Early, and working end to end. The client (`crates/client`, Rust: winit + wgpu) shows the
-desktop fitted and zoomable, with a live bar of niri's workspaces and windows, from one of two
-sources:
+- **Desktop (server):** Linux with a Wayland compositor that has `wlr-screencopy` and the
+  virtual pointer/keyboard protocols (niri, sway, Hyprland, river, …), and a GPU with VAAPI
+  encoding (AMD or Intel; tested on a Radeon RX 9060 XT). The bar needs niri for now.
+- **Viewer (client):** macOS is the main target (trackpad pinch, double tap, ProMotion,
+  hardware decode with VideoToolbox). Linux and Windows build and run, without pinch.
+- **Network:** anything; a Tailscale or other WireGuard tunnel between the two is the
+  intended setup.
 
-- **Video** (`--video HOST`): `glidecast-server` (`crates/server`, Linux) captures the output
-  with wlr-screencopy into dmabufs on the compositor's GPU, encodes HEVC with VAAPI (no
-  copies), and sends it over QUIC; the client decodes in hardware (VideoToolbox on the Mac)
-  and draws each picture the moment it is decoded. Input goes back as keysyms and pointer
-  events, injected through the virtual keyboard and pointer protocols. The protocol is in
-  [docs/protocol.md](docs/protocol.md).
-- **VNC** (the default, for now): wayvnc on the desktop, through an ssh tunnel. It is the
-  baseline the video path is measured against ([docs/benchmark.md](docs/benchmark.md)):
-  slightly quicker for a key typed into a still screen, hopeless once a whole screen changes.
+## Quick start
 
-The client runs on macOS (the primary target: trackpad pinch and double tap), Linux and
-Windows (scrolling and keyboard shortcuts; no pinch, which winit has only on the Mac). The
-server is Linux only, for compositors with wlr-screencopy and the virtual input protocols
-(niri, sway, Hyprland, …).
-
-### Trying it: video
-
-On the desktop, in the graphical session (`WAYLAND_DISPLAY` set), the server; from the client,
-its fingerprint (the server must know a client before letting it in, see docs/protocol.md):
+With Nix (flakes):
 
 ```sh
-# client
-glidecast --fingerprint-self
-# desktop
-glidecast-server allow FINGERPRINT-FROM-ABOVE
-glidecast-server --listen 100.x.y.z:7420       # its Tailscale address; UDP 7420
-# client
-glidecast --video desktop                      # port 7420 unless given
+# on the viewer: its identity, to authorise
+nix run github:unbalancedparentheses/glidecast -- --fingerprint-self
+
+# on the desktop, inside the graphical session
+nix shell github:unbalancedparentheses/glidecast#server
+glidecast-server allow FINGERPRINT
+glidecast-server --listen 100.x.y.z:7420      # its Tailscale address; UDP 7420
+
+# on the viewer
+nix run github:unbalancedparentheses/glidecast -- --video desktop
 ```
 
-The first connection trusts the server's fingerprint and remembers it (`known_servers`);
-`--fingerprint` pins it instead. As a service: the flake's `homeManagerModules.default`
-(`services.glidecast-server`), a systemd user unit in the graphical session.
+The viewer trusts the server's fingerprint the first time and remembers it
+(`~/.config/glidecast/known_servers`); `--fingerprint HEX` pins it instead. To run the
+server as a service, the flake has a Home Manager module:
 
-Server options worth knowing: `--bitrate KBPS` (default 10000, variable; the least it
-encodes at, rising with what the link carries up to `--max-rate`, 100 Mbit/s), `--fps` (120),
-`--reliable keyframes|all|none` (which frames go on reliable QUIC streams; `all` for lossy
-links), `--view-only`. `glidecast-probe HOST:PORT SECONDS` is a headless client for testing.
-
-### Trying it: VNC
-
-On the desktop, wayvnc listening on localhost:5900; then, from the client machine:
-
-```sh
-ssh -f -N -o ExitOnForwardFailure=yes -L 5901:localhost:5900 desktop
-nix run github:unbalancedparentheses/glidecast -- --port 5901 --host desktop
+```nix
+imports = [ glidecast.homeManagerModules.default ];
+services.glidecast-server = {
+  enable = true;
+  listen = "100.x.y.z:7420";
+  authorizedClients = [ "FINGERPRINT" ];
+};
 ```
 
-### Using it
+Open UDP 7420 on the tunnel's interface only.
 
-`--host` is the ssh name of the desktop, for niri's event stream and actions (over its own
-shared ssh connection). `GLIDECAST_DRY=1` only watches: no input reaches the desktop and no
-niri actions run.
+## Using it
 
 | | |
 |---|---|
 | pinch | zoom around the pointer |
-| two-finger scroll | scrolls the desktop, fitted or zoomed onto a window (⌥/Alt pans); zoomed anywhere else, pans (⌥/Alt scrolls the desktop). Fitted, a sideways swipe moves along niri's strip, a column at a time (niri binds Mod+WheelScrollLeft/Right) |
+| two-finger scroll | scrolls the window under the pointer, fitted or zoomed onto a window (⌥ pans); zoomed anywhere else, pans (⌥ scrolls) |
+| sideways swipe, fitted | moves along niri's strip, a column at a time (niri: bind `Mod+WheelScrollLeft/Right` to `focus-column-left/right`) |
 | two-finger double tap | zoom onto the window under the pointer; again, back to the whole desktop |
-| ⌃⌥ (Ctrl+Alt) 0 / 1 / = / - | fit, one desktop pixel per point, zoom in, out |
-| ⌃⌥F · ⌃⌥B · ⌃⌥S · ⌃⌥Q | follow niri's focus while zoomed on a window · the bar · stats · quit |
-| the bar | a workspace: go there, fitted; a window: focus it, centre its column, zoom onto it |
+| ⌃⌥ 0 · 1 · = · - | fit · one desktop pixel per point · zoom in · zoom out |
+| ⌃⌥ F · B · S · Q | follow niri's focus · the bar · stats · quit |
+| the bar | a workspace: go there; a window: focus it, centre its column, zoom onto it |
 
-Every other key goes to the desktop, ⌘ as Super (niri's Mod). The stats overlay (⌃⌥S, or
-`GLIDECAST_STATS=1`) shows capture-to-screen latency (video), frame rate, bitrate, round
-trip, decode time and the server's capture and encode times.
+Every other key goes to the desktop, ⌘ as Super (niri's Mod). The clipboard goes both ways
+while connected (text and images). The window title shows the version and commit
+(`glidecast --version`). `GLIDECAST_DRY=1` only watches: no input, no window-manager actions.
 
-Over video, the clipboard goes both ways (text and PNG images; macOS client): a copy on the
-Mac becomes the desktop's selection, and one on the desktop the Mac's, while connected (or
-reconnecting), never echoed back. It works next to clipsync: a copy that arrives twice is
-the same content, taken once. `GLIDECAST_CLIPBOARD=0` turns it off (docs/protocol.md).
+Server options worth knowing: `--bitrate KBPS` (the floor, 10000), `--max-rate MBPS` (100),
+`--fps N` (120, capped by the viewer's display), `--view-only`, `--keymap LAYOUT[:VARIANT]`.
 
-## Design, in brief
+## Status
 
-- **Server (Linux, Rust):** capture of an output (wlr-screencopy today; the portal and
-  PipeWire for single windows and other compositors later), zero-copy dmabuf, GPU
-  crop/scale and encode (VAAPI today; NVENC, and x264/OpenH264 when there is no GPU, later),
-  input through the wlroots virtual pointer/keyboard (libei later), and a window-manager
-  adapter (niri first).
-- **Client (Rust; macOS first, Linux and Windows too):** hardware decode (VideoToolbox to
-  Metal on the Mac) behind a small per-OS interface, presented on the next
-  refresh with no buffering; the cursor drawn locally; trackpad zoom and pan.
-- **Transport:** QUIC. Video in unreliable datagrams (paced), keyframes on reliable streams,
-  forward error correction later; input, viewport, window-manager events and lossless tiles
-  on independent reliable streams; delay-based rate control (after WebRTC's GCC) later. It runs over any network; Tailscale or
-  another WireGuard tunnel is the intended setup.
+Early, and in daily use on one niri desktop from one MacBook. What works: capture, hardware
+encode and decode, the viewport and overview streams, lossless text, the niri bar and
+actions, input, clipboard, reconnecting after sleep or a network change, and stats (⌃⌥S).
+The client still has a VNC backend (`--port`), being removed.
+
+Next, in order: a quality-targeted bitrate and a data saver for metered networks, typing
+prediction (mosh-style local echo), instant workspace switches and smooth strip scrolling
+from a picture cache, loss recovery without keyframes, adapters for sway and Hyprland, and
+single windows as their own streams once niri can capture them. See [ROADMAP.md](ROADMAP.md).
+
+## Numbers
+
+Measured on the setup above (details and method in [docs/benchmark.md](docs/benchmark.md)):
+
+| | |
+|---|---|
+| Key to screen, a few ms of network | ~14–18 ms |
+| Capture on the desktop to the Mac's screen | ~11–15 ms on a 5 ms path |
+| Scrolling a screen of text, key to screen | ~23 ms (VNC: 400–500 ms) |
+| Bandwidth fitted, text changing everywhere | ~7.8 Mbit/s (whole monitor: ~17) |
+| A terminal: typing / output / idle | 0.64 / 0.13 / ~0 Mbit/s |
+| Still text to pixel-exact | ~156 ms |
+
+## How it works
+
+- **Server (Linux, Rust):** wlr-screencopy into dmabufs on the compositor's GPU, damage-driven;
+  crop and scale to the viewer's viewport on the GPU, HEVC with VAAPI (no copies); lossless
+  tiles for still regions; input through the virtual pointer and keyboard; niri over its IPC
+  socket.
+- **Client (Rust: winit + wgpu):** VideoToolbox decoding straight into Metal textures on the
+  Mac (ffmpeg elsewhere), drawn the moment a picture is decoded; the desktop kept as one
+  texture that the viewport, overview and tiles each paint into, so zoom and pan never wait.
+- **Transport:** QUIC (quinn). Video as paced datagrams with keyframes on reliable streams,
+  input as redundant datagrams, control, tiles and clipboard on their own streams; the
+  bitrate follows the link. Specified in [docs/protocol.md](docs/protocol.md).
 
 ## License
 
