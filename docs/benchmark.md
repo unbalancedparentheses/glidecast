@@ -548,6 +548,19 @@ keys among pointer motions, all at once, pauses between lines: failed before, ex
 and six sessions in a row; `scripts/test-client-input.sh` drives the real client (as
 `--bench`, against a headless sway) through a server restart and a second client.
 
+### Keys at the very start of a session (2026-12-02)
+
+`scripts/test-input.sh` test 4 (bursts) lost its whole first line now and then: 3 runs of
+4, with this server and with 854f918's alike; never test 1 (an event per datagram, 2 ms
+apart). The probe sends the click and the first line in one burst the moment the first
+picture arrives, the start of a session. Waiting before that burst fixed it (5 runs of 5, with a
+500 ms pause or with only a timer tick of ~1 ms), and so did the server waiting, after
+making its virtual pointer and keyboard and uploading the keymap, for the compositor to have
+done so (a Wayland roundtrip) before injecting anything: 4 of 4, then the whole suite. The
+real client hits the same moment after every reconnect. Which step sway dropped them in
+(the new keyboard, its keymap, the seat switching to it) isn't pinned down; niri wasn't
+tried (input tests never touch the live session).
+
 ## The bitrate policy: VBR with a quality floor (2026-12-02)
 
 The bitrate follows the link (b5f3e95), and on a fast link that made VBR spend bits a still
@@ -627,8 +640,38 @@ Enters each scrolling it a line; `SCROLL=0` is without scroll detection (3630ff2
   a frame at 60 ms), and as the kept area shrinks (the new lines aren't tiles yet) the moves
   stop below a quarter of the region.
 - Slower, the tile bytes halve (tiles kept need not be sent again), but only 11 of the 40
-  scrolls were moved: to look into (likely a move skipped when the tiles queue is full, it
-  is two passes deep, or frames whose damage isn't the whole terminal).
+  scrolls were moved. Not the tiles queue (logged now, `GLIDECAST_VERBOSE`: every miss was
+  "no shift"): each Enter leaves a blank line, and once the blank lines below the text were
+  most of the screen, the rows left to vote were under a quarter of the region's, the rule
+  then. Fixed below.
 - Exact in the end either way: the probe's copy of the client's tile texture against a
   screenshot, 509 of 510 tiles pixel-exact in all four runs (the one that differs, the
   bottom-left, differs without scroll detection too).
+
+### Scrolls over a mostly blank screen, and damage that changes nothing (2026-12-02)
+
+Two changes to scroll detection: a shift needs half of the rows that vote (rows seen at most
+twice in the old picture), at least 8, instead of a quarter of all the rows, so a few lines of
+text over a blank screen scroll as well as a full one; and with no shift, the tiles damaged
+whose pixels didn't change are kept by a move of nothing (a `TileCopy` with `dst_y` = `y`),
+instead of being dropped and sent again 150 ms later. Every kept tile is still checked pixel
+for pixel against the capture, so a wrong guess costs only the check. Same benchmark,
+`LINGER=1000` (a second after the last key, for the final comparison):
+
+| | tiles sent | moves / unchanged kept | tiles kept exact | tile bytes |
+|---|---|---|---|---|
+| Enter every 300 ms, before (c8172a2) | 16 125 | 11 / — | 4 785 | 0.09 MB |
+| Enter every 300 ms, now | 2 946 | 20 / 20 | 17 964 | 0.07 MB |
+| Enter every 60 ms, now | 1 020 | 12 / 0 | 3 306 | 0.07 MB |
+
+- At 300 ms every Enter is handled: the first 20 (until the text has scrolled off the 20-line
+  screen) as moves, the last 20 (a blank screen scrolling: whole-screen damage, nothing
+  different) as unchanged. Tiles sent fall 5.5×.
+- At 60 ms nothing changes much (12 moves, against 9): the tiles under the blank lines aren't
+  at the client yet when the next Enter comes (a quarter of the region must be), so there is
+  nothing to keep.
+- Exact in the end: 509 of 510 tiles pixel-exact against a screenshot in both runs (the
+  cursor's tile, bottom-left, differs, as before). Key to frame unchanged (4.2–4.7 ms p50).
+- Not measured: the live niri desktop, where whole-window repaints with nothing different
+  (a browser's, a GTK app's) should be the common case of "unchanged".
+

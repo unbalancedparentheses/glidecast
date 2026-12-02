@@ -36,8 +36,9 @@ pub fn row_hashes(px: &[u8], width: usize, rows: usize) -> Vec<u64> {
 /// How far the content moved: `dy` such that new row `y` is old row `y + dy` for most rows
 /// (positive: it moved up, as text does when a terminal scrolls), or None. Rows that occur
 /// often in the old picture (blank lines, a rule) say nothing about the shift and don't
-/// vote; the shift needs a quarter of the rows (at least 8), and more of them than stay
-/// where they were.
+/// vote; the shift needs at least 8 rows, half of the rows that vote (a screen mostly blank
+/// below a few lines of text scrolls as well as a full one), and more of them than stay
+/// where they were. (A wrong guess costs little: every tile a shift would keep is checked.)
 pub fn find_shift(old: &[u64], new: &[u64]) -> Option<i32> {
     use std::collections::HashMap;
     let h = old.len().min(new.len());
@@ -49,8 +50,10 @@ pub fn find_shift(old: &[u64], new: &[u64]) -> Option<i32> {
         at.entry(v).or_default().push(y);
     }
     let mut votes: HashMap<i32, usize> = HashMap::new();
+    let mut voters = 0;
     for (y, v) in new[..h].iter().enumerate() {
         if let Some(ys) = at.get(v).filter(|ys| ys.len() <= 2) {
+            voters += 1;
             for &oy in ys {
                 *votes.entry(oy as i32 - y as i32).or_default() += 1;
             }
@@ -61,7 +64,7 @@ pub fn find_shift(old: &[u64], new: &[u64]) -> Option<i32> {
         .into_iter()
         .filter(|&(dy, _)| dy != 0)
         .max_by_key(|&(dy, n)| (n, std::cmp::Reverse(dy.abs())))?;
-    (n >= (h / 4).max(8) && n > still).then_some(dy)
+    (n >= 8 && 2 * n >= voters && n > still).then_some(dy)
 }
 
 /// The rows `src` (x, y, w, h) of a picture `width` pixels wide, moved to start at row
@@ -100,6 +103,7 @@ pub fn band(r: [u32; 4], dy: i32) -> Option<([u32; 4], u32)> {
 /// ([`find_shift`]) and the tiles that moving the client's pixels ([`band`], [`copy_band`])
 /// makes exactly the new picture. Those lie wholly where the pixels land, and take them
 /// only from tiles the client has; each is checked pixel for pixel.
+/// Without a shift, `dy` is 0: the tiles that are still what the client has.
 pub fn detect(
     grid: &crate::tiles::Grid,
     valid: &[bool],
@@ -114,7 +118,9 @@ pub fn detect(
         let at = (r[1] as usize + y) * stride + r[0] as usize * 4;
         old.extend_from_slice(&mirror[at..at + w * 4]);
     }
-    let dy = find_shift(&row_hashes(&old, w, h), &row_hashes(new, w, h))?;
+    // No shift: the tiles damaged without changing (a window that repainted all of itself,
+    // a blank screen scrolling) are kept just the same, by a move of nothing.
+    let dy = find_shift(&row_hashes(&old, w, h), &row_hashes(new, w, h)).unwrap_or(0);
     let (src, dst_y) = band(r, dy)?;
     let dst = [src[0], dst_y, src[2], src[3]];
     let inside = |t: [u32; 4]| {
@@ -201,6 +207,19 @@ mod tests {
     }
 
     #[test]
+    fn a_mostly_blank_screen_scrolls_too() {
+        // 200 rows, text in the top 40 only (a terminal emptied by Enter after Enter); it
+        // moves up 10, a blank row coming in under it.
+        let (w, h) = (64, 200);
+        let mut old = vec![0u8; w * h * 4];
+        old[..w * 40 * 4].copy_from_slice(&lines(w, 40, 1));
+        let mut new = vec![0u8; w * h * 4];
+        new[..w * 30 * 4].copy_from_slice(&lines(w, 30, 11));
+        let dy = find_shift(&row_hashes(&old, w, h), &row_hashes(&new, w, h));
+        assert_eq!(dy, Some(10));
+    }
+
+    #[test]
     fn copy_band_makes_the_shift() {
         let (w, h) = (50u32, 120u32);
         let old = lines(w as usize, h as usize, 0);
@@ -253,6 +272,11 @@ mod tests {
                 .collect()
         };
         let mut valid = vec![true; g.len()];
+        // Damaged but unchanged: kept with a move of nothing (all the region's whole tiles,
+        // tile rows 1..=2 of columns 1..=3, as the region is 224 rows from 16).
+        let (dy, same) = detect(&g, &valid, &mirror, r, &region(&mirror)).unwrap();
+        assert_eq!(dy, 0);
+        assert_eq!(same.len(), 6);
         let (dy, keep) = detect(&g, &valid, &mirror, r, &region(&after)).unwrap();
         assert_eq!(dy, 16);
         // Applying the move to the mirror makes every kept tile the new picture exactly.

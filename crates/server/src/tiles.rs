@@ -155,23 +155,27 @@ impl Tiles {
             r[3].min(self.grid.height - r[1]),
         ];
         // Worth it only where the client has tiles to move.
+        let verbose = std::env::var_os("GLIDECAST_VERBOSE").is_some();
+        let skip = |why: &str| {
+            if verbose {
+                eprintln!("glidecast-server: scroll: none in {r:?}: {why}");
+            }
+            Vec::new()
+        };
         let inside: Vec<usize> = self.grid.within(r).collect();
         let valid = inside.iter().filter(|&&i| self.valid[i]).count();
         if valid * 4 < inside.len() {
-            return Vec::new();
+            return skip(&format!("{valid} of {} tiles exact", inside.len()));
         }
         let t0 = Instant::now();
         let Some(new) = cap.read(r) else {
-            return Vec::new();
+            return skip("capture unreadable");
         };
         let Some((dy, keep)) = scroll::detect(&self.grid, &self.valid, &self.mirror, r, &new)
         else {
-            return Vec::new();
+            return skip("no tile kept");
         };
         let (src, dst_y) = scroll::band(r, dy).expect("detect checked it");
-        if keep.is_empty() {
-            return Vec::new();
-        }
         let m = Msg::TileCopy {
             frame,
             src,
@@ -181,14 +185,16 @@ impl Tiles {
         match self.tx.try_send(Job::Copy(m)) {
             Ok(()) => {}
             // Not sent: the client moves nothing, so neither does the mirror.
-            Err(TrySendError::Full(_)) => return Vec::new(),
+            Err(TrySendError::Full(_)) => return skip("tiles queue full"),
             Err(TrySendError::Disconnected(_)) => {
                 self.broken = true;
                 return Vec::new();
             }
         }
-        scroll::copy_band(&mut self.mirror, self.grid.width, src, dst_y);
-        if std::env::var_os("GLIDECAST_VERBOSE").is_some() {
+        if dy != 0 {
+            scroll::copy_band(&mut self.mirror, self.grid.width, src, dst_y);
+        }
+        if verbose {
             eprintln!(
                 "glidecast-server: scroll: {dy} rows in {r:?}, {} of {} tiles kept, {:.1} ms",
                 keep.len(),

@@ -213,7 +213,7 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
     let mut t_shown: Vec<Option<u32>> = vec![];
     let mut t_damaged: Vec<Option<u32>> = vec![];
     let newer = |a: u32, b: u32| a != b && a.wrapping_sub(b) < u32::MAX / 2;
-    let (mut copies, mut kept) = (0u64, 0u64);
+    let (mut copies, mut kept, mut unmoved) = (0u64, 0u64, 0u64);
     let (mut tile_bytes, mut tile_raw, mut tile_count) = (0u64, 0u64, 0u64);
     let mut last_change: Option<Instant> = None;
     let mut still_ms: Vec<f64> = vec![];
@@ -501,7 +501,12 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                             kept += 1;
                         }
                     }
-                    copies += 1;
+                    // A move of nothing: tiles damaged that didn't change.
+                    if src[1] == *dst_y {
+                        unmoved += 1;
+                    } else {
+                        copies += 1;
+                    }
                 }
                 if let Msg::Tiles { frame, raw_len, data } = m {
                     if let Some(t) = last_change.take() {
@@ -605,8 +610,10 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
             still_ms.get(still_ms.len() / 2).map(|v| v.round()),
             still_ms.last().map(|v| v.round()),
         );
-        if copies > 0 {
-            println!("scroll: {copies} copies, {kept} tiles kept exact by them");
+        if copies + unmoved > 0 {
+            println!(
+                "scroll: {copies} copies, {unmoved} unchanged, {kept} tiles kept exact by them"
+            );
         }
         if let Ok(path) = std::env::var("GLIDECAST_PROBE_TILES") {
             // The tiles shown; black where none is.

@@ -263,9 +263,12 @@ in the order they come, whether it shows them or not (while forgetting tiles aft
 too; a move then shows nothing): the server keeps a copy of the texture so. On a frame whose
 largest damaged rectangle is at least 256×128, with a quarter of its tiles at the client, the
 server reads that region of the capture, finds the shift by matching row hashes against its
-copy (rows seen more than twice, blank lines, don't vote; a quarter of the rows must agree),
-and lists the tiles wholly where the pixels land, taking them only from tiles the client has
-and equal to the new picture pixel for pixel. Only what scrolled in waits to go still.
+copy (rows seen more than twice, blank lines, don't vote; half of the rows that vote, and at
+least 8, must agree), and lists the tiles wholly where the pixels land, taking them only from
+tiles the client has and equal to the new picture pixel for pixel. Only what scrolled in waits
+to go still. With no shift, a `TileCopy` with `dst_y` equal to `y` (a move of nothing) lists
+the tiles damaged that didn't change, which stay shown: a window repainting all of itself,
+blank lines scrolling.
 
 ## The clipboard
 

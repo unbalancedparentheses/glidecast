@@ -200,7 +200,10 @@ impl Injector {
         upload(&keyboard, &keymap)?;
         let state = xkb::State::new(&keymap.keymap);
         let shift = 1 << keymap.keymap.mod_get_index(xkb::MOD_NAME_SHIFT);
-        crate::wl::flush(&conn, Duration::from_secs(2))?;
+        // Wait until the compositor has made the devices and taken the keymap: keys sent
+        // the moment a session starts (a reconnecting client's first burst) were lost
+        // otherwise, now and then a whole burst (scripts/test-input.sh, test 4).
+        queue.roundtrip(&mut g).map_err(|e| e.to_string())?;
         Ok(Injector {
             conn,
             queue,
