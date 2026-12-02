@@ -26,6 +26,7 @@
 #                                               output: bitrates)
 #   BG=~/Pictures/x.png scripts/bench-server.sh  that image as the wallpaper and the terminal a
 #                                               1600x900 window over it (a desktop's mix)
+#   SCROLL=0 LOSSLESS=1 scripts/bench-server.sh  tiles without scroll detection (to compare)
 #   CAP=4000 scripts/bench-server.sh            the client caps the bitrate at 4 Mbit/s (data saver)
 #   KEYFRAMES=5 scripts/bench-server.sh         ask for a keyframe every 5 s (their sizes)
 #   PSNR=1 scripts/bench-server.sh              at the end, the last picture received (decoded)
@@ -48,7 +49,7 @@ SERVER=$FLAKE
 ssh "$DESKTOP" N="$N" FILL="${FILL:-}" FLAKE="$FLAKE" SERVER="$SERVER" KEYS="${KEYS:-78,ff08}" \
   SIZE="${SIZE:-1920x1080}" GAP="${GAP:-300}" SERVER_ARGS="'${SERVER_ARGS:-}'" \
   GLIDECAST_ENCODER_OPTS="'${ENCODER_OPTS:-}'" LOSS="${LOSS:-0}" \
-  INPUT_STREAM="${INPUT_STREAM:-}" VERBOSE="${VERBOSE:-}" LOSSLESS="${LOSSLESS:-}" LINGER="${LINGER:-}" VIEW="${VIEW:-}" OVERVIEW="${OVERVIEW:-}" ZOOMOUT="${ZOOMOUT:-}" BG="${BG:-}" CAP="${CAP:-}" KEYFRAMES="${KEYFRAMES:-}" PSNR="${PSNR:-}" CMD="'${CMD:-cat}'" bash -s <<'REMOTE'
+  INPUT_STREAM="${INPUT_STREAM:-}" VERBOSE="${VERBOSE:-}" LOSSLESS="${LOSSLESS:-}" LINGER="${LINGER:-}" VIEW="${VIEW:-}" OVERVIEW="${OVERVIEW:-}" ZOOMOUT="${ZOOMOUT:-}" BG="${BG:-}" CAP="${CAP:-}" SCROLL="${SCROLL:-}" KEYFRAMES="${KEYFRAMES:-}" PSNR="${PSNR:-}" CMD="'${CMD:-cat}'" bash -s <<'REMOTE'
 set -e
 FLAKE=path:$HOME/${FLAKE#path:}
 case $SERVER in path:*) SERVER=$FLAKE ;; esac
@@ -102,8 +103,9 @@ fi
 [ -n "$LINGER" ] && export GLIDECAST_PROBE_LINGER_MS=$LINGER
 [ -n "$KEYFRAMES" ] && export GLIDECAST_PROBE_KEYFRAMES=$KEYFRAMES
 [ -n "$CAP" ] && export GLIDECAST_PROBE_CAP=$CAP
+[ -n "$SCROLL" ] && export GLIDECAST_SCROLL=$SCROLL
 GLIDECAST_PROBE_ZOOMOUT=$ZOOMOUT GLIDECAST_PROBE_VIEW=$VIEW GLIDECAST_LOSS=$LOSS GLIDECAST_FINGERPRINT=$fp GLIDECAST_PROBE_KEYS=$N GLIDECAST_BENCH_KEYS=$KEYS GLIDECAST_PROBE_GAP_MS=$GAP timeout 300 \
-  "$dir/probe/bin/glidecast-probe" 127.0.0.1:7422 280 "$dir/out.hevc" 2> probe.log | grep -E "^probe keys|^frames|^overview|^probe zoom|^tiles"
+  "$dir/probe/bin/glidecast-probe" 127.0.0.1:7422 280 "$dir/out.hevc" 2> probe.log | grep -E "^probe keys|^frames|^overview|^probe zoom|^tiles|^scroll"
 echo "keyframes: $(grep -c '^probe: keyframe' probe.log) $(grep '^probe: keyframe' probe.log | tr '\n' ' ')"
 grep -E 'encode_us' probe.log | tail -2 || true
 grep -E 'input as|lost \(beyond|skipping|capturing|overview|tiles:' probe.log server.log | grep -v 'tiles: .* for frame' || true
