@@ -596,11 +596,17 @@ a terminal full of text.
   (a phone's hotspot, Low Data Mode; Network.framework's path monitor), or to
   `GLIDECAST_MAX_KBPS`; `GLIDECAST_DATA_SAVER=0` turns the data saver off. With tiles on
   there are no refinements, so a bitrate change makes one (the restart's keyframe) once the
-  screen is still: before, the bitrate never adapted with tiles on. Not measured yet (the
-  `CAP=4000` run was cut off when ssh to the desktop needed a new Tailscale check), nor
-  key-to-frame latency against 854f918 (one run read 10.4 ms p50 where the matrix's other
-  runs read 5.7–6.2 ms; unchanged code paths, likely the live desktop's GPU load: to
-  repeat).
+  screen is still: before, the bitrate never adapted with tiles on. Measured (`CAP=4000`,
+  the wallpaper, keyframes every 5 s): the encoder goes to 4 Mbit/s at once ("the client's
+  cap 4.0"), the stream 1.90 → 1.27 Mbit/s. The cap bounds the average, not a keyframe: on a
+  still screen the average stays far under it, the rate control lowers QP to the floor, and
+  keyframes still reach QP 24's size (1.14 MB; Mesa's VBR doesn't hold a keyframe to the
+  buffer). A data saver that also bounds keyframes would raise the QP floor with it.
+- **Key to frame, against 854f918** (5120×1440, a screen of text, 40 keys, three rounds each,
+  alternating): 10.50 / 6.28 / 6.18 ms p50 before, 10.47 / 6.53 / 6.13 ms now. The 10 ms runs
+  happen to both servers alike, with the server's capture-to-sent doubled (9.2 ms against
+  4.8): the desktop's GPU, not the code (likely its clocks after idling; the first run of a
+  series).
 
 ## Scroll detection (2026-12-02)
 
