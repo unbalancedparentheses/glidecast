@@ -510,6 +510,10 @@ impl Net {
             #[cfg(target_os = "macos")]
             crate::macos::pasteboard_poll(); // the first look: what is there stays here
         }
+        // The desktop's notifications as the Mac's unless GLIDECAST_NOTIFY=0.
+        if crate::notify::wanted() {
+            features |= feature::NOTIFY;
+        }
         if std::env::var_os("GLIDECAST_INPUT_STREAM").is_some() {
             features &= !feature::INPUT_DATAGRAMS;
         }
@@ -903,6 +907,28 @@ async fn read_uni(
                     #[cfg(target_os = "macos")]
                     crate::macos::pasteboard_set(&mime, &data);
                     let _ = (mime, data);
+                }
+            }
+        }
+        Some(StreamKind::Notifications) => {
+            while let Ok(Some(m)) = net::read_msg(&mut r).await {
+                if let Msg::Notification {
+                    app,
+                    summary,
+                    body,
+                    urgency,
+                    window,
+                    icon,
+                } = m
+                {
+                    crate::notify::post(crate::notify::Note {
+                        app,
+                        summary,
+                        body,
+                        urgency,
+                        window,
+                        icon,
+                    });
                 }
             }
         }

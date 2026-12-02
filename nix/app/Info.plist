@@ -1,0 +1,40 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key>
+  <string>com.unbalancedparentheses.glidecast</string>
+  <key>CFBundleName</key>
+  <string>Glidecast</string>
+  <key>CFBundleDisplayName</key>
+  <string>Glidecast</string>
+  <key>CFBundleExecutable</key>
+  <string>glidecast</string>
+  <key>CFBundleIconFile</key>
+  <string>Glidecast</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleShortVersionString</key>
+  <string>@version@</string>
+  <key>CFBundleVersion</key>
+  <string>@version@</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>11.0</string>
+  <key>LSApplicationCategoryType</key>
+  <string>public.app-category.utilities</string>
+  <!-- In the Dock and ⌘Tab, with a menu bar: a viewer, not a background agent. -->
+  <key>LSUIElement</key>
+  <false/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+  <key>NSSupportsAutomaticGraphicsSwitching</key>
+  <true/>
+  <!-- Wake-on-LAN broadcasts and finding servers on the local network. -->
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>Glidecast connects to your desktop on the local network, and wakes it with Wake-on-LAN.</string>
+  <key>NSHumanReadableCopyright</key>
+  <string>MIT OR Apache-2.0</string>
+</dict>
+</plist>

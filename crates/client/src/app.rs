@@ -8,7 +8,7 @@
 //!   two-finger double tap  zoom onto the window under the pointer (it gets a click, so niri
 //!                          focuses it and centres its column); again: back to the whole desktop
 //!   Ctrl+Alt (⌃⌥) 0 fit · 1 one desktop pixel per point · = / - zoom · F follow focus on/off
-//!                 B the bar · Q quit
+//!                 B the bar · Q quit · Return full screen
 //!
 //!                 S stats (latency, fps, bitrate, RTT)
 //!
@@ -47,6 +47,8 @@ pub enum UserEvent {
     Niri(niri::Event),
     /// The video connection went down (being retried) or came back.
     Link(video::Link),
+    /// A desktop notification was clicked: to the front, and to its niri window (0: none).
+    Notified(u64),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -500,6 +502,14 @@ impl App {
                 self.redraw();
             }
             Shortcut::Quit => event_loop.exit(),
+            Shortcut::FullScreen => {
+                if let Some(w) = &self.window {
+                    w.set_fullscreen(match w.fullscreen() {
+                        Some(_) => None,
+                        None => Some(winit::window::Fullscreen::Borderless(None)),
+                    });
+                }
+            }
             Shortcut::Capture => {
                 #[cfg(target_os = "macos")]
                 {
@@ -1280,6 +1290,17 @@ impl ApplicationHandler<UserEvent> for App {
                 self.stats_painted = None;
                 self.redraw();
             }
+            UserEvent::Notified(id) => {
+                if let Some(w) = &self.window {
+                    w.set_minimized(false);
+                    w.focus_window();
+                }
+                if id != 0 && self.state.windows.contains_key(&id) {
+                    let id = id.to_string();
+                    self.niri
+                        .actions(&[&["focus-window", "--id", &id], &["center-column"]]);
+                }
+            }
             UserEvent::Link(video::Link::Up) => {
                 self.link_down = None;
                 self.sent_view = None; // a new session: tell it again
@@ -1301,7 +1322,13 @@ impl ApplicationHandler<UserEvent> for App {
             }
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::ThemeChanged(_) => self.redraw(),
-            WindowEvent::Focused(false) => self.release_all(),
+            WindowEvent::Focused(false) => {
+                crate::notify::FOCUSED.store(false, std::sync::atomic::Ordering::Relaxed);
+                self.release_all();
+            }
+            WindowEvent::Focused(true) => {
+                crate::notify::FOCUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             WindowEvent::ModifiersChanged(m) => {
                 self.mods = m.state();
                 self.ralt = m.ralt_state() == winit::keyboard::ModifiersKeyState::Pressed;

@@ -170,6 +170,82 @@ pub async fn events(
     }
 }
 
+/// The niri window a process belongs to (a notification's sender): the window of `pid` or
+/// of its nearest ancestor that has one (notify-send in a terminal: the terminal's). A
+/// program inside tmux descends from the tmux server, not the terminal: then the window is
+/// that of a tmux client attached to the pane's session. A sender already gone (and its
+/// parent with it) has none.
+pub async fn window_of_pid(pid: u32) -> Option<u64> {
+    // First, while they are still there (notify-send is gone as soon as it is answered).
+    let line = ancestry(pid);
+    let reply = Requests::new(socket()?).ask("\"Windows\"").await;
+    let v: serde_json::Value = serde_json::from_str(&reply).ok()?;
+    let windows: HashMap<u32, u64> = v["Ok"]["Windows"]
+        .as_array()?
+        .iter()
+        .filter_map(|w| Some((u32::try_from(w["pid"].as_u64()?).ok()?, w["id"].as_u64()?)))
+        .collect();
+    if let Some(id) = line.iter().find_map(|p| windows.get(p)) {
+        return Some(*id);
+    }
+    let client = tokio::task::spawn_blocking(move || tmux_client(&line))
+        .await
+        .ok()??;
+    ancestry(client)
+        .iter()
+        .find_map(|p| windows.get(p))
+        .copied()
+}
+
+/// `pid` and its ancestors, up to (not including) init.
+fn ancestry(pid: u32) -> Vec<u32> {
+    let mut line = vec![pid];
+    while line.len() < 64 {
+        let Some(p) = parent(*line.last().unwrap()).filter(|&p| p > 1) else {
+            break;
+        };
+        line.push(p);
+    }
+    line
+}
+
+fn parent(pid: u32) -> Option<u32> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // pid (comm) state ppid …; comm may hold spaces and parentheses.
+    stat[stat.rfind(')')? + 1..]
+        .split_whitespace()
+        .nth(1)?
+        .parse()
+        .ok()
+}
+
+/// A tmux client attached to the session of the pane one of `line` runs in.
+fn tmux_client(line: &[u32]) -> Option<u32> {
+    let tmux = |args: &[&str]| -> Vec<(u32, String)> {
+        std::process::Command::new("tmux")
+            .args(args)
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .map(|o| {
+                String::from_utf8_lossy(&o.stdout)
+                    .lines()
+                    .filter_map(|l| {
+                        let (p, s) = l.split_once(' ')?;
+                        Some((p.parse().ok()?, s.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let panes = tmux(&["list-panes", "-a", "-F", "#{pane_pid} #{session_id}"]);
+    let session = panes.iter().find(|(p, _)| line.contains(p))?.1.clone();
+    tmux(&["list-clients", "-F", "#{client_pid} #{session_id}"])
+        .into_iter()
+        .find(|(_, s)| *s == session)
+        .map(|(p, _)| p)
+}
+
 /// Which workspace is on which output, from niri's events.
 #[derive(Default)]
 struct Workspaces {
@@ -221,6 +297,14 @@ mod tests {
             None
         );
         assert_eq!(w.event(r#"{"WindowFocusChanged":{"id":3}}"#, "DP-1"), None);
+    }
+
+    #[test]
+    fn ancestors() {
+        let me = std::process::id();
+        let line = ancestry(me);
+        assert_eq!(line[0], me);
+        assert_eq!(line.get(1).copied(), parent(me).filter(|&p| p > 1));
     }
 
     #[test]

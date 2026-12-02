@@ -1,9 +1,11 @@
 //! glidecast's client: the niri desktop in a window, fitted and zoomable, with a bar of its
 //! workspaces and windows to jump to, as video from glidecast-server.
 //!
-//!   glidecast                 the glidecast servers found (the tailnet, and those
-//!                             remembered), to pick one
+//!   glidecast                 the server connected to last (`last_server`); the first time,
+//!                             the glidecast servers found (the tailnet, and those
+//!                             remembered), to pick one. Glidecast.app (macOS) is this
 //!   glidecast --video HOST[:PORT] [--fingerprint HEX] [--host desktop]
+//!   glidecast --notify-test   one notification, as the desktop's show (macOS)
 //!   glidecast --pair HOST     pair with the PIN `glidecast-server pair` shows there
 //!   glidecast --wake HOST     Wake-on-LAN (also tried when a remembered server doesn't
 //!                             answer); GLIDECAST_WAKE_CMD='ssh pi wakeonlan {mac}' from afar
@@ -27,6 +29,7 @@ mod keys;
 #[cfg(target_os = "macos")]
 mod macos;
 mod niri;
+mod notify;
 mod predict;
 mod render;
 mod stats;
@@ -43,7 +46,7 @@ use winit::event_loop::EventLoop;
 use crate::app::{Bench, Remote, UserEvent};
 
 const USAGE: &str = "usage: glidecast [--video HOST[:PORT] [--fingerprint HEX]] \
-[--host SSH-NAME] [--bench N]\n       glidecast --pair HOST\n       glidecast --wake HOST\n       glidecast --fingerprint-self\n       glidecast --version\n       \
+[--host SSH-NAME] [--bench N]\n       glidecast --pair HOST\n       glidecast --wake HOST\n       glidecast --fingerprint-self\n       glidecast --notify-test\n       glidecast --version\n       \
 glidecast --decode-bench FILE";
 
 fn main() {
@@ -51,10 +54,15 @@ fn main() {
     let mut server: Option<String> = None;
     let mut fingerprint = None;
     let mut bench = None;
-    let mut args = std::env::args().skip(1);
+    // An app started by the Finder on older macOS gets a -psn_ argument: not ours.
+    let mut args = std::env::args().skip(1).filter(|a| !a.starts_with("-psn_"));
     while let Some(a) = args.next() {
         if a == "--version" || a == "-V" {
             println!("glidecast {}", env!("GLIDECAST_VERSION"));
+            return;
+        }
+        if a == "--notify-test" {
+            notify::test();
             return;
         }
         if a == "--fingerprint-self" {
@@ -93,10 +101,22 @@ fn main() {
         }
     }
     let dry = std::env::var_os("GLIDECAST_DRY").is_some_and(|v| !v.is_empty() && v != "0");
-    // Nothing said: the servers found, to pick from.
+    // Nothing said: the server of last time, or else the servers found, to pick from.
+    let mut from_last = false;
+    if server.is_none() {
+        server = hosts::last();
+        from_last = server.is_some();
+    }
     if server.is_none() {
         server = Some(hosts::pick().unwrap_or_else(|| exit(1)));
     }
+    let another = |e: String| {
+        if from_last {
+            format!("{e}\n(the server connected to last; `glidecast --video HOST` for another)")
+        } else {
+            e
+        }
+    };
 
     let mut builder = EventLoop::<UserEvent>::with_user_event();
     #[cfg(target_os = "macos")]
@@ -114,6 +134,11 @@ fn main() {
     }
     let event_loop = builder.build().expect("an event loop");
     let proxy = event_loop.create_proxy();
+    // The desktop's notifications: a click brings the viewer (and the window it came from).
+    if bench.is_none() {
+        let p = std::sync::Mutex::new(proxy.clone());
+        notify::init(move |w| drop(p.lock().unwrap().send_event(UserEvent::Notified(w))));
+    }
 
     // niri through the video server, when it offers that.
     let mut niri_via = None;
@@ -161,14 +186,15 @@ fn main() {
                         std::thread::sleep(std::time::Duration::from_secs(5));
                         match connect() {
                             Ok(c) => break c,
-                            Err(e) if std::time::Instant::now() > until => fail(e),
+                            Err(e) if std::time::Instant::now() > until => fail(another(e)),
                             Err(_) => {}
                         }
                     }
                 }
-                Err(e) => fail(e),
+                Err(e) => fail(another(e)),
             };
             live.store(true, std::sync::atomic::Ordering::Relaxed);
+            hosts::remember_last(&addr);
             if c.wm {
                 niri_via = Some(c.sender.clone());
             }
@@ -197,6 +223,24 @@ fn main() {
 
 fn fail(e: impl std::fmt::Display) -> ! {
     eprintln!("glidecast: {e}");
+    // Started as an app (no terminal to read this in): an alert says it.
+    #[cfg(target_os = "macos")]
+    {
+        use std::io::IsTerminal;
+        if !std::io::stderr().is_terminal() {
+            let _ = std::process::Command::new("/usr/bin/osascript")
+                .args([
+                    "-e",
+                    "on run argv",
+                    "-e",
+                    "display alert \"glidecast\" message (item 1 of argv) as critical",
+                    "-e",
+                    "end run",
+                    &e.to_string(),
+                ])
+                .output();
+        }
+    }
     exit(1);
 }
 

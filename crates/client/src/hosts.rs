@@ -216,16 +216,37 @@ pub fn discover() -> Vec<Found> {
     found
 }
 
-/// No arguments: list the servers found and read a choice from the terminal.
+/// The `last_server` file: the server last connected to, which `glidecast` with no
+/// arguments (Glidecast.app from the Dock or Spotlight) connects to again.
+fn last_file() -> std::path::PathBuf {
+    net::config_dir().join("last_server")
+}
+
+/// The server last connected to, if any.
+pub fn last() -> Option<String> {
+    let s = std::fs::read_to_string(last_file()).ok()?;
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_string())
+}
+
+/// Remember `addr` (host:port) as the server to connect to with no arguments.
+pub fn remember_last(addr: &str) {
+    if last().as_deref() != Some(addr) {
+        let _ = std::fs::create_dir_all(net::config_dir());
+        let _ = std::fs::write(last_file(), format!("{addr}\n"));
+    }
+}
+
+/// No arguments and none remembered: list the servers found and read a choice from the
+/// terminal (or, started as an app with no terminal, from a list on the Mac's screen).
 pub fn pick() -> Option<String> {
     eprintln!("looking for glidecast servers (the tailnet, and those remembered)…");
     let found = discover();
     if found.is_empty() {
-        eprintln!(
-            "none found. On the desktop: glidecast-server (see the README); then \
-             glidecast --pair HOST, or glidecast --video HOST"
+        crate::fail(
+            "no glidecast server found. On the desktop: glidecast-server (see the README); \
+             then glidecast --pair HOST, or glidecast --video HOST",
         );
-        return None;
     }
     for (i, f) in found.iter().enumerate() {
         eprintln!("  {}  {}  {} ({})", i + 1, f.name, f.addr, f.how);
@@ -234,11 +255,44 @@ pub fn pick() -> Option<String> {
         eprintln!("connecting to {}", found[0].addr);
         return Some(found[0].addr.clone());
     }
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() {
+        let names: Vec<String> = found
+            .iter()
+            .map(|f| format!("{}  {} ({})", f.name, f.addr, f.how))
+            .collect();
+        return choose(&names).map(|i| found[i].addr.clone());
+    }
     eprint!("which? ");
     let mut line = String::new();
     std::io::stdin().read_line(&mut line).ok()?;
     let n: usize = line.trim().parse().ok()?;
     found.get(n.checked_sub(1)?).map(|f| f.addr.clone())
+}
+
+/// One of `items`, picked in a list on the screen (macOS, no terminal to ask in).
+fn choose(items: &[String]) -> Option<usize> {
+    if !cfg!(target_os = "macos") {
+        return None;
+    }
+    let out = std::process::Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            "on run argv",
+            "-e",
+            "set c to choose from list argv with title \"glidecast\" with prompt \"Connect to:\" default items {item 1 of argv}",
+            "-e",
+            "if c is false then return \"\"",
+            "-e",
+            "return item 1 of c",
+            "-e",
+            "end run",
+        ])
+        .args(items)
+        .output()
+        .ok()?;
+    let chosen = String::from_utf8_lossy(&out.stdout).trim_end().to_string();
+    items.iter().position(|i| *i == chosen)
 }
 
 /// The `wake` file: lines of `host:port mac`.

@@ -146,12 +146,17 @@ pub enum Shortcut {
     Quit,
     /// System shortcuts (⌘Tab, ⌘Space, …) to the desktop or to the Mac.
     Capture,
+    /// The window full screen (macOS: its own Space) or not.
+    FullScreen,
 }
 
 /// Ctrl+Alt (and nothing else) + key: glidecast's own.
 pub fn shortcut(plain: &Key, mods: ModifiersState) -> Option<Shortcut> {
     if mods != ModifiersState::CONTROL | ModifiersState::ALT {
         return None;
+    }
+    if *plain == Key::Named(winit::keyboard::NamedKey::Enter) {
+        return Some(Shortcut::FullScreen);
     }
     let Key::Character(s) = plain else {
         return None;
@@ -429,6 +434,9 @@ mod tests {
         assert_eq!(shortcut(&ch("q"), ca | ModifiersState::SHIFT), None);
         assert_eq!(shortcut(&ch("q"), ModifiersState::SUPER), None);
         assert_eq!(shortcut(&ch("x"), ca), None);
+        let enter = Key::Named(winit::keyboard::NamedKey::Enter);
+        assert_eq!(shortcut(&enter, ca), Some(Shortcut::FullScreen));
+        assert_eq!(shortcut(&enter, NONE), None);
     }
 
     #[test]

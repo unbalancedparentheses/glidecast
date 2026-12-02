@@ -26,3 +26,5 @@ wayland-protocols-wlr = { version = "0.3", features = ["client"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 xkbcommon = { version = "0.9", default-features = false }
 zstd = "0.13"
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+futures-lite = { version = "2", default-features = false, features = ["std"] }

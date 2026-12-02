@@ -58,6 +58,21 @@ glidecast-server --listen 100.x.y.z:7420      # its Tailscale address; UDP 7420
 nix run github:unbalancedparentheses/glidecast -- --video desktop
 ```
 
+On the Mac, the package is also an app: `nix build github:unbalancedparentheses/glidecast`
+gives `result/Applications/Glidecast.app` (the same client, in the Dock, with an icon).
+Started with no arguments, from Spotlight or the Dock, it connects to the server it
+connected to last (`~/.config/glidecast/last_server`, written by every connection, also
+`glidecast --video HOST` from a terminal); the first time, to the one server found, or one
+picked from a list. Copy it into `~/Applications` (Spotlight skips links into
+`/nix/store`) and sign it with a certificate of your own, so that permissions given to it
+(Accessibility, for the system shortcuts) survive upgrades: macOS ties them to the
+signature, and the package's is ad hoc, new with every build:
+
+```sh
+cp -R result/Applications/Glidecast.app ~/Applications/ && chmod -R u+w ~/Applications/Glidecast.app
+codesign --force --sign "YOUR CODE SIGNING CERTIFICATE" ~/Applications/Glidecast.app
+```
+
 Or pair with a PIN instead of copying the fingerprint: `glidecast-server pair` on the
 desktop shows one for two minutes (with the server running), and `glidecast --pair desktop`
 on the viewer asks for it; both remember each other (the server in
@@ -93,6 +108,7 @@ Open UDP 7420 on the tunnel's interface only.
 | two-finger double tap | zoom onto the window under the pointer; again, back to the whole desktop |
 | ⌃⌥ 0 · 1 · = · - | fit · one desktop pixel per point · zoom in · zoom out |
 | ⌃⌥ F · B · S · Q | follow niri's focus · the bar · stats · quit |
+| ⌃⌥ ↩ | full screen (the Mac's own, a Space of its own; also the green button) |
 | ⌃⌥ K | system shortcuts (⌘Tab, ⌘Space, ⌘\`, ⌃→, …) to the desktop or to the Mac; on by default once allowed (below) |
 | the bar | a workspace: go there; a window: focus it, centre its column, zoom onto it |
 
@@ -118,7 +134,14 @@ when it can (access to `/dev/uinput`: on NixOS `hardware.uinput.enable` and the 
 group; the log says which it uses), so every Mod shortcut works; without it, the keys file
 can do what a Mod+V binding would. The server's `--keymap` must then be the desktop's
 layout (us by default). The clipboard goes both ways
-while connected (text and images). The window title shows the version and commit
+while connected (text and images). Notifications posted on the desktop (an agent finishing, a build, a chat) show on the Mac
+while the viewer isn't the focused window: hidden, in another Space, behind other windows.
+The server watches the desktop's session bus beside its own notification daemon, which
+keeps showing them there too; bursts are coalesced. Clicking one brings the viewer to the
+front and focuses the window it came from (terminals, and programs inside tmux in them).
+In Glidecast.app they are the Mac's own notifications (macOS asks once to allow them;
+`glidecast --notify-test` shows one); the plain binary shows them through `osascript`,
+without the click. `GLIDECAST_NOTIFY=0` turns them off. The window title shows the version and commit
 (`glidecast --version`). `GLIDECAST_DRY=1` only watches: no input, no window-manager actions.
 
 Server options worth knowing: `--bitrate KBPS` (the floor, 10000), `--max-rate MBPS` (100),
@@ -132,7 +155,7 @@ otherwise the viewer says the display is off, and a key or a pointer move wakes 
 
 Early, and in daily use on one niri desktop from one MacBook. What works: capture, hardware
 encode and decode, the viewport and overview streams, lossless text, the niri bar and
-actions, input, clipboard, reconnecting after sleep or a network change, and stats (⌃⌥S).
+actions, input, clipboard, the desktop's notifications, a Mac app, reconnecting after sleep or a network change, and stats (⌃⌥S).
 
 On a metered network (a phone's hotspot, Low Data Mode) the Mac caps the video at 4 Mbit/s
 (`GLIDECAST_MAX_KBPS` sets a cap, `GLIDECAST_DATA_SAVER=0` turns it off).

@@ -1,6 +1,8 @@
 # glidecast's client: one Rust binary (crates/client), linked against ffmpeg for video. On
 # Linux, winit and wgpu open the windowing and GPU libraries at run time (dlopen), so they go
-# on the binary's rpath.
+# on the binary's rpath. On macOS also Glidecast.app ($out/Applications), the same binary
+# in a bundle (nix/app: Info.plist, the icon from icon.svg), signed ad hoc; a stable
+# signature, for permissions that survive upgrades, is the installer's (README).
 {
   lib,
   stdenv,
@@ -13,6 +15,9 @@
   vulkan-loader,
   wayland,
   xorg,
+  librsvg,
+  python3Minimal,
+  rcodesign,
   # The commit built, for `glidecast --version` and the window title (the source has no .git).
   rev ? null,
 }:
@@ -47,6 +52,11 @@ rustPlatform.buildRustPackage {
   nativeBuildInputs = [
     pkg-config
     rustPlatform.bindgenHook
+  ]
+  ++ lib.optionals stdenv.hostPlatform.isDarwin [
+    librsvg
+    python3Minimal
+    rcodesign
   ];
   # zstd: lossless tiles (nixpkgs' Rust builds link the system library).
   buildInputs = [
@@ -62,9 +72,23 @@ rustPlatform.buildRustPackage {
     "--exclude=glidecast-server"
   ];
 
-  postFixup = lib.optionalString stdenv.hostPlatform.isLinux ''
-    patchelf --add-rpath ${lib.makeLibraryPath runtimeLibs} $out/bin/glidecast
-  '';
+  postFixup =
+    lib.optionalString stdenv.hostPlatform.isLinux ''
+      patchelf --add-rpath ${lib.makeLibraryPath runtimeLibs} $out/bin/glidecast
+    ''
+    # After fixup's stripping: the bundle's signature covers the binary as it ends up.
+    + lib.optionalString stdenv.hostPlatform.isDarwin ''
+      app=$out/Applications/Glidecast.app
+      mkdir -p $app/Contents/MacOS $app/Contents/Resources
+      cp $out/bin/glidecast $app/Contents/MacOS/glidecast
+      substitute ${./app/Info.plist} $app/Contents/Info.plist --subst-var version
+      icons=$(mktemp -d)
+      for px in 16 32 64 128 256 512 1024; do
+        rsvg-convert -w $px -h $px ${./app/icon.svg} -o $icons/icon_$px.png
+      done
+      python3 ${./app/icns.py} $app/Contents/Resources/Glidecast.icns $icons
+      rcodesign sign $app
+    '';
 
   meta = {
     description = "glidecast's client: the desktop in a window, fitted and zoomable";

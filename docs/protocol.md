@@ -56,6 +56,7 @@ private network (Tailscale) as well; the protocol does not rely on that.
 | niri's events (if agreed) | unidirectional stream, kind 6 | server → client | server |
 | Lossless tiles (if agreed) | unidirectional stream, kind 5 | server → client | server |
 | Clipboard (if agreed) | unidirectional stream, kind 8, one each way | both | the side with the first copy |
+| Notifications (if agreed) | unidirectional stream, kind 9 | server → client | server, with the first |
 | Cursor: shape, position | unidirectional stream, kind 3 | server → client | server |
 | Video | datagrams, kind 0 | server → client | — |
 | Video, reliably (keyframes) | one unidirectional stream per frame, kind 7 | server → client | server |
@@ -68,7 +69,9 @@ Features are agreed in the handshake: `Hello.features` is what the client can do
 through the server (below); the server sets it only if it finds niri's socket for the
 compositor it captures. Bit 4: the overview stream (video stream 1, below). Bit 8: lossless
 tiles (below). Bit 16: the clipboard (below); the server sets it only if it reaches the
-desktop's clipboard.
+desktop's clipboard. Bits 32 and 64: scrolling tiles and the picture cache (below). Bit 128:
+the desktop's notifications (below); the server sets it only if it can watch its session
+bus. (That is the last bit of the byte: the next feature needs a second one, appended.)
 
 ### Session
 
@@ -143,6 +146,7 @@ addition can append fields); an unknown type is an error. Messages are at most 1
 | 97 | CursorPosition | f32 x, f32 y, u32 serial (0: hidden) | cursor |
 | 98 | NiriEvent | JSON, to the end: one line of niri's event stream | window manager (kind 6) |
 | 99 | Clipboard | str mime (`text/plain;charset=utf-8` or `image/png`), then the data to the end; up to 32 MiB | clipboard (kind 8) |
+| 100 | Notification | str app, str summary, str body (plain text), u8 urgency (0 low, 1 normal, 2 critical), u64 window (niri's id of the sender's window; 0: not known), then a PNG icon to the end (none: empty) | notifications (kind 9) |
 
 Keys go by keysym, as in VNC: the client sends what was typed and the server finds a key
 producing it on its own keymap, so the two layouts don't have to match. Coordinates are in
@@ -316,6 +320,40 @@ Next to clipsync (one TCP connection per copy over Tailscale) both may deliver t
 copy: each side compares content and takes the second delivery as nothing new, so the
 two coexist; glidecast's copy survives a relayed or flaky path (QUIC, reliable stream) and
 reconnects, which is what loses clipsync's.
+
+## Notifications
+
+With feature bit 128 the server sends what applications on the desktop post as
+notifications, so the client can show them as its own (the Mac's), seen with the viewer
+hidden. The desktop keeps its notification daemon (swaync, mako, …): the server only
+watches. A connection of its own to the session bus becomes a monitor
+(`org.freedesktop.DBus.Monitoring.BecomeMonitor`, the session bus allows it to its own
+user, as for `dbus-monitor`) for method calls `org.freedesktop.Notifications.Notify`, and
+each becomes a `Notification` on a stream (kind 9) the server opens with the first:
+
+- app name, summary and body, the body's markup (`<b>`, `<a href>`, entities) taken out
+  and cut at 1000 characters; urgency from the `urgency` hint (normal without it); an icon
+  only if it is a PNG file (the `image-path` hint or `app_icon` as a path, at most
+  256 KiB), as theme icon names mean nothing on the client;
+- `window`: the niri window of the process that sent it (the `sender-pid` hint, else the
+  bus's `GetConnectionUnixProcessID` on a second connection), or of its nearest ancestor
+  with a window; a process inside tmux descends from the tmux server, so then the window of
+  a tmux client attached to the pane's session. A sender gone before it is looked at
+  (notify-send exits once answered) has none;
+- not those of glidecast's own process or with an app name starting with "glidecast";
+- bursts coalesced: at most 3 in any 9 s; meanwhile the newest is held, and goes when its
+  turn comes with "(+N more)" appended to its body;
+- like the clipboard, one watcher for the server's process, from the first client that asks;
+  notifications while no client is connected are kept for 60 s (at most 8) and go to the
+  next one.
+
+The Mac client shows each with UNUserNotificationCenter when it runs as Glidecast.app (a
+bundle; macOS asks once to allow them) and with `osascript`'s `display notification` as a
+plain binary; not at all while its window is the focused one (the user is looking at the
+desktop). Low urgency is passive, normal and critical make a sound. A click brings the
+viewer to the front and asks niri to focus `window` and centre its column. Replacing or
+closing a notification (`replaces_id`, `CloseNotification`) isn't followed.
+`GLIDECAST_NOTIFY=0` turns it off (either side).
 
 ## niri through the server
 

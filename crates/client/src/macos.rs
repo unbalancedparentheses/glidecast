@@ -23,7 +23,17 @@ pub fn install_menu() {
             ns_string!(""),
         )
     };
+    // To the key window, as the green button does (native full screen, its own Space).
+    let full = unsafe {
+        NSMenuItem::initWithTitle_action_keyEquivalent(
+            NSMenuItem::alloc(mtm),
+            ns_string!("Toggle Full Screen (⌃⌥↩)"),
+            Some(sel!(toggleFullScreen:)),
+            ns_string!(""),
+        )
+    };
     let app_menu = NSMenu::new(mtm);
+    app_menu.addItem(&full);
     app_menu.addItem(&quit);
     let app_item = NSMenuItem::new(mtm);
     app_item.setSubmenu(Some(&app_menu));

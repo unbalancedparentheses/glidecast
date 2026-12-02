@@ -215,6 +215,26 @@ arrives; away from home, this is what makes it feel local.
       Tested: the keysym → evdev mapping (unit), and the device in a throwaway Linux VM
       (scripts/test-uinput.sh: Shift+A typed, read back from the kernel). Not tested on the
       desktop (a uinput key there goes into the live session): by hand.
+- [x] Glidecast.app: the Nix package builds `$out/Applications/Glidecast.app` (bundle id
+      `com.unbalancedparentheses.glidecast`, an icon from `nix/app/icon.svg`, in the Dock,
+      signed ad hoc); with no arguments it connects to the server of last time
+      (`last_server`), and the first time to the one found, or one picked from a list on the
+      screen; errors in an alert. Native full screen (⌃⌥↩, the menu, the green button).
+      Permissions (Accessibility for the event tap) are tied to the signature: a stable one
+      is the installer's (the README's `codesign` with a certificate of your own). Not tried
+      on the user's screen by an agent (it would take the focus): by hand.
+- [ ] Launch at login from the app itself (SMAppService), not only from the installer.
+- [x] The desktop's notifications on the Mac (feature bit 128): the server watches the
+      session bus (BecomeMonitor, beside the desktop's own daemon) for Notify calls, skips
+      its own, coalesces bursts (3 at once, then one every 3 s, the newest saying "+N
+      more"), keeps those of a reconnect's gap, and names the niri window of the sender (its
+      process or an ancestor's window; inside tmux, the window of a tmux client on the pane's
+      session). The Mac shows them (UNUserNotificationCenter in Glidecast.app, osascript
+      unbundled) unless the viewer is the focused window; a click brings the viewer and
+      focuses that window. scripts/test-notify.sh (its own session bus, nested niri, mako,
+      tmux): 9 checks. The Mac side by hand (`glidecast --notify-test`; a click).
+- [ ] Notification actions (buttons) both ways, and closing one on the desktop closing it
+      on the Mac.
 
 ## Text input
 

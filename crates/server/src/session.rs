@@ -501,7 +501,24 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
             .ok()
     })
     .flatten();
+    // The desktop's notifications, if the client takes them and the session bus lets us
+    // watch (GLIDECAST_NOTIFY=0 here: never).
+    let notes = if features & wire::feature::NOTIFY != 0
+        && std::env::var_os("GLIDECAST_NOTIFY").is_none_or(|v| v != "0")
+    {
+        crate::notify::attach()
+            .await
+            .inspect_err(|e| eprintln!("glidecast-server: no notifications: {e}"))
+            .ok()
+    } else {
+        None
+    };
     let features = features & (wire::feature::INPUT_DATAGRAMS | wire::feature::OVERVIEW)
+        | if notes.is_some() {
+            wire::feature::NOTIFY
+        } else {
+            0
+        }
         | if clip.is_some() {
             wire::feature::CLIPBOARD
         } else {
@@ -546,6 +563,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
     // Input: from its stream and, if agreed, from datagrams (sequence-numbered, each event
     // applied once and in order), injected on a thread of its own.
     let clip_out;
+    let notes_out;
     let (input, input_datagrams) = {
         let (tx, rx) = mpsc::channel();
         if !config.view_only {
@@ -624,6 +642,31 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                     }
                 }
                 drop(c); // detached: copies wait for the next client
+            })
+        });
+        // The desktop's notifications, on a stream of ours opened with the first.
+        notes_out = notes.map(|mut n| {
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                let mut out = None;
+                while let Some(m) = n.rx.recv().await {
+                    if out.is_none() {
+                        let Ok(mut s) = conn.open_uni().await else {
+                            break;
+                        };
+                        if s.write_all(&[StreamKind::Notifications as u8])
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                        out = Some(s);
+                    }
+                    if net::write_msg(out.as_mut().unwrap(), &m).await.is_err() {
+                        break;
+                    }
+                }
+                drop(n); // detached: notifications wait for the next client
             })
         });
         let conn = conn.clone();
@@ -777,6 +820,9 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
     }
     input_datagrams.abort();
     if let Some(t) = clip_out {
+        t.abort();
+    }
+    if let Some(t) = notes_out {
         t.abort();
     }
     let _ = tokio::task::spawn_blocking(move || video.join()).await;

@@ -27,6 +27,8 @@
 //! (`probe clipboard: MIME BYTES TEXT`), and GLIDECAST_PROBE_CLIP_SEND=TEXT is copied to the
 //! desktop once the picture is up (scripts/test-clipboard.sh). GLIDECAST_PROBE_CAP=KBPS
 //! caps the video's bitrate (Config, as the client's data saver) once the picture is up.
+//! GLIDECAST_PROBE_NOTIFY=1 takes the desktop's notifications and prints each
+//! (`probe notification: …`; scripts/test-notify.sh).
 //! Its identity is the client's (`client.cert.der`), so a server that
 //! admits the GUI client admits it too.
 
@@ -134,6 +136,11 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
             }
             | if std::env::var_os("GLIDECAST_PROBE_CLIP").is_some() {
                 wire::feature::CLIPBOARD
+            } else {
+                0
+            }
+            | if std::env::var_os("GLIDECAST_PROBE_NOTIFY").is_some() {
+                wire::feature::NOTIFY
             } else {
                 0
             },
@@ -670,6 +677,23 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                                 "probe clipboard: {mime} {} {:?}",
                                 data.len(),
                                 String::from_utf8_lossy(&data[..data.len().min(60)])
+                            );
+                        }
+                        return;
+                    }
+                    if StreamKind::from_u8(kind[0]) == Some(StreamKind::Notifications) {
+                        while let Ok(Some(Msg::Notification {
+                            app,
+                            summary,
+                            body,
+                            urgency,
+                            window,
+                            icon,
+                        })) = net::read_msg(&mut r).await
+                        {
+                            println!(
+                                "probe notification: {app:?} {summary:?} {body:?} urgency {urgency} window {window} icon {}",
+                                icon.len()
                             );
                         }
                         return;

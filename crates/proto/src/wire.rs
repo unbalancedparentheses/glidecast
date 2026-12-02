@@ -43,6 +43,9 @@ pub enum StreamKind {
     /// Either way, opened by the side with the first copy to send: [`Msg::Clipboard`]s
     /// (`feature::CLIPBOARD`), each up to [`MAX_CLIPBOARD`].
     Clipboard = 8,
+    /// Server to client: the desktop's notifications ([`Msg::Notification`]), when agreed
+    /// (`feature::NOTIFY`). Opened with the first one.
+    Notifications = 9,
 }
 
 impl StreamKind {
@@ -55,6 +58,7 @@ impl StreamKind {
             6 => StreamKind::WindowManager,
             7 => StreamKind::Frame,
             8 => StreamKind::Clipboard,
+            9 => StreamKind::Notifications,
             _ => return None,
         })
     }
@@ -130,6 +134,9 @@ pub mod feature {
     /// [`crate::stash`]), and the server says which of them are still exact once niri's
     /// animation is over ([`super::Msg::TileSettle`]).
     pub const STASH: u8 = 64;
+    /// The desktop's notifications to the client ([`super::StreamKind::Notifications`]):
+    /// the server offers it only if it can watch the session bus for them.
+    pub const NOTIFY: u8 = 128;
 }
 
 /// The main picture's stream: the client's viewport.
@@ -615,6 +622,17 @@ pub enum Msg {
         mime: String,
         data: Vec<u8>,
     },
+    /// On the notifications stream: an application on the desktop posted a notification.
+    /// `urgency` as freedesktop's (0 low, 1 normal, 2 critical); `window`, the niri window
+    /// of the program that sent it (0: not known); `icon`, a PNG (empty: none).
+    Notification {
+        app: String,
+        summary: String,
+        body: String,
+        urgency: u8,
+        window: u64,
+        icon: Vec<u8>,
+    },
 
     // Input, client to server. Coordinates are desktop pixels.
     PointerMotion {
@@ -694,6 +712,7 @@ impl Msg {
             Msg::CursorPosition { .. } => 97,
             Msg::NiriEvent(_) => 98,
             Msg::Clipboard { .. } => 99,
+            Msg::Notification { .. } => 100,
         }
     }
 
@@ -798,6 +817,21 @@ impl Msg {
             Msg::Clipboard { mime, data } => {
                 put_str(&mut w, mime);
                 w.extend_from_slice(data);
+            }
+            Msg::Notification {
+                app,
+                summary,
+                body,
+                urgency,
+                window,
+                icon,
+            } => {
+                put_str(&mut w, app);
+                put_str(&mut w, summary);
+                put_str(&mut w, body);
+                w.push(*urgency);
+                put64(&mut w, *window);
+                w.extend_from_slice(icon);
             }
             Msg::Tiles {
                 frame,
@@ -1017,6 +1051,14 @@ impl Msg {
             99 => Msg::Clipboard {
                 mime: r.str()?,
                 data: r.0.to_vec(),
+            },
+            100 => Msg::Notification {
+                app: r.str()?,
+                summary: r.str()?,
+                body: r.str()?,
+                urgency: r.u8()?,
+                window: r.u64()?,
+                icon: r.0.to_vec(),
             },
             64 => Msg::PointerMotion {
                 x: f32::from_bits(r.u32()?),
@@ -1409,6 +1451,14 @@ mod tests {
         });
         roundtrip(Msg::Pair {
             data: vec![1, 2, 3],
+        });
+        roundtrip(Msg::Notification {
+            app: "foot".into(),
+            summary: "build done".into(),
+            body: "all green ✓".into(),
+            urgency: 2,
+            window: 42,
+            icon: vec![0x89, b'P', b'N', b'G'],
         });
         roundtrip(Msg::TileCopy {
             frame: 9,
