@@ -49,29 +49,43 @@ impl Keymap {
             xkb::KEYMAP_COMPILE_NO_FLAGS,
         )
         .ok_or_else(|| format!("no xkb keymap for layout {layout:?} {variant:?}"))?;
-        let shift = 1 << keymap.mod_get_index(xkb::MOD_NAME_SHIFT);
-        let mut keys = HashMap::new();
-        let (min, max) = (keymap.min_keycode().raw(), keymap.max_keycode().raw());
-        // Lowest keycode and level first: the plain key wins over a keypad one.
-        for level in 0..2 {
-            for code in min..=max {
-                let key = xkb::Keycode::new(code);
-                if level >= keymap.num_levels_for_key(key, 0) {
-                    continue;
-                }
-                let mut masks = [0u32; 4];
-                let n = keymap.key_get_mods_for_level(key, 0, level, &mut masks);
-                // Only levels reached with nothing or Shift alone.
-                let Some(&mask) = masks[..n].iter().find(|&&m| m == 0 || m == shift) else {
-                    continue;
-                };
-                for sym in keymap.key_get_syms_by_level(key, 0, level) {
-                    keys.entry(sym.raw())
-                        .or_insert((code.saturating_sub(8), mask == shift));
-                }
-            }
+        Ok(Keymap {
+            keys: index(&keymap),
+            keymap,
+        })
+    }
+
+    /// This keymap with `keysym` on a key of its own, one the keymap has no symbols for:
+    /// characters the layout lacks (ñ, á, € on us) can still be typed, as wtype does. None if
+    /// no key is free.
+    pub fn with_extra(&self, keysym: u32) -> Option<Keymap> {
+        let k = &self.keymap;
+        let (min, max) = (k.min_keycode().raw(), k.max_keycode().raw());
+        let name = (min..=max).rev().find_map(|code| {
+            let key = xkb::Keycode::new(code);
+            (k.num_layouts_for_key(key) == 0 && code > 8)
+                .then(|| k.key_get_name(key).map(str::to_string))
+                .flatten()
+        })?;
+        let sym = xkb::keysym_get_name(xkb::Keysym::new(keysym));
+        if sym.is_empty() || sym == "NoSymbol" {
+            return None;
         }
-        Ok(Keymap { keymap, keys })
+        let mut text = self.text();
+        let start = text.find("xkb_symbols")?;
+        let end = start + text[start..].find("\n};")?;
+        text.insert_str(end, &format!("\n\tkey <{name}> {{ [ {sym} ] }};"));
+        let ctx = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);
+        let keymap = xkb::Keymap::new_from_string(
+            &ctx,
+            text,
+            xkb::KEYMAP_FORMAT_TEXT_V1,
+            xkb::KEYMAP_COMPILE_NO_FLAGS,
+        )?;
+        Some(Keymap {
+            keys: index(&keymap),
+            keymap,
+        })
     }
 
     /// The evdev code making `keysym`, and whether it needs Shift.
@@ -82,6 +96,47 @@ impl Keymap {
     pub fn text(&self) -> String {
         self.keymap.get_as_string(xkb::KEYMAP_FORMAT_TEXT_V1)
     }
+}
+
+/// keysym → (evdev keycode, needs Shift), for every keysym the keymap has at its first two
+/// levels.
+fn index(keymap: &xkb::Keymap) -> HashMap<u32, (u32, bool)> {
+    let shift = 1 << keymap.mod_get_index(xkb::MOD_NAME_SHIFT);
+    let mut keys = HashMap::new();
+    let (min, max) = (keymap.min_keycode().raw(), keymap.max_keycode().raw());
+    // Lowest keycode and level first: the plain key wins over a keypad one.
+    for level in 0..2 {
+        for code in min..=max {
+            let key = xkb::Keycode::new(code);
+            if level >= keymap.num_levels_for_key(key, 0) {
+                continue;
+            }
+            let mut masks = [0u32; 4];
+            let n = keymap.key_get_mods_for_level(key, 0, level, &mut masks);
+            // Only levels reached with nothing or Shift alone.
+            let Some(&mask) = masks[..n].iter().find(|&&m| m == 0 || m == shift) else {
+                continue;
+            };
+            for sym in keymap.key_get_syms_by_level(key, 0, level) {
+                keys.entry(sym.raw())
+                    .or_insert((code.saturating_sub(8), mask == shift));
+            }
+        }
+    }
+    keys
+}
+
+/// The keymap goes over as a file.
+fn upload(keyboard: &ZwpVirtualKeyboardV1, keymap: &Keymap) -> Result<(), String> {
+    let text = keymap.text();
+    let fd = rustix::fs::memfd_create("glidecast-keymap", rustix::fs::MemfdFlags::CLOEXEC)
+        .map_err(|e| e.to_string())?;
+    let mut f = std::fs::File::from(fd);
+    f.write_all(text.as_bytes())
+        .and_then(|()| f.write_all(&[0]))
+        .map_err(|e| e.to_string())?;
+    keyboard.keymap(1, f.as_fd(), text.len() as u32 + 1); // 1: XKB_V1
+    Ok(())
 }
 
 struct Globals {
@@ -142,15 +197,7 @@ impl Injector {
         };
         let keyboard = km.create_virtual_keyboard(&seat, &qh, ());
 
-        // The keymap goes over as a file.
-        let text = keymap.text();
-        let fd = rustix::fs::memfd_create("glidecast-keymap", rustix::fs::MemfdFlags::CLOEXEC)
-            .map_err(|e| e.to_string())?;
-        let mut f = std::fs::File::from(fd);
-        f.write_all(text.as_bytes())
-            .and_then(|()| f.write_all(&[0]))
-            .map_err(|e| e.to_string())?;
-        keyboard.keymap(1, f.as_fd(), text.len() as u32 + 1); // 1: XKB_V1
+        upload(&keyboard, &keymap)?;
         let state = xkb::State::new(&keymap.keymap);
         let shift = 1 << keymap.keymap.mod_get_index(xkb::MOD_NAME_SHIFT);
         crate::wl::flush(&conn, Duration::from_secs(2))?;
@@ -189,7 +236,10 @@ impl Injector {
             let (code, needs_shift) = match self.keymap.find(keysym) {
                 Some(k) => k,
                 None if evdev != 0 => (evdev, false),
-                None => return eprintln!("glidecast-server: no key for keysym {keysym:#x}"),
+                None => match self.extend(keysym) {
+                    Some(k) => k,
+                    None => return eprintln!("glidecast-server: no key for keysym {keysym:#x}"),
+                },
             };
             let shift_down = self.state.serialize_mods(xkb::STATE_MODS_DEPRESSED) & self.shift != 0;
             let add_shift = needs_shift && !shift_down;
@@ -207,6 +257,24 @@ impl Injector {
                 .update_key(xkb::Keycode::new(code + 8), xkb::KeyDirection::Up);
             self.modifiers(0);
         }
+    }
+
+    /// A keysym the keymap lacks: a new keymap with it on a free key, sent to the
+    /// compositor, the keys held pressed again in the new state. Its key, if it worked.
+    fn extend(&mut self, keysym: u32) -> Option<(u32, bool)> {
+        let km = self.keymap.with_extra(keysym)?;
+        if let Err(e) = upload(&self.keyboard, &km) {
+            eprintln!("glidecast-server: keymap: {e}");
+            return None;
+        }
+        let mut state = xkb::State::new(&km.keymap);
+        for &code in self.down.values() {
+            state.update_key(xkb::Keycode::new(code + 8), xkb::KeyDirection::Down);
+        }
+        self.state = state;
+        self.keymap = km;
+        self.modifiers(0);
+        self.keymap.find(keysym)
     }
 
     pub fn handle(&mut self, m: &Msg) {
@@ -418,5 +486,31 @@ mod tests {
         assert_eq!(k.find(0xFFEB), Some((125, false))); // Super_L
         assert_eq!(k.find(0xFF51), Some((105, false))); // Left
         assert_eq!(k.find(0x0100_20AC), None); // € is not on us
+    }
+
+    #[test]
+    fn characters_the_layout_lacks_get_a_key() {
+        let k = Keymap::new("us", "").unwrap();
+        assert_eq!(k.find(0xF1), None); // ñ
+        let k = k.with_extra(0xF1).unwrap();
+        let (n, shift) = k.find(0xF1).unwrap();
+        assert!(!shift);
+        // The rest stays where it was.
+        assert_eq!(k.find(0x61), Some((30, false)));
+        // More: each on a key of its own.
+        let k = k.with_extra(0xD1).unwrap().with_extra(0x0100_20AC).unwrap(); // Ñ, €
+        let (big, _) = k.find(0xD1).unwrap();
+        let (euro, _) = k.find(0x0100_20AC).unwrap();
+        assert_eq!(k.find(0xF1), Some((n, false)));
+        assert!(n != big && big != euro && n != euro);
+        // á ü ¿ ¡ too.
+        let k = [0xE1, 0xFC, 0xBF, 0xA1]
+            .iter()
+            .fold(k, |k, &s| k.with_extra(s).unwrap());
+        assert!(
+            [0xE1, 0xFC, 0xBF, 0xA1]
+                .iter()
+                .all(|&s| k.find(s).is_some())
+        );
     }
 }

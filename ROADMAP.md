@@ -187,6 +187,17 @@ arrives; away from home, this is what makes it feel local.
       permission; a `keys` file renames modifiers (cmd ↔ ctrl). The tap itself is tested by
       hand only (a test can't focus a window on the user's Mac); the mapping is unit-tested.
 
+## Text input
+
+- [x] Characters as the Mac's layout types them: dead keys (´ a = á), a layout's own letters
+      (ñ ¿ ¡), right ⌥'s characters; left ⌥ stays Alt. The server gives any keysym its
+      keymap lacks a key of its own (a new keymap for the virtual keyboard, keys held kept):
+      Spanish typed into a us keymap. Unit-tested both sides; scripts/test-input.sh test 6
+      types Spanish into a headless sway (to run). Layout sync needs no more than this for
+      text: the Mac's layout decides the characters, the desktop's doesn't matter;
+      shortcuts with Ctrl/Super take the Mac key's plain character.
+- [ ] An IME (Japanese, Chinese) through winit's IME events.
+
 ## Finding and pairing
 
 - [x] Pairing with a PIN (`glidecast-server pair`, `glidecast --pair HOST`): SPAKE2 over the

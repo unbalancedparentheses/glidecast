@@ -3,7 +3,8 @@
 # `cat > typed.txt`; nothing reaches the real session), the server on loopback:
 #
 #   1. text typed as input datagrams, with LOSS (default 10%) of the client's packets lost,
-#      arrives exactly: nothing missing, nothing twice;
+#      arrives exactly: nothing missing, nothing twice (and 6: Spanish, accents and € that
+#      the server's us keymap lacks);
 #   2. a client that dies holding a key (no release, no close): the server lets go of it
 #      within STUCK (1.2 s), so the compositor repeats it a few times, not until QUIC's idle
 #      timeout (10 s, ~240 repeats) or for ever;
@@ -118,5 +119,16 @@ if [ "$(cat typed.txt)" = "$want" ]; then
 else
   echo "test 5 FAILED: sessions in a row"; diff <(echo "$want") typed.txt | head -10
 fi
-grep -E 'letting go|input:' server.log || true
+# 6. Characters the server's keymap (us) lacks: Spanish, accents, € (keys added to the
+#    virtual keyboard's keymap as they come).
+: > typed.txt
+es='¿Qué año? ¡Señor Muñoz, pingüino, café! 5 € — ÁÉÍÓÚ Ñ ü'
+GLIDECAST_PROBE_TYPE="$es"$'\n' probe 6
+sleep 1
+if [ "$(cat typed.txt)" = "$es" ]; then
+  echo "test 6 ok: Spanish and € typed exactly"
+else
+  echo "test 6 FAILED: Spanish"; diff <(echo "$es") typed.txt | head -10
+fi
+grep -E 'letting go|input:|no key for' server.log || true
 REMOTE

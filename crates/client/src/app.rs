@@ -274,6 +274,10 @@ pub struct App {
     remap: keys::Remap,
     /// Typing prediction's guesses drawn last time.
     guesses_drawn: usize,
+    /// Right ⌥ held, and whether it composes characters (the Mac's Option) rather than
+    /// being the desktop's Alt.
+    ralt: bool,
+    compose_option: bool,
     mods: ModifiersState,
     /// Scrolling not yet sent as whole wheel clicks.
     wheel: (f64, f64),
@@ -334,6 +338,8 @@ impl App {
             keys_down: HashMap::new(),
             remap: keys::Remap::load(&glidecast_net::config_dir()),
             guesses_drawn: 0,
+            ralt: false,
+            compose_option: std::env::var_os("GLIDECAST_RIGHT_OPTION").is_none_or(|v| v != "alt"),
             mods: ModifiersState::empty(),
             wheel: (0.0, 0.0),
             strip: 0.0,
@@ -661,7 +667,20 @@ impl App {
                 if let Some(s) = keys::shortcut(&plain, self.mods) {
                     return self.shortcut(s, event_loop);
                 }
-                let Some(sym) = keys::keysym(code, &event.logical_key, &plain, self.mods) else {
+                // Right ⌥ is the Mac's Option (it composes characters: ™, and with the
+                // layout's dead keys á, ñ, ü), not the desktop's Alt, unless
+                // GLIDECAST_RIGHT_OPTION=alt.
+                if code == Some(KeyCode::AltRight) && self.compose_option {
+                    return;
+                }
+                let Some(sym) = keys::keysym_composed(
+                    code,
+                    &event.logical_key,
+                    &plain,
+                    event.text.as_deref(),
+                    self.mods,
+                    self.ralt && self.compose_option,
+                ) else {
                     return;
                 };
                 if let Some(c) = code {
@@ -1158,7 +1177,10 @@ impl ApplicationHandler<UserEvent> for App {
             WindowEvent::RedrawRequested => self.draw(),
             WindowEvent::ThemeChanged(_) => self.redraw(),
             WindowEvent::Focused(false) => self.release_all(),
-            WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
+            WindowEvent::ModifiersChanged(m) => {
+                self.mods = m.state();
+                self.ralt = m.ralt_state() == winit::keyboard::ModifiersKeyState::Pressed;
+            }
             // winit's made-up presses and releases on focus changes: release_all covers those.
             WindowEvent::KeyboardInput {
                 event,

@@ -96,7 +96,12 @@ Open UDP 7420 on the tunnel's interface only.
 | ⌃⌥ K | system shortcuts (⌘Tab, ⌘Space, ⌘\`, ⌃→, …) to the desktop or to the Mac; on by default once allowed (below) |
 | the bar | a workspace: go there; a window: focus it, centre its column, zoom onto it |
 
-Every other key goes to the desktop, ⌘ as Super (niri's Mod). Typed into a terminal, a
+Every other key goes to the desktop, ⌘ as Super (niri's Mod), as the character the Mac's
+layout types: dead keys and the layout's own letters arrive composed (´ then a is á; a
+Spanish layout's ñ, ¿, ¡), right ⌥ composes as on the Mac (™, and the US layout's ⌥e a = á)
+while left ⌥ is the desktop's Alt (`GLIDECAST_RIGHT_OPTION=alt` makes both Alt). The desktop
+types any character whatever its keyboard layout: one its keymap lacks gets a key of its own
+in the virtual keyboard's keymap (as wtype does). Typed into a terminal, a
 character shows at once at the cursor, light and underlined, until the desktop's own picture
 of it arrives (mosh-style prediction, learned from the echoes; `GLIDECAST_PREDICT=0` turns it
 off). Shortcuts macOS keeps for

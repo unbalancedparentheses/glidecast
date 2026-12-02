@@ -95,6 +95,34 @@ pub fn keysym_char(sym: u32) -> Option<char> {
     }
 }
 
+/// The keysym for a key event, with composed text: what the Mac's layout typed (a dead key's
+/// accent on the next key, á; a layout's own letter, ñ; right ⌥'s characters, ™) goes as
+/// that character, unless Ctrl, Super or (left) Alt is held, which make it a shortcut on
+/// the desktop: then the plain key, as [`keysym`]. `compose`: right ⌥ is held (the Mac's
+/// Option, not the desktop's Alt).
+pub fn keysym_composed(
+    code: Option<KeyCode>,
+    logical: &Key,
+    plain: &Key,
+    text: Option<&str>,
+    mods: ModifiersState,
+    compose: bool,
+) -> Option<u32> {
+    if let Some(s) = code.and_then(special) {
+        return Some(s);
+    }
+    let shortcut = mods.control_key() || mods.super_key() || (mods.alt_key() && !compose);
+    if !shortcut
+        && let Some(t) = text
+        && let mut cs = t.chars()
+        && let (Some(c), None) = (cs.next(), cs.next())
+        && !c.is_control()
+    {
+        return char_keysym(c);
+    }
+    keysym(code, logical, plain, mods)
+}
+
 /// The keysym for a key event, or None for keys the desktop has no use for (dead keys, Fn).
 pub fn keysym(
     code: Option<KeyCode>,
@@ -316,5 +344,90 @@ mod tests {
         assert!(Remap::parse("cmd ctrl").is_err());
         assert!(Remap::parse("cmd = hyper").is_err());
         assert_eq!(Remap::parse("").unwrap(), Remap::default());
+    }
+
+    #[test]
+    fn composed_text_goes_as_the_character() {
+        let none = ModifiersState::empty();
+        let k = Some(KeyCode::KeyA);
+        // A dead key (´) then a: the second key's text is á.
+        assert_eq!(
+            keysym_composed(
+                Some(KeyCode::Quote),
+                &Key::Dead(Some('´')),
+                &ch("'"),
+                None,
+                none,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            keysym_composed(k, &ch("a"), &ch("a"), Some("á"), none, false),
+            Some(0xE1)
+        );
+        // The Spanish layout's own ñ key.
+        let n = Some(KeyCode::Semicolon);
+        assert_eq!(
+            keysym_composed(n, &ch("ñ"), &ch("ñ"), Some("ñ"), none, false),
+            Some(0xF1)
+        );
+        // Right ⌥ composes (™ on ⌥2); left ⌥ is the desktop's Alt (Alt+2).
+        let alt = ModifiersState::ALT;
+        let two = Some(KeyCode::Digit2);
+        assert_eq!(
+            keysym_composed(two, &ch("™"), &ch("2"), Some("™"), alt, true),
+            Some(0x0100_2122)
+        );
+        assert_eq!(
+            keysym_composed(two, &ch("™"), &ch("2"), Some("™"), alt, false),
+            Some(0x32)
+        );
+        // Ctrl or Super: a shortcut, the plain key.
+        let c = ModifiersState::CONTROL;
+        assert_eq!(
+            keysym_composed(k, &ch("a"), &ch("a"), Some("\u{1}"), c, false),
+            Some(0x61)
+        );
+        assert_eq!(
+            keysym_composed(
+                k,
+                &ch("a"),
+                &ch("a"),
+                Some("a"),
+                ModifiersState::SUPER,
+                false
+            ),
+            Some(0x61)
+        );
+        // Specials win.
+        let enter = Some(KeyCode::Enter);
+        assert_eq!(
+            keysym_composed(enter, &ch("\r"), &ch("\r"), Some("\r"), none, false),
+            Some(0xFF0D)
+        );
+        // Shift's capitals and ü (dead ¨ then u).
+        assert_eq!(
+            keysym_composed(
+                k,
+                &ch("A"),
+                &ch("a"),
+                Some("A"),
+                ModifiersState::SHIFT,
+                false
+            ),
+            Some(0x41)
+        );
+        assert_eq!(
+            keysym_composed(
+                Some(KeyCode::KeyU),
+                &ch("u"),
+                &ch("u"),
+                Some("ü"),
+                none,
+                false
+            ),
+            Some(0xFC)
+        );
     }
 }
