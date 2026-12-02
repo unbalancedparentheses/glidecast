@@ -31,7 +31,10 @@ pub enum StreamKind {
     Input = 2,
     /// Server to client: cursor shape and position.
     Cursor = 3,
-    // Reserved: 4 viewport (phase 4), 5 lossless tiles (phase 5).
+    // Reserved: 4 viewport (phase 4).
+    /// Server to client: lossless tiles ([`Msg::Tiles`]), when agreed (`feature::LOSSLESS`).
+    /// One stream for the connection; its messages are one zstd stream ([`crate::tiles`]).
+    Tiles = 5,
     /// Server to client: the window manager's events ([`Msg::NiriEvent`]), when agreed.
     WindowManager = 6,
     /// Server to client: one whole video frame, sent reliably (keyframes): its
@@ -45,6 +48,7 @@ impl StreamKind {
             1 => StreamKind::Control,
             2 => StreamKind::Input,
             3 => StreamKind::Cursor,
+            5 => StreamKind::Tiles,
             6 => StreamKind::WindowManager,
             7 => StreamKind::Frame,
             _ => return None,
@@ -106,6 +110,10 @@ pub mod feature {
     /// A second, small and slow video stream of the whole desktop ([`STREAM_OVERVIEW`]),
     /// while the main one shows only part of it.
     pub const OVERVIEW: u8 = 4;
+    /// Lossless tiles over the video where the screen is still ([`crate::tiles`]): main
+    /// stream frames carry their damage ([`super::DAMAGE`]), tiles come on
+    /// [`super::StreamKind::Tiles`].
+    pub const LOSSLESS: u8 = 8;
 }
 
 /// The main picture's stream: the client's viewport.
@@ -119,6 +127,9 @@ pub const KEYFRAME: u8 = 1;
 /// The same picture as the frame before, encoded again to sharpen it (the screen went still);
 /// its capture time is the original's, so it says nothing about latency.
 pub const REFINE: u8 = 2;
+/// The frame's data starts with its damage ([`crate::tiles::Damage`]): what changed on the
+/// desktop since the frame before (`feature::LOSSLESS`).
+pub const DAMAGE: u8 = 4;
 
 /// The header on every video datagram.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -146,6 +157,10 @@ impl Fragment {
 
     pub fn refine(&self) -> bool {
         self.flags & REFINE != 0
+    }
+
+    pub fn damage(&self) -> bool {
+        self.flags & DAMAGE != 0
     }
 
     pub fn write(&self, out: &mut Vec<u8>) {
@@ -441,6 +456,8 @@ pub struct ServerStats {
     pub rate_kbps: u32,
     /// The encoder's target bitrate, kbit/s (a later addition: absent is 0).
     pub target_kbps: u32,
+    /// Bytes of lossless tiles since the last report (absent is 0).
+    pub tile_bytes: u32,
 }
 
 /// Statistics the client sends about once a second (the server logs them).
@@ -529,6 +546,14 @@ pub enum Msg {
     NiriReply(String),
     /// On the window-manager stream: one line of niri's event stream.
     NiriEvent(String),
+    /// On the tiles stream: lossless tiles of the desktop as main-stream frame `frame`
+    /// showed it; `data` is the next piece of the connection's zstd stream, `raw_len` bytes
+    /// once decompressed ([`crate::tiles`]).
+    Tiles {
+        frame: u32,
+        raw_len: u32,
+        data: Vec<u8>,
+    },
 
     // Input, client to server. Coordinates are desktop pixels.
     PointerMotion {
@@ -593,6 +618,7 @@ impl Msg {
             Msg::ServerStats(_) => 35,
             Msg::Error { .. } => 36,
             Msg::NiriReply(_) => 37,
+            Msg::Tiles { .. } => 38,
             Msg::PointerMotion { .. } => 64,
             Msg::Button { .. } => 65,
             Msg::Scroll { .. } => 66,
@@ -692,11 +718,21 @@ impl Msg {
                     s.keyframes,
                     s.rate_kbps,
                     s.target_kbps,
+                    s.tile_bytes,
                 ] {
                     put32(&mut w, v);
                 }
             }
             Msg::Error { message } => put_str(&mut w, message),
+            Msg::Tiles {
+                frame,
+                raw_len,
+                data,
+            } => {
+                put32(&mut w, *frame);
+                put32(&mut w, *raw_len);
+                w.extend_from_slice(data);
+            }
             // JSON to the end of the message: an event can be larger than a u16-sized string.
             Msg::NiriRequest(j) | Msg::NiriReply(j) | Msg::NiriEvent(j) => {
                 w.extend_from_slice(j.as_bytes())
@@ -823,10 +859,16 @@ impl Msg {
                 keyframes: r.u32()?,
                 rate_kbps: r.u32()?,
                 target_kbps: r.u32().unwrap_or(0),
+                tile_bytes: r.u32().unwrap_or(0),
             }),
             36 => Msg::Error { message: r.str()? },
             7 => Msg::NiriRequest(r.rest()),
             37 => Msg::NiriReply(r.rest()),
+            38 => Msg::Tiles {
+                frame: r.u32()?,
+                raw_len: r.u32()?,
+                data: r.0.to_vec(),
+            },
             98 => Msg::NiriEvent(r.rest()),
             64 => Msg::PointerMotion {
                 x: f32::from_bits(r.u32()?),
@@ -1137,6 +1179,7 @@ mod tests {
             keyframes: 1,
             rate_kbps: 10_000,
             target_kbps: 6_000,
+            tile_bytes: 123,
         }));
         roundtrip(Msg::Error {
             message: "busy".into(),
@@ -1172,6 +1215,11 @@ mod tests {
         roundtrip(Msg::NiriRequest(r#"{"Action":{"CenterColumn":{}}}"#.into()));
         roundtrip(Msg::NiriReply(r#"{"Ok":"Handled"}"#.into()));
         roundtrip(Msg::NiriEvent("x".repeat(100_000)));
+        roundtrip(Msg::Tiles {
+            frame: 7,
+            raw_len: 9,
+            data: vec![1, 2, 3],
+        });
     }
 
     #[test]

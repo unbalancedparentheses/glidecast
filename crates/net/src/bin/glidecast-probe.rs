@@ -18,7 +18,12 @@
 //! went, asks for the whole desktop at PW×PH and times its first picture, and says how old
 //! the overview was then (what a client shows meanwhile). GLIDECAST_PROBE_HOLD=KEYSYM (hex),
 //! once the picture is up, presses that key and vanishes without releasing it or closing
-//! (a client that died mid-press: scripts/test-input.sh). Its identity is the client's (`client.cert.der`), so a server that
+//! (a client that died mid-press: scripts/test-input.sh). GLIDECAST_PROBE_LOSSLESS=1 takes
+//! lossless tiles: it counts their bytes, times each pass from the last change on the screen
+//! (the last frame with damage) to its tiles arriving, and with GLIDECAST_PROBE_TILES=FILE
+//! writes the tiles it has at the end as a PPM image (tiles it doesn't have are black), to
+//! compare with a screenshot. GLIDECAST_PROBE_LINGER_MS=N: after the last key, N ms more.
+//! Its identity is the client's (`client.cert.der`), so a server that
 //! admits the GUI client admits it too.
 
 use std::io::Write as _;
@@ -26,6 +31,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use glidecast_net::{self as net, Identity, Pin, quinn};
+use glidecast_proto::tiles::{self, Damage, Grid};
 use glidecast_proto::wire::{self, Assembled, ClockSync, Msg, Reassembler, StreamKind};
 
 fn main() {
@@ -106,6 +112,11 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                 wire::feature::OVERVIEW
             } else {
                 0
+            }
+            | if std::env::var_os("GLIDECAST_PROBE_LOSSLESS").is_some() {
+                wire::feature::LOSSLESS
+            } else {
+                0
             },
         refresh_hz: 0,
     };
@@ -165,10 +176,23 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         .and_then(|n| n.parse::<u32>().ok())
         .map(KeyBench::new);
     let mut ping = tokio::time::interval(Duration::from_millis(250));
+    let mut linger = std::env::var("GLIDECAST_PROBE_LINGER_MS")
+        .ok()
+        .and_then(|n| n.parse().ok())
+        .map(Duration::from_millis);
+    let mut lingering = false;
     let end = tokio::time::sleep(Duration::from_secs(secs));
     tokio::pin!(end);
     let mut first = None;
     let (whole_tx, mut whole_rx) = tokio::sync::mpsc::unbounded_channel::<wire::Frame>();
+    // Lossless tiles: messages as they come, the picture they make, bytes, and from the last
+    // change on the screen to each pass's first message.
+    let (tiles_tx, mut tiles_rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
+    let mut unzstd = zstd::stream::write::Decoder::new(Vec::new()).unwrap();
+    let mut canvas: Vec<u8> = vec![];
+    let (mut tile_bytes, mut tile_raw, mut tile_count) = (0u64, 0u64, 0u64);
+    let mut last_change: Option<Instant> = None;
+    let mut still_ms: Vec<f64> = vec![];
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     loop {
         // The overview's frames: counted, and the last one's age kept.
@@ -204,6 +228,25 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                     }
                     first.get_or_insert(Instant::now());
                     frames += 1;
+                    let mut f = f;
+                    if f.head.damage() {
+                        let (d, rest) = Damage::read(&f.data).map_err(|e| e.0)?;
+                        if !d.is_none() {
+                            last_change = Some(Instant::now());
+                        }
+                        // What a client would forget (simplified: tiles and frames in order).
+                        let g = Grid::new(size.0, size.1);
+                        if canvas.len() == (size.0 * size.1 * 4) as usize {
+                            d.tiles(&g, |i| {
+                                let [x, y, w, h] = g.rect(i);
+                                for r in y..y + h {
+                                    let at = ((r * size.0 + x) * 4) as usize;
+                                    canvas[at..at + w as usize * 4].fill(0);
+                                }
+                            });
+                        }
+                        f.data = rest.to_vec();
+                    }
                     bytes += f.data.len() as u64;
                     if let (Some(t), Some(from)) = (zoom_sent, zoom_from)
                         && f.head.frame.wrapping_sub(from) < 1 << 31
@@ -294,7 +337,14 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                     }
                 }
                 if bench.as_ref().is_some_and(KeyBench::done) {
-                    break;
+                    // GLIDECAST_PROBE_LINGER_MS: keep receiving that long after the last key
+                    // (idle bitrates, the tiles that follow).
+                    match linger.take() {
+                        Some(l) => end.as_mut().reset(tokio::time::Instant::now() + l),
+                        None if !lingering => break,
+                        None => {}
+                    }
+                    lingering = true;
                 }
                 if first.is_some()
                     && let Some(m) = view.take()
@@ -382,14 +432,48 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                     reasm.push_frame(f, now_us(start));
                 }
             }
+            Some(m) = tiles_rx.recv() => {
+                if let Msg::Tiles { raw_len, data, .. } = m {
+                    if let Some(t) = last_change.take() {
+                        still_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    tile_bytes += data.len() as u64;
+                    tile_raw += u64::from(raw_len);
+                    unzstd.write_all(&data).map_err(|e| e.to_string())?;
+                    unzstd.flush().map_err(|e| e.to_string())?;
+                    let raw = std::mem::take(unzstd.get_mut());
+                    if raw.len() != raw_len as usize {
+                        return Err(format!("tiles: {} bytes, {raw_len} expected", raw.len()));
+                    }
+                    let g = Grid::new(size.0, size.1);
+                    canvas.resize((size.0 * size.1 * 4) as usize, 0);
+                    tiles::decode(&raw, &g, |i, px| {
+                        tile_count += 1;
+                        let [x, y, w, _] = g.rect(i);
+                        for (r, row) in px.chunks(w as usize * 4).enumerate() {
+                            let at = (((y as usize + r) * size.0 as usize) + x as usize) * 4;
+                            canvas[at..at + row.len()].copy_from_slice(row);
+                        }
+                    })
+                    .map_err(|e| e.0)?;
+                }
+            }
             uni = conn.accept_uni() => {
                 let mut r = uni.map_err(|e| e.to_string())?;
                 let tx = whole_tx.clone();
+                let tiles_tx = tiles_tx.clone();
                 tokio::spawn(async move {
                     let mut kind = [0];
-                    if r.read_exact(&mut kind).await.is_err()
-                        || StreamKind::from_u8(kind[0]) != Some(StreamKind::Frame)
-                    {
+                    if r.read_exact(&mut kind).await.is_err() {
+                        return;
+                    }
+                    if StreamKind::from_u8(kind[0]) == Some(StreamKind::Tiles) {
+                        while let Ok(Some(m)) = net::read_msg(&mut r).await {
+                            let _ = tiles_tx.send(m);
+                        }
+                        return;
+                    }
+                    if StreamKind::from_u8(kind[0]) != Some(StreamKind::Frame) {
                         return;
                     }
                     if let Ok(b) = r.read_to_end(64 << 20).await
@@ -422,6 +506,29 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
             ov_frames as f64 / dur,
             ov_bytes as f64 * 8.0 / dur / 1e6
         );
+    }
+    if tile_count > 0 {
+        still_ms.sort_by(f64::total_cmp);
+        println!(
+            "tiles: {tile_count} tiles, {:.2} MB ({:.2} Mbit/s; {:.1} MB raw, {:.0}x), last change -> tiles p50 {:?} ms max {:?} ms",
+            tile_bytes as f64 / 1e6,
+            tile_bytes as f64 * 8.0 / dur / 1e6,
+            tile_raw as f64 / 1e6,
+            tile_raw as f64 / tile_bytes.max(1) as f64,
+            still_ms.get(still_ms.len() / 2).map(|v| v.round()),
+            still_ms.last().map(|v| v.round()),
+        );
+        if let Ok(path) = std::env::var("GLIDECAST_PROBE_TILES") {
+            let mut ppm = format!("P6\n{} {}\n255\n", size.0, size.1).into_bytes();
+            ppm.extend(
+                canvas
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .flat_map(|p| [p[2], p[1], p[0]]),
+            );
+            std::fs::write(&path, ppm).map_err(|e| e.to_string())?;
+        }
     }
     if let Some(b) = bench {
         b.report();

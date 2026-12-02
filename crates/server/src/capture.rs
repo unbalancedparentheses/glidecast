@@ -58,6 +58,9 @@ pub struct Frame<'a> {
     pub capture_us: u64,
     /// When we had it.
     pub ready_us: u64,
+    /// What changed since the frame before (desktop pixels, x, y, w, h); None if unknown
+    /// (take it as all). The last frame again (`Capturer::last`) has none.
+    pub damage: Option<&'a [[u32; 4]]>,
 }
 
 /// The buffer the compositor asks for.
@@ -84,7 +87,7 @@ struct Buffer {
 
 enum BufferKind {
     Dmabuf {
-        _bo: BufferObject<()>,
+        bo: BufferObject<()>,
         fd: OwnedFd,
         modifier: u64,
         offset: u32,
@@ -112,6 +115,8 @@ impl Drop for Map {
 
 #[derive(Default)]
 struct Pending {
+    /// What changed since the copy before (copy_with_damage), desktop pixels x, y, w, h.
+    damage: Vec<[u32; 4]>,
     shm: Option<Wanted>,
     dmabuf: Option<Wanted>,
     done: bool,
@@ -150,6 +155,11 @@ pub struct Capturer {
     in_flight: Option<(ZwlrScreencopyFrameV1, usize)>,
     /// The last frame captured: its buffer, capture and ready times.
     last: Option<(usize, u64, u64)>,
+    /// Whether the copy in flight waits for damage (and so will say what changed).
+    with_damage: bool,
+    /// What changed in the last frame `next` returned, since the one before; None: unknown,
+    /// take it as all of it (a plain copy, or a compositor that says nothing).
+    damage: Option<Vec<[u32; 4]>>,
 }
 
 // Wayland objects and mapped buffers, used by one thread at a time: moved to another only
@@ -233,6 +243,8 @@ impl Capturer {
             next: 0,
             in_flight: None,
             last: None,
+            with_damage: false,
+            damage: None,
         })
     }
 
@@ -301,9 +313,14 @@ impl Capturer {
             };
             let fd = guard.connection_fd();
             let mut fds = [PollFd::new(&fd, PollFlags::IN)];
+            // Until the deadline, not past it (a pass of tiles, a refinement wait on it).
+            let left = timeout.map_or(Duration::from_millis(100), |t| {
+                t.saturating_sub(start.elapsed())
+                    .min(Duration::from_millis(100))
+            });
             let ready = match poll(
                 &mut fds,
-                Some(&rustix::time::Timespec::try_from(Duration::from_millis(100)).unwrap()),
+                Some(&rustix::time::Timespec::try_from(left).unwrap()),
             ) {
                 Ok(n) => n,
                 Err(rustix::io::Errno::INTR) => 0,
@@ -338,6 +355,8 @@ impl Capturer {
         if self.state.frame.failed {
             return Err("copy failed".into());
         }
+        let damage = std::mem::take(&mut self.state.frame.damage);
+        self.damage = (self.with_damage && !damage.is_empty()).then_some(damage);
         let ready_us = clock::now_us();
         // The presentation time should be on our monotonic clock; if it is not (a compositor
         // using another), the time we got it is the next best thing.
@@ -354,12 +373,63 @@ impl Capturer {
         if !self.request(stop, true)? {
             return Ok(Next::Stopped);
         }
-        Ok(Next::Frame(self.frame(i, capture_us, ready_us)))
+        let mut f = self.frame(i, capture_us, ready_us);
+        f.damage = self.damage.as_deref();
+        Ok(Next::Frame(f))
     }
 
     /// The last frame captured, again (its buffer is not written until the copy after next).
     pub fn last(&self) -> Option<Frame<'_>> {
         self.last.map(|(i, c, r)| self.frame(i, c, r))
+    }
+
+    /// `r` (x, y, w, h) of the last frame's pixels, 4 bytes each (B, G, R, unused), rows
+    /// packed; None if they can't be read (another pixel format, a failed map). A dmabuf is
+    /// mapped for reading just that rectangle (the driver copies it out of video memory for
+    /// us); the buffer isn't written while it is the last one (the next copy goes into the
+    /// other), so this is the picture as encoded.
+    pub fn read(&self, r: [u32; 4]) -> Option<Vec<u8>> {
+        let (i, _, _) = self.last?;
+        let b = &self.buffers[i];
+        let (format, w, h) = match b.wanted {
+            Wanted::Dmabuf { fourcc, w, h } => (fourcc, w, h),
+            Wanted::Shm { format, w, h, .. } => (shm_fourcc(format), w, h),
+        };
+        // B, G, R, X in memory, or R, G, B, X (swapped below).
+        let swap = match format {
+            f if f == fourcc(b"XR24") || f == fourcc(b"AR24") => false,
+            f if f == fourcc(b"XB24") || f == fourcc(b"AB24") => true,
+            _ => return None,
+        };
+        let [x, y, rw, rh] = r;
+        if rw == 0 || rh == 0 || x + rw > w || y + rh > h {
+            return None;
+        }
+        let mut out = Vec::with_capacity((rw * rh * 4) as usize);
+        let mut rows = |data: &[u8], stride: usize| {
+            for row in 0..rh as usize {
+                let at = row * stride;
+                out.extend_from_slice(data.get(at..at + rw as usize * 4)?);
+            }
+            Some(())
+        };
+        match (&b.kind, b.wanted) {
+            (BufferKind::Dmabuf { bo, .. }, _) => bo
+                .map(x, y, rw, rh, |m| rows(m.buffer(), m.stride() as usize))
+                .ok()??,
+            (BufferKind::Shm { map, .. }, Wanted::Shm { stride, .. }) => {
+                let data = unsafe { std::slice::from_raw_parts(map.ptr, map.len) };
+                let at = (y * stride + x * 4) as usize;
+                rows(data.get(at..)?, stride as usize)?
+            }
+            _ => return None,
+        }
+        if swap {
+            for p in out.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+            }
+        }
+        Some(out)
     }
 
     /// The next frame now, whatever the damage: for a client that has nothing to show yet
@@ -439,6 +509,7 @@ impl Capturer {
                 return Err("the compositor offered no usable buffer".into());
             }
         };
+        self.with_damage = damage;
         let i = self.next;
         self.next = (self.next + 1) % 2;
         if self.buffers.get(i).is_none_or(|b| b.wanted != wanted) {
@@ -512,6 +583,7 @@ impl Capturer {
             pixels,
             capture_us,
             ready_us,
+            damage: Some(&[]),
         }
     }
 
@@ -565,7 +637,7 @@ impl Capturer {
                     wanted,
                     wl,
                     kind: BufferKind::Dmabuf {
-                        _bo: bo,
+                        bo,
                         fd,
                         modifier,
                         offset,
@@ -733,6 +805,12 @@ impl Dispatch<ZwlrScreencopyFrameV1, ()> for State {
                 })
             }
             Event::BufferDone => f.done = true,
+            Event::Damage {
+                x,
+                y,
+                width,
+                height,
+            } => f.damage.push([x, y, width, height]),
             Event::Ready {
                 tv_sec_hi,
                 tv_sec_lo,

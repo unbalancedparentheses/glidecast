@@ -151,6 +151,12 @@ impl Stats {
                 f64::from(s.rate_kbps) / 1000.0,
                 f64::from(s.target_kbps) / 1000.0
             ));
+            if s.tile_bytes > 0 {
+                out.push(format!(
+                    "lossless tiles: {:.2} Mbit/s",
+                    f64::from(s.tile_bytes) * 8.0 / 1e6
+                ));
+            }
         }
         if l.lost > 0 || l.skipped > 0 {
             out.push(format!("lost {}  not shown {}", l.lost, l.skipped));

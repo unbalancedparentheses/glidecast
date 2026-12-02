@@ -2,6 +2,7 @@
 //! client shows and how large; it becomes a message to the server in phase 4) and the wire
 //! protocol (docs/protocol.md).
 
+pub mod tiles;
 pub mod viewport;
 pub mod wire;
 

@@ -6,6 +6,7 @@
   pkg-config,
   ffmpeg-headless,
   libgbm,
+  zstd,
   libva,
   libxkbcommon,
   wayland,
@@ -41,6 +42,7 @@ rustPlatform.buildRustPackage {
   buildInputs = [
     ffmpeg-headless
     libgbm
+    zstd
     libva
     libxkbcommon
     wayland

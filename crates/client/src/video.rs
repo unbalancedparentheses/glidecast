@@ -19,6 +19,7 @@ use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 
 use crate::decode::{self, Decoder, Picture};
 use crate::stats::{Stats, now_us};
+use glidecast_proto::tiles::Damage;
 
 /// The newest decoded picture not yet drawn.
 pub type Slot = Arc<Mutex<Option<Shown>>>;
@@ -152,6 +153,8 @@ pub struct Connection {
     /// The newest overview picture not yet drawn (stream 1: the whole desktop, small, while
     /// the main stream shows part of it).
     pub overview: Slot,
+    /// Lossless tiles, when the server sends them (tiles.rs).
+    pub lossless: crate::tiles::Shared,
 }
 
 /// Connect to the server at `addr` (host:port), trusting `fingerprint` or what
@@ -187,7 +190,9 @@ pub fn connect(
     let clock = Arc::new(Mutex::new(ClockSync::default()));
     let size = Arc::new(AtomicU32::new(0));
     let regions: Regions = Arc::default();
+    let lossless: crate::tiles::Shared = Arc::default();
     let net_side = Net {
+        lossless: lossless.clone(),
         addr: addr.to_string(),
         id,
         pin: pin.clone(),
@@ -252,6 +257,7 @@ pub fn connect(
         wm,
         regions,
         overview,
+        lossless,
     })
 }
 
@@ -271,6 +277,7 @@ struct Net {
     clock: Arc<Mutex<ClockSync>>,
     size: Arc<AtomicU32>,
     regions: Regions,
+    lossless: crate::tiles::Shared,
     /// The current session got its Welcome; a reconnect is under way.
     welcomed: std::sync::atomic::AtomicBool,
     reconnecting: std::sync::atomic::AtomicBool,
@@ -462,10 +469,16 @@ impl Net {
             .map_err(s)?;
         // Input as datagrams unless GLIDECAST_INPUT_STREAM=1 (to compare).
         // niri through the server unless GLIDECAST_NIRI_SSH=1 (to compare).
-        // The overview unless GLIDECAST_OVERVIEW=0.
-        let mut features = feature::INPUT_DATAGRAMS | feature::WINDOW_MANAGER | feature::OVERVIEW;
+        // The overview unless GLIDECAST_OVERVIEW=0, lossless tiles unless GLIDECAST_LOSSLESS=0.
+        let mut features = feature::INPUT_DATAGRAMS
+            | feature::WINDOW_MANAGER
+            | feature::OVERVIEW
+            | feature::LOSSLESS;
         if std::env::var_os("GLIDECAST_OVERVIEW").is_some_and(|v| v == "0") {
             features &= !feature::OVERVIEW;
+        }
+        if std::env::var_os("GLIDECAST_LOSSLESS").is_some_and(|v| v == "0") {
+            features &= !feature::LOSSLESS;
         }
         if std::env::var_os("GLIDECAST_INPUT_STREAM").is_some() {
             features &= !feature::INPUT_DATAGRAMS;
@@ -498,6 +511,8 @@ impl Net {
                 }) => {
                     (width, height) = (w, h);
                     datagrams = f & features & feature::INPUT_DATAGRAMS != 0;
+                    *self.lossless.lock().unwrap() = (f & features & feature::LOSSLESS != 0)
+                        .then(|| crate::tiles::Lossless::new(w, h));
                     wm = f & features & feature::WINDOW_MANAGER != 0;
                 }
                 Some(Msg::StreamStart {
@@ -528,15 +543,16 @@ impl Net {
         let (key_tx, mut key_rx) = unbounded_channel();
         let decoder = |stream: u16, slot: &Slot| {
             let (tx, rx) = mpsc::channel::<(wire::Frame, u64)>();
-            let (slot, stats, wake, key) = (
+            let (slot, stats, wake, key, lossless) = (
                 slot.clone(),
                 self.stats.clone(),
                 self.wake.clone(),
                 key_tx.clone(),
+                self.lossless.clone(),
             );
             thread::Builder::new()
                 .name(format!("decode {stream}"))
-                .spawn(move || decode_loop(codec, stream, rx, slot, stats, wake, key))
+                .spawn(move || decode_loop(codec, stream, rx, slot, stats, wake, key, lossless))
                 .unwrap();
             tx
         };
@@ -566,6 +582,14 @@ impl Net {
         let mut watch = SleepWatch::new();
         let mut woke: Option<Instant> = None;
         let mut check = tokio::time::interval(Duration::from_millis(250));
+        // The last main-stream frame given to the decoder: asking for a keyframe forgets the
+        // lossless tiles until one newer than it.
+        let mut last_main: Option<u32> = None;
+        let forget = |last: Option<u32>| {
+            if let Some(l) = self.lossless.lock().unwrap().as_mut() {
+                l.forget(last);
+            }
+        };
         loop {
             // Whatever is decodable now goes to the decoder; a loss asks for a keyframe.
             let wait = self.clock.lock().unwrap().rtt_us().unwrap_or(50_000) * 2 + 60_000;
@@ -575,6 +599,7 @@ impl Net {
                         Assembled::Frame(f) => {
                             if stream == 0 {
                                 self.stats.lock().unwrap().frame_in();
+                                last_main = Some(f.head.frame);
                             }
                             if frames_tx[stream].send((f, now_us())).is_err() {
                                 return Err("the decoder stopped".into());
@@ -583,6 +608,9 @@ impl Net {
                         Assembled::Lost => {
                             self.stats.lock().unwrap().lost();
                             asked[stream] = Some(Instant::now());
+                            if stream == 0 {
+                                forget(last_main);
+                            }
                             let m = Msg::KeyframeRequest {
                                 loss: true,
                                 stream: stream as u16,
@@ -637,7 +665,8 @@ impl Net {
                 },
                 uni = conn.accept_uni() => {
                     let r = uni.map_err(|e| closed_why(&e))?;
-                    tokio::spawn(read_uni(r, whole_tx.clone(), on_niri.clone()));
+                    let on_tiles = (self.lossless.clone(), self.wake.clone());
+                    tokio::spawn(read_uni(r, whole_tx.clone(), on_niri.clone(), on_tiles));
                 }
                 m = net::read_msg(&mut recv) => match m.map_err(s)? {
                     Some(Msg::Pong { client_us, server_us }) => {
@@ -693,6 +722,9 @@ impl Net {
                 }
                 Some(stream) = key_rx.recv() => {
                     asked[usize::from(stream)] = Some(Instant::now());
+                    if stream == 0 {
+                        forget(last_main);
+                    }
                     let m = Msg::KeyframeRequest { loss: false, stream };
                     net::write_msg(&mut send, &m).await.map_err(s)?;
                 }
@@ -706,6 +738,9 @@ impl Net {
                             && asked[stream].is_none_or(|t| t.elapsed() > Duration::from_secs(2))
                         {
                             asked[stream] = Some(Instant::now());
+                            if stream == 0 {
+                                forget(last_main);
+                            }
                             let m = Msg::KeyframeRequest { loss: false, stream: stream as u16 };
                             net::write_msg(&mut send, &m).await.map_err(s)?;
                         }
@@ -755,8 +790,13 @@ enum Reliable {
     Frame(wire::Frame),
 }
 
-/// A stream from the server: a reliable frame, or niri's events.
-async fn read_uni(mut r: quinn::RecvStream, tx: UnboundedSender<Reliable>, on_niri: OnNiri) {
+/// A stream from the server: a reliable frame, niri's events, or lossless tiles.
+async fn read_uni(
+    mut r: quinn::RecvStream,
+    tx: UnboundedSender<Reliable>,
+    on_niri: OnNiri,
+    (lossless, wake): (crate::tiles::Shared, Wake),
+) {
     let mut kind = [0];
     if r.read_exact(&mut kind).await.is_err() {
         return;
@@ -767,6 +807,27 @@ async fn read_uni(mut r: quinn::RecvStream, tx: UnboundedSender<Reliable>, on_ni
             while let Ok(Some(m)) = net::read_msg(&mut r).await {
                 if let Msg::NiriEvent(line) = m {
                     on_niri(line);
+                }
+            }
+        }
+        Some(StreamKind::Tiles) => {
+            while let Ok(Some(m)) = net::read_msg(&mut r).await {
+                if let Msg::Tiles {
+                    frame,
+                    raw_len,
+                    data,
+                } = m
+                {
+                    let mut l = lossless.lock().unwrap();
+                    let Some(l) = l.as_mut() else { return };
+                    if let Err(e) = l.message(frame, raw_len, &data) {
+                        // The zstd stream is broken from here on: no more tiles.
+                        eprintln!("glidecast: {e}");
+                        return;
+                    }
+                    if !l.uploads.is_empty() || l.mask_dirty {
+                        wake();
+                    }
                 }
             }
         }
@@ -791,6 +852,7 @@ async fn read_frame(mut r: quinn::RecvStream, tx: UnboundedSender<Reliable>) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_loop(
     codec: u8,
     stream: u16,
@@ -799,6 +861,7 @@ fn decode_loop(
     stats: Arc<Mutex<Stats>>,
     wake: Wake,
     key: UnboundedSender<u16>,
+    lossless: crate::tiles::Shared,
 ) {
     // The overview's frames count for neither the frame rate nor decode times.
     let main = stream == wire::STREAM_MAIN;
@@ -824,13 +887,29 @@ fn decode_loop(
         if need_key && !f.head.keyframe() {
             continue;
         }
+        // A main frame's damage comes first (lossless tiles): the tiles it touched go.
+        let mut data = &f.data[..];
+        if f.head.damage() {
+            match Damage::read(data) {
+                Ok((d, rest)) => {
+                    if let Some(l) = lossless.lock().unwrap().as_mut() {
+                        l.frame(f.head.frame, f.head.keyframe(), &d);
+                    }
+                    data = rest;
+                }
+                Err(e) => {
+                    eprintln!("glidecast: frame {}: {}", f.head.frame, e.0);
+                    continue;
+                }
+            }
+        }
         if let Some(r) = &mut record {
             use std::io::Write;
-            let _ = r.write_all(&(f.data.len() as u32).to_le_bytes());
-            let _ = r.write_all(&f.data);
+            let _ = r.write_all(&(data.len() as u32).to_le_bytes());
+            let _ = r.write_all(data);
         }
         let t = Instant::now();
-        match dec.decode(&f.data) {
+        match dec.decode(data) {
             Ok(Some(p)) => {
                 need_key = false;
                 if !main && !shown_any {

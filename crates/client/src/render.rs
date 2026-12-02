@@ -11,6 +11,8 @@ use bytemuck::{Pod, Zeroable};
 use winit::event_loop::ActiveEventLoop;
 use winit::window::Window;
 
+use glidecast_proto::tiles::Grid;
+
 use crate::decode::{Nv12, Picture};
 use crate::zrle::Area;
 
@@ -147,6 +149,8 @@ pub struct Renderer {
     overlay: Option<Quad>,
     overlay_uniforms: wgpu::Buffer,
     yuv: Yuv,
+    /// Lossless tiles (tiles.rs): their pipeline, and textures once tiles come.
+    tiles: TileLayer,
     /// macOS: the window's CAMetalLayer, whose drawables we acquire and present ourselves
     /// (wgpu configures it), to learn when each frame reached the screen.
     #[cfg(target_os = "macos")]
@@ -170,6 +174,38 @@ struct Planes {
     y: wgpu::Texture,
     uv: wgpu::Texture,
     group: wgpu::BindGroup,
+}
+
+/// Lossless tiles over the desktop texture: where the mask (a texel per 64×64 tile) is set,
+/// the tile texture's pixel, exactly (both are desktop-sized: no scaling, no filtering).
+const TILES_SHADER: &str = r#"
+@group(0) @binding(0) var tex: texture_2d<f32>;
+@group(0) @binding(1) var mask: texture_2d<f32>;
+
+@vertex fn vmain(@builtin(vertex_index) vid: u32) -> @builtin(position) vec4<f32> {
+    let x = f32((vid & 1u) << 2u) - 1.0;
+    let y = f32((vid & 2u) << 1u) - 1.0;
+    return vec4<f32>(x, y, 0.0, 1.0);
+}
+
+@fragment fn fmain(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
+    let p = vec2<i32>(pos.xy);
+    if textureLoad(mask, p / 64, 0).r < 0.5 {
+        discard;
+    }
+    return vec4<f32>(textureLoad(tex, p, 0).rgb, 1.0);
+}
+"#;
+
+/// The lossless tiles' pipeline and, once they come, a desktop-sized texture of their pixels
+/// and a mask of which are shown.
+struct TileLayer {
+    pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    /// Pixels, mask, their bind group, the grid they are for.
+    textures: Option<(wgpu::Texture, wgpu::Texture, wgpu::BindGroup, Grid)>,
+    /// Some tile is shown: blending is worth doing.
+    any: bool,
 }
 
 /// The texture format of both the desktop's pixels (as VNC sends them) and the bar's.
@@ -324,6 +360,7 @@ impl Renderer {
             overlay: None,
             overlay_uniforms: uniforms(),
             yuv,
+            tiles: TileLayer::new(&device),
             linear: sampler(wgpu::FilterMode::Linear),
             nearest: sampler(wgpu::FilterMode::Nearest),
             desk_uniforms: uniforms(),
@@ -361,6 +398,7 @@ impl Renderer {
             format: FORMAT,
             usage: wgpu::TextureUsages::TEXTURE_BINDING
                 | wgpu::TextureUsages::COPY_DST
+                | wgpu::TextureUsages::COPY_SRC
                 | wgpu::TextureUsages::RENDER_ATTACHMENT,
             view_formats: &[],
         });
@@ -603,6 +641,160 @@ impl Renderer {
         self.queue.submit([enc.finish()]);
     }
 
+    /// Lossless tiles' news (tiles.rs): new tiles' pixels and the mask, into their textures.
+    /// True if anything changed (then [`Renderer::blend_tiles`]).
+    pub fn tiles(&mut self, l: &mut crate::tiles::Lossless) -> bool {
+        let g = l.grid;
+        if self.tiles.textures.as_ref().is_none_or(|t| t.3 != g) {
+            let tex = |w, h, format| {
+                self.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("tiles"),
+                    size: wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                })
+            };
+            let pixels = tex(g.width, g.height, FORMAT);
+            let mask = tex(g.cols, g.rows, wgpu::TextureFormat::R8Unorm);
+            let group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("tiles"),
+                layout: &self.tiles.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: wgpu::BindingResource::TextureView(
+                            &pixels.create_view(&Default::default()),
+                        ),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(
+                            &mask.create_view(&Default::default()),
+                        ),
+                    },
+                ],
+            });
+            self.tiles.textures = Some((pixels, mask, group, g));
+            l.mask_dirty = true;
+        }
+        let changed = l.mask_dirty || !l.uploads.is_empty();
+        let (pixels, mask, ..) = self.tiles.textures.as_ref().unwrap();
+        for (i, px) in l.uploads.drain(..) {
+            let [x, y, w, h] = g.rect(i).map(|v| v as usize);
+            self.write(pixels, Area { x, y, w, h }, px.as_slice());
+        }
+        if l.mask_dirty {
+            l.mask_dirty = false;
+            self.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: mask,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &l.mask,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(g.cols),
+                    rows_per_image: Some(g.rows),
+                },
+                wgpu::Extent3d {
+                    width: g.cols,
+                    height: g.rows,
+                    depth_or_array_layers: 1,
+                },
+            );
+            self.tiles.any = l.mask.iter().any(|&m| m != 0);
+        }
+        changed
+    }
+
+    /// The tiles shown, drawn over the desktop texture (after video pictures went into it).
+    pub fn blend_tiles(&mut self) {
+        let (Some(desk), Some((_, _, group, g)), true) =
+            (&self.desk, &self.tiles.textures, self.tiles.any)
+        else {
+            return;
+        };
+        if desk.size != (g.width, g.height) {
+            return;
+        }
+        let target = desk.texture.create_view(&Default::default());
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("tiles"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&self.tiles.pipeline);
+            pass.set_bind_group(0, group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        self.queue.submit([enc.finish()]);
+    }
+
+    /// The desktop texture as a PPM file (testing: GLIDECAST_DUMP).
+    pub fn dump(&self, path: &str) -> Result<(), String> {
+        let q = self.desk.as_ref().ok_or("no desktop yet")?;
+        let (w, h) = q.size;
+        let row = (w * 4).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+        let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("dump"),
+            size: u64::from(row * h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        enc.copy_texture_to_buffer(
+            q.texture.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: Some(h),
+                },
+            },
+            wgpu::Extent3d {
+                width: w,
+                height: h,
+                depth_or_array_layers: 1,
+            },
+        );
+        self.queue.submit([enc.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        self.device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .map_err(|e| e.to_string())?;
+        let data = buf
+            .slice(..)
+            .get_mapped_range()
+            .map_err(|e| e.to_string())?;
+        let mut ppm = format!("P6\n{w} {h}\n255\n").into_bytes();
+        for y in 0..h as usize {
+            let r = &data[y * row as usize..][..w as usize * 4];
+            ppm.extend(r.as_chunks::<4>().0.iter().flat_map(|p| [p[2], p[1], p[0]]));
+        }
+        std::fs::write(path, ppm).map_err(|e| e.to_string())
+    }
+
     /// The stats overlay's image, or None to hide it.
     pub fn set_overlay(&mut self, img: Option<(&[u8], (u32, u32))>) {
         let Some((data, size)) = img else {
@@ -764,6 +956,61 @@ impl Renderer {
             }
         }
         self.queue.submit([enc.finish()]);
+    }
+}
+
+impl TileLayer {
+    fn new(device: &wgpu::Device) -> TileLayer {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("tiles"),
+            source: wgpu::ShaderSource::Wgsl(TILES_SHADER.into()),
+        });
+        let tex = |binding| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::FRAGMENT,
+            ty: wgpu::BindingType::Texture {
+                sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                view_dimension: wgpu::TextureViewDimension::D2,
+                multisampled: false,
+            },
+            count: None,
+        };
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("tiles"),
+            entries: &[tex(0), tex(1)],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: None,
+            bind_group_layouts: &[Some(&layout)],
+            ..Default::default()
+        });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("tiles"),
+            layout: Some(&pipeline_layout),
+            vertex: wgpu::VertexState {
+                module: &shader,
+                entry_point: Some("vmain"),
+                compilation_options: Default::default(),
+                buffers: &[],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: &shader,
+                entry_point: Some("fmain"),
+                compilation_options: Default::default(),
+                targets: &[Some(FORMAT.into())],
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        TileLayer {
+            pipeline,
+            layout,
+            textures: None,
+            any: false,
+        }
     }
 }
 

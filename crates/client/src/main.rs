@@ -27,6 +27,7 @@ mod niri;
 mod render;
 mod rfb;
 mod stats;
+mod tiles;
 mod video;
 #[cfg(target_os = "macos")]
 mod vt;
@@ -145,6 +146,7 @@ fn main() {
                 clock: c.clock,
                 regions: c.regions,
                 overview: c.overview,
+                lossless: c.lossless,
             };
             (remote, c.stats, (c.width, c.height))
         }

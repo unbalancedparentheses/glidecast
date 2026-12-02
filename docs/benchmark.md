@@ -458,3 +458,38 @@ compositor sends it (it never did), and held keys are let go when the client goe
 The EAGAIN itself needs the compositor to stall; it isn't reproduced here, the code path is
 plain. The client now also repeats its last input datagram up to a second later (was 60 ms),
 so a Wi-Fi blip can't eat a key release either.
+
+## Phase 5: lossless tiles (2026-12-01)
+
+Where the desktop has been still for 150 ms, the server sends its exact pixels (64×64 tiles,
+palette or raw, one zstd stream with a 16 MiB window; docs/protocol.md) and the client draws
+them over the video. With tiles on, the server sends no refinements. Measured with
+`scripts/bench-server.sh` (headless sway at 5120×1440, `VIEW=0,0,5120,1440,3456,972`: fitted
+at the Mac's size; loopback) and `scripts/bench.sh DUMP=1` (the real client on the Mac,
+1920×1080 over Tailscale).
+
+| Terminal workload (5120×1440, fitted) | video only | video + tiles: video | tiles |
+|---|---|---|---|
+| typing, 40 keys 300 ms apart, a screen of text | 1.35 Mbit/s, 7 keyframes | 0.64 Mbit/s, 2 keyframes | 0.04 Mbit/s (2560 tiles, 10.5 MB raw → 80 kB, 133×) |
+| output in bursts (40 lines a second, 20 s) | 0.52 Mbit/s | 0.13 Mbit/s | 0.06 Mbit/s (36 800 tiles, 150 MB raw → 160 kB, 932×) |
+| idle, 20 s (both: the first keyframes) | 0.50 Mbit/s | 0.50 Mbit/s | 0.03 Mbit/s |
+
+- **Pixel-exact.** The client's desktop texture (read back with `GLIDECAST_DUMP`) against a
+  screenshot of the test desktop: 238 of 510 64×64 tiles exact with video only (the blank
+  ones), **510 of 510** with tiles, and still 510 of 510 with 5% of packets dropped (lost
+  frames forget the tiles until the keyframe; the server sends them all again after it).
+- **Still to exact: 156 ms** from the last change (the last frame with damage arriving) to
+  the tiles: the 150 ms of stillness and ~6 ms to read, encode and send a whole 5120×1440
+  screen (1840 tiles: gbm_bo_map of the rows wanted 8.5 ms on the video thread, palette +
+  zstd 5.6 ms on the tiles thread). It was 209 ms at first: the capture loop's poll slept a
+  fixed 100 ms past its deadline (which also made refinements and the overview late), and a
+  pass took at most 640 tiles every 100 ms; now the poll stops at the deadline and a pass
+  takes the whole screen, at most every 50 ms.
+- **Bytes.** Terminal text is a handful of colours: tiles are a palette (1 byte a pixel), and
+  the long window makes a screen of text that scrolled by a line cost ~1 kB, since its rows
+  were all seen before. Tiles are 5–30% of the video's bits on these workloads, and take the
+  refinements' place (the video's bits halve to quarter).
+- **Latency unchanged**: key to screen p50 14.8 → 14.2 ms (bench.sh, 40 keys), key to frame
+  4.40 → 4.55 ms (bench-server, within noise).
+- The video's own bitrate no longer climbs with the link while tiles are on (it changed only
+  at refinements); the bitrate policy is the next step.

@@ -19,6 +19,11 @@
 #   OVERVIEW=1 scripts/bench-server.sh          take the overview stream too (phase 4)
 #   ZOOMOUT=5,3376,950 VIEW=... scripts/bench-server.sh  5 s after VIEW, ask for the whole
 #                                               desktop at 3376×950 and time its first picture
+#   LOSSLESS=1 scripts/bench-server.sh          take lossless tiles (phase 5): their bytes, last
+#                                               change -> tiles, and at the end the tiles
+#                                               compared with a screenshot, pixel for pixel
+#   LINGER=20000 N=0 scripts/bench-server.sh    20 s more after the last key (idle, or CMD's
+#                                               output: bitrates)
 #
 # The probe, and unless REV says otherwise the server, are built from this working tree,
 # copied to the desktop. Environment: DESKTOP (ssh name, default desktop), SIZE (sway's
@@ -36,7 +41,7 @@ SERVER=$FLAKE
 ssh "$DESKTOP" N="$N" FILL="${FILL:-}" FLAKE="$FLAKE" SERVER="$SERVER" KEYS="${KEYS:-78,ff08}" \
   SIZE="${SIZE:-1920x1080}" GAP="${GAP:-300}" SERVER_ARGS="'${SERVER_ARGS:-}'" \
   GLIDECAST_ENCODER_OPTS="'${ENCODER_OPTS:-}'" LOSS="${LOSS:-0}" \
-  INPUT_STREAM="${INPUT_STREAM:-}" VIEW="${VIEW:-}" OVERVIEW="${OVERVIEW:-}" ZOOMOUT="${ZOOMOUT:-}" CMD="'${CMD:-cat}'" bash -s <<'REMOTE'
+  INPUT_STREAM="${INPUT_STREAM:-}" VERBOSE="${VERBOSE:-}" LOSSLESS="${LOSSLESS:-}" LINGER="${LINGER:-}" VIEW="${VIEW:-}" OVERVIEW="${OVERVIEW:-}" ZOOMOUT="${ZOOMOUT:-}" CMD="'${CMD:-cat}'" bash -s <<'REMOTE'
 set -e
 FLAKE=path:$HOME/${FLAKE#path:}
 case $SERVER in path:*) SERVER=$FLAKE ;; esac
@@ -66,6 +71,7 @@ export WAYLAND_DISPLAY=$(comm -13 <(echo "$before") <(ls "$XDG_RUNTIME_DIR" | gr
 "$dir/server/bin/glidecast-server" allow "$("$dir/probe/bin/glidecast-probe" --fingerprint-self)" bench >/dev/null
 fp=$("$dir/server/bin/glidecast-server" fingerprint)
 # shellcheck disable=SC2086
+[ -n "$VERBOSE" ] && export GLIDECAST_VERBOSE=1
 nohup timeout 590 "$dir/server/bin/glidecast-server" --listen 127.0.0.1:7422 $SERVER_ARGS \
   > server.log 2>&1 < /dev/null &
 sleep 2
@@ -78,9 +84,42 @@ if [ -n "$FILL" ]; then
 fi
 [ -n "$INPUT_STREAM" ] && export GLIDECAST_INPUT_STREAM=1
 [ -n "$OVERVIEW" ] && export GLIDECAST_PROBE_OVERVIEW=1
+[ -n "$LOSSLESS" ] && export GLIDECAST_PROBE_LOSSLESS=1 GLIDECAST_PROBE_TILES=$dir/tiles.ppm
+[ -n "$LINGER" ] && export GLIDECAST_PROBE_LINGER_MS=$LINGER
 GLIDECAST_PROBE_ZOOMOUT=$ZOOMOUT GLIDECAST_PROBE_VIEW=$VIEW GLIDECAST_LOSS=$LOSS GLIDECAST_FINGERPRINT=$fp GLIDECAST_PROBE_KEYS=$N GLIDECAST_BENCH_KEYS=$KEYS GLIDECAST_PROBE_GAP_MS=$GAP timeout 300 \
-  "$dir/probe/bin/glidecast-probe" 127.0.0.1:7422 280 "$dir/out.hevc" 2> probe.log | grep -E "^probe keys|^frames|^overview|^probe zoom"
+  "$dir/probe/bin/glidecast-probe" 127.0.0.1:7422 280 "$dir/out.hevc" 2> probe.log | grep -E "^probe keys|^frames|^overview|^probe zoom|^tiles"
 echo "keyframes: $(grep -c '^probe: keyframe' probe.log) $(grep '^probe: keyframe' probe.log | tr '\n' ' ')"
 grep -E 'encode_us' probe.log | tail -2 || true
-grep -E 'input as|lost \(beyond|skipping|capturing|overview' probe.log server.log || true
+grep -E 'input as|lost \(beyond|skipping|capturing|overview|tiles:' probe.log server.log | grep -v 'tiles: .* for frame' || true
+if [ -n "$LOSSLESS" ] && [ -f tiles.ppm ]; then
+  # The screen as it is now (still) against the tiles the probe ended with.
+  nix build -o grim nixpkgs#grim 2>/dev/null
+  nix build -o py nixpkgs#python3 2>/dev/null
+  "$dir/grim/bin/grim" -t ppm shot.ppm
+  "$dir/py/bin/python3" - tiles.ppm shot.ppm <<'PY'
+import sys
+def ppm(p):
+    b = open(p, 'rb').read()
+    parts = b.split(maxsplit=4)
+    return int(parts[1]), int(parts[2]), parts[4]
+w, h, t = ppm(sys.argv[1]); w2, h2, s = ppm(sys.argv[2])
+assert (w, h) == (w2, h2), ((w, h), (w2, h2))
+same = differ = 0
+for ty in range(0, h, 64):
+    for tx in range(0, w, 64):
+        rows = [(y * w + tx) * 3 for y in range(ty, min(ty + 64, h))]
+        n = min(64, w - tx) * 3
+        a = b''.join(t[r:r + n] for r in rows)
+        if not any(a):
+            continue
+        if a == b''.join(s[r:r + n] for r in rows):
+            same += 1
+        else:
+            differ += 1
+            sb = b''.join(s[r:r + n] for r in rows)
+            bad = sum(1 for i in range(0, len(a), 3) if a[i:i+3] != sb[i:i+3])
+            print(f"  tile at {tx},{ty}: {bad} pixels differ")
+print(f"tiles vs screenshot: {same} tiles pixel-exact, {differ} differ")
+PY
+fi
 REMOTE

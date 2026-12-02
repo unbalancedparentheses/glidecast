@@ -9,13 +9,17 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use glidecast_net::{self as net, AuthorizedClients, Identity, quinn};
-use glidecast_proto::wire::{self, Fragment, KEYFRAME, Msg, REFINE, ServerStats, StreamKind};
+use glidecast_proto::tiles::Damage;
+use glidecast_proto::wire::{
+    self, DAMAGE, Fragment, KEYFRAME, Msg, REFINE, ServerStats, StreamKind,
+};
 
 use crate::capture::{Capturer, Next};
 use crate::clock::now_us;
 use crate::encode::{Codec, Encoder, Settings};
 use crate::input::{Injector, Keymap};
 use crate::pace::Pacer;
+use crate::tiles::Tiles;
 
 const USAGE: &str = "usage: glidecast-server [--listen ADDR:PORT] [--output NAME] [--device PATH] \
 [--codec hevc|h264] [--bitrate KBPS] [--qp N] [--fps N] [--gop N] [--rate MBPS] [--max-rate MBPS] \
@@ -232,6 +236,8 @@ struct Shared {
     overview_key: AtomicBool,
     bitrate: AtomicU32,
     stats: Mutex<Accum>,
+    /// Bytes of lossless tiles sent (the tiles thread counts them).
+    tile_bytes: Arc<AtomicU64>,
     /// The client's latest viewport (source x, y, w, h; pixels w, h), not yet applied.
     view: Mutex<Option<ViewRequest>>,
 }
@@ -270,6 +276,7 @@ impl Accum {
             keyframes: a.keyframes,
             rate_kbps: (a.rate / 1000) as u32,
             target_kbps: (a.target / 1000) as u32,
+            tile_bytes: 0,
         }
     }
 }
@@ -350,6 +357,10 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
 
     // An overview stream, if the client takes one.
     let overview = features & wire::feature::OVERVIEW != 0;
+    // Lossless tiles over the video, if the client takes them (GLIDECAST_LOSSLESS=0 here
+    // turns them off, to compare).
+    let lossless = features & wire::feature::LOSSLESS != 0
+        && std::env::var_os("GLIDECAST_LOSSLESS").is_none_or(|v| v != "0");
     // The capture side starts here: the output's size answers the Hello.
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     // The video thread's announcements (a new viewport's StreamStart) for the control stream.
@@ -359,7 +370,11 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         let rt = tokio::runtime::Handle::current();
         thread::Builder::new()
             .name("video".into())
-            .spawn(move || video(conn, shared, config, ready_tx, rt, starts_tx, overview))
+            .spawn(move || {
+                video(
+                    conn, shared, config, ready_tx, rt, starts_tx, overview, lossless,
+                )
+            })
             .unwrap()
     };
     let (width, height, output) = ready_rx.await.map_err(|_| "capture failed to start")??;
@@ -368,6 +383,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         .then(crate::wm::socket)
         .flatten();
     let features = features & (wire::feature::INPUT_DATAGRAMS | wire::feature::OVERVIEW)
+        | if lossless { wire::feature::LOSSLESS } else { 0 }
         | if niri.is_some() {
             wire::feature::WINDOW_MANAGER
         } else {
@@ -531,7 +547,8 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                 }
             }
             _ = tick.tick() => {
-                let s = shared.stats.lock().unwrap().take();
+                let mut s = shared.stats.lock().unwrap().take();
+                s.tile_bytes = shared.tile_bytes.swap(0, Ordering::Relaxed) as u32;
                 if net::write_msg(&mut send, &Msg::ServerStats(s)).await.is_err() {
                     break Ok(());
                 }
@@ -581,6 +598,7 @@ fn keep_warm(cap: Capturer, enc: Encoder) {
     });
 }
 
+#[allow(clippy::too_many_arguments)]
 fn video(
     conn: quinn::Connection,
     shared: Arc<Shared>,
@@ -589,6 +607,7 @@ fn video(
     rt: tokio::runtime::Handle,
     starts: tokio::sync::mpsc::UnboundedSender<Msg>,
     overview_ok: bool,
+    lossless: bool,
 ) {
     let warm = WARM
         .lock()
@@ -643,6 +662,16 @@ fn video(
         }
     };
     let _ = ready.send(Ok((w, h, cap.output_name.clone())));
+    // Lossless tiles: still regions sent exactly (tiles.rs). The video under them then needs
+    // no sharpening: no refinements.
+    let mut tiles =
+        lossless.then(|| Tiles::new(conn.clone(), rt.clone(), (w, h), shared.tile_bytes.clone()));
+    if tiles.is_some() {
+        config.refine = 0;
+    }
+    // The desktop region the main stream shows (the viewport), and the last frame id sent.
+    let mut view_src = [0, 0, w, h];
+    let mut last_id: Option<u32> = None;
     // Whether the pipeline is still good for the next client when this one goes.
     let mut healthy = true;
     // The first frame, and one for each new keyframe request, is captured at once, not when
@@ -741,6 +770,7 @@ fn video(
                 out,
             };
             enc.set_view(Some(view));
+            view_src = view.crop;
             let _ = starts.send(Msg::StreamStart {
                 stream: 0,
                 codec: config.settings.codec.wire(),
@@ -799,19 +829,25 @@ fn video(
             o.dirty = true;
         }
         let ov_at = ov.as_ref().and_then(Overview::due_at);
-        let until = match (refine_at, ov_at) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (a, b) => a.or(b),
-        };
+        let tiles_at = tiles
+            .as_ref()
+            .filter(|_| last_id.is_some())
+            .and_then(|t| t.due_at(view_src));
+        let until = [refine_at, ov_at, tiles_at].into_iter().flatten().min();
         let (frame, refining) = match cap.next(&stop, until) {
             Ok(Next::Frame(f)) => {
                 refine = config.refine;
                 (f, false)
             }
             Ok(Next::Idle) if refine_at.is_none_or(|t| Instant::now() < t) => {
-                // Only the overview's turn: the screen went still since its last frame.
-                if let (Some(o), Some(f)) = (&mut ov, cap.last()) {
+                // Only the overview's or the tiles' turn: the screen went still.
+                if let (Some(o), Some(f)) = (&mut ov, cap.last())
+                    && o.due_at().is_some_and(|t| t <= Instant::now())
+                {
                     o.send(&f, &out, &shared, max);
+                }
+                if let (Some(t), Some(id)) = (&mut tiles, last_id) {
+                    t.pass(&cap, view_src, id);
                 }
                 continue;
             }
@@ -869,6 +905,19 @@ fn video(
         });
         if settled && shared.keyframe.swap(false, Ordering::Relaxed) {
             enc.request_keyframe();
+            // The client forgot its tiles until this keyframe: they all go again after it.
+            if let Some(t) = &mut tiles {
+                t.resend();
+            }
+        }
+        // What changed, for the client's tiles (and ours): nothing for a refinement.
+        let damage = match (refining, frame.damage) {
+            (true, _) => Damage::none(),
+            (false, Some(r)) => Damage::from_rects(r, (w, h)),
+            (false, None) => Damage::All,
+        };
+        if let Some(t) = &mut tiles {
+            t.damage(&damage);
         }
         let t0 = now_us();
         let packets = match enc.encode(&frame) {
@@ -886,10 +935,19 @@ fn video(
             None if conn.close_reason().is_some() => break,
             None => {}
         }
-        for p in packets {
+        let mut damage = Some(damage);
+        for mut p in packets {
             let mut flags = if p.keyframe { KEYFRAME } else { 0 };
             if refining {
                 flags |= REFINE;
+            }
+            // The damage before the coded picture, on the first packet (there is one).
+            if tiles.is_some() {
+                flags |= DAMAGE;
+                let mut data = Vec::with_capacity(p.data.len() + 16);
+                damage.take().unwrap_or_else(Damage::none).write(&mut data);
+                data.extend_from_slice(&p.data);
+                p.data = data;
             }
             let mut head = Fragment {
                 flags,
@@ -900,6 +958,7 @@ fn video(
                 capture_us: frame.capture_us,
                 server_us: (now_us() - frame.capture_us) as u32,
             };
+            last_id = Some(id);
             id = id.wrapping_add(1);
             out.send(&mut head, &p, max);
             if p.keyframe {
@@ -926,6 +985,12 @@ fn video(
             if o.due_at().is_some_and(|t| t <= Instant::now()) {
                 o.send(&frame, &out, &shared, max);
             }
+        }
+        // Tiles that went still elsewhere while this changed.
+        if let (Some(t), Some(id)) = (&mut tiles, last_id)
+            && t.due_at(view_src).is_some_and(|at| at <= Instant::now())
+        {
+            t.pass(&cap, view_src, id);
         }
     }
     pacer.stop();

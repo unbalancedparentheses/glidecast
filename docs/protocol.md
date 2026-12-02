@@ -39,18 +39,19 @@ private network (Tailscale) as well; the protocol does not rely on that.
 | Input: pointer, buttons, scroll, keys | unidirectional stream, kind 2 | client → server | client |
 | Input, as datagrams (if agreed) | datagrams, kind 2 | client → server | — |
 | niri's events (if agreed) | unidirectional stream, kind 6 | server → client | server |
+| Lossless tiles (if agreed) | unidirectional stream, kind 5 | server → client | server |
 | Cursor: shape, position | unidirectional stream, kind 3 | server → client | server |
 | Video | datagrams, kind 0 | server → client | — |
 | Video, reliably (keyframes) | one unidirectional stream per frame, kind 7 | server → client | server |
 
-Each stream begins with one byte, its kind. Reserved kinds: 4 viewport updates (phase 4),
-5 lossless tiles (phase 5). Reserved datagram kind:
-1 FEC parity (phase 6).
+Each stream begins with one byte, its kind. Reserved kinds: 4 viewport updates (phase 4).
+Reserved datagram kind: 1 FEC parity (phase 6).
 
 Features are agreed in the handshake: `Hello.features` is what the client can do,
 `Welcome.features` what the server will do of it. Bit 1: input as datagrams. Bit 2: niri
 through the server (below); the server sets it only if it finds niri's socket for the
-compositor it captures. Bit 4: the overview stream (video stream 1, below).
+compositor it captures. Bit 4: the overview stream (video stream 1, below). Bit 8: lossless
+tiles (below).
 
 ### Session
 
@@ -109,9 +110,10 @@ addition can append fields); an unknown type is an error. Messages are at most 1
 | 32 | Welcome | u16 version, u32 width, u32 height, str name, u8 features (those of Hello's it uses; absent is 0) | s → c |
 | 33 | Pong | u64 client_us (echoed), u64 server_us | s → c |
 | 34 | StreamStart | u16 stream, u8 codec, u32 width, u32 height, u32 source x, y, w, h, u32 from_frame (the first frame id it applies to; absent is 0) | s → c |
-| 35 | ServerStats | u32 frames, u32 bytes, u32 capture_us, u32 encode_us, u32 keyframes, u32 rate_kbps (pacing) | s → c |
+| 35 | ServerStats | u32 frames, u32 bytes, u32 capture_us, u32 encode_us, u32 keyframes, u32 rate_kbps (pacing), u32 target_kbps (the encoder's), u32 tile_bytes (lossless tiles) | s → c |
 | 36 | Error | str message (the connection closes after it) | s → c |
 | 37 | NiriReply | JSON, to the end: niri's answer to the oldest unanswered NiriRequest | s → c |
+| 38 | Tiles | u32 frame, u32 raw_len, then to the end the next piece of the zstd stream (below) | tiles (kind 5) |
 | 64 | PointerMotion | f32 x, f32 y (desktop pixels) | input |
 | 65 | Button | u32 evdev code (0x110 left, 0x111 right, 0x112 middle), u8 down | input |
 | 66 | Scroll | u8 axis (0 vertical, 1 horizontal), f32 value (≈ pixels, + is down/right), i32 discrete (wheel clicks, 0 for a trackpad) | input |
@@ -162,7 +164,7 @@ into fragments that each fit one datagram. Every fragment carries the 24-byte he
 | Bytes | Field |
 |---|---|
 | 0 | kind = 0 (video) |
-| 1 | flags: bit 0 keyframe, bit 1 refinement (the previous picture encoded again to sharpen it; not a new capture) |
+| 1 | flags: bit 0 keyframe, bit 1 refinement (the previous picture encoded again to sharpen it; not a new capture), bit 2 damage (the frame's data starts with its damage: lossless tiles, below) |
 | 2–3 | u16 stream (0: the main picture; others reserved for an overview and single windows) |
 | 4–7 | u32 frame id, +1 per frame per stream, wrapping |
 | 8–9 | u16 fragment index |
@@ -184,6 +186,51 @@ Frames are damage-driven: the server sends one only when the screen changed, at 
 when the client asks: `KeyframeRequest` is on the reliable control stream, and a client with
 nothing decodable asks again every couple of seconds. (`--gop N` on the server adds a
 keyframe every N frames as well; each is a whole picture, so the default is none.)
+
+## Lossless tiles
+
+Video blurs text a little, and keeps spending bits on a picture that doesn't change. When
+both sides set feature bit 8, the server also sends the desktop's exact pixels where it has
+been still, and the client draws them over the video: text that stays put is pixel-exact, and
+costs nothing more once it is there.
+
+**Damage.** Every main-stream frame (stream 0) then has flag bit 2 set, and its data starts
+with what changed on the desktop since the frame before: `u16 count`, then count rectangles
+`u16 x, y, w, h` in desktop pixels; count `0xFFFF` means all of it (and has no rectangles).
+The coded picture follows. A refinement (the same picture again) has count 0. The server
+takes the rectangles from the compositor (wlr-screencopy's `damage` events); a copy that
+says nothing (a plain copy: the first frame, a keyframe request's) is all of it.
+
+**Tiles.** The desktop is cut into 64×64 tiles (the last column and row smaller). A tile
+that has been still for 150 ms and is inside the viewport goes to the client, read from the
+last capture (at most a pass every 100 ms). They come on one stream (kind 5), opened by the
+server, as `Tiles` messages: `frame`, the id of the main-stream frame whose picture they are
+from; `raw_len`; and compressed data. The data of all the messages on the stream is one zstd
+stream, flushed at the end of each message (a window of 16 MiB: a glyph or a line seen
+before costs a few bytes the next time), so a message decompresses, with what came before
+it, to exactly `raw_len` bytes: tiles one after another, each
+
+| Bytes | Field |
+|---|---|
+| 2 | u16 column |
+| 2 | u16 row |
+| 1 | encoding: 0 raw, 1 palette |
+| … | raw: w × h pixels, 4 bytes each (B, G, R, unused). Palette: u8 colours − 1, the colours (4 bytes each, as raw), then w × h bytes, an index each |
+
+with pixels row by row and w × h the tile's size. The server uses a palette for tiles of at
+most 256 colours (terminals, most text), raw otherwise.
+
+**The rule.** A tile from frame T is shown until a frame after T damages it. Frames arrive as
+datagrams and tiles on a reliable stream, so either may come first: the client remembers each
+tile's frame, and for each tile position the last frame that damaged it, and takes a tile
+only if nothing after its frame damaged it already. When a frame is lost, its damage is lost
+with it: on asking for a keyframe the client forgets every tile, and takes tiles again from
+the first keyframe newer than the last frame it had; the server, when it makes the keyframe
+it was asked for, sends every tile again (tagged with that keyframe or later).
+
+The client keeps the tiles in a desktop-sized texture with a mask of which are shown, and
+draws them over each video picture (and at once when they come). With tiles on, the server
+sends no refinements (the tiles are the sharper picture).
 
 ## niri through the server
 

@@ -100,7 +100,11 @@ adding up.
 
 ## Phase 5: sharp text
 
-- [ ] Regions still for ~150 ms resent losslessly (zstd tiles) over the video.
+- [x] Regions still for ~150 ms resent losslessly (zstd tiles) over the video: 64×64 tiles,
+      palette or raw, one zstd stream with a long window; damage per frame decides which
+      tiles the client drops. Pixel-exact 156 ms after the last change, 0.03–0.06 Mbit/s on
+      terminal workloads, and the video's own bits halve without refinements
+      (docs/benchmark.md).
 - [ ] ~~4:4:4 chroma~~: not possible on the RX 9060 XT: its encoder has only 4:2:0 profiles
       (HEVC Main/Main10, AV1 Profile 0; docs/benchmark.md). Lossless tiles (above) instead.
 - [ ] Mixed coding, as RDP's graphics pipeline does: text and UI regions lossless, moving

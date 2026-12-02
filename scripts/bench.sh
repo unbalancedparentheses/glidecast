@@ -11,6 +11,9 @@
 #   FILL=1 KEYS=ff0d scripts/bench.sh     fill the terminal with text first; Enter scrolls it
 #   LOCAL=1 scripts/bench.sh              the server from this working tree (copied over)
 #   ONLY=video scripts/bench.sh           one backend (vnc or video)
+#   DUMP=1 ONLY=video scripts/bench.sh    after the keys, what the client's desktop texture
+#                                         holds against a screenshot of the test desktop:
+#                                         how many 64x64 tiles are pixel-exact (lossless tiles)
 #
 # Environment: DESKTOP (ssh name, default desktop), ADDR (the desktop's address as the client
 # reaches it, default: what `tailscale ip -4` says there), FLAKE (where the desktop gets
@@ -61,6 +64,7 @@ WLR_BACKENDS=headless WLR_LIBINPUT_NO_DEVICES=1 WLR_RENDER_DRM_DEVICE=$gpu WAYLA
   nix shell nixpkgs#sway nixpkgs#foot -c sway -c "$dir/sway.config" > sway.log 2>&1 < /dev/null &
 sleep 4
 export WAYLAND_DISPLAY=$(comm -13 <(echo "$before") <(ls "$XDG_RUNTIME_DIR" | grep -E '^wayland-[0-9]+$') | head -1)
+echo "$WAYLAND_DISPLAY" > display
 nohup timeout 290 nix shell nixpkgs#wayvnc -c wayvnc -C /dev/null \
   -S "$XDG_RUNTIME_DIR/glidecast-bench-wayvncctl" 127.0.0.1 "$VNC" > wayvnc.log 2>&1 < /dev/null &
 nix build -o server "$FLAKE#server" >&2
@@ -88,7 +92,34 @@ tunnel=$(pgrep -f "L $TUNNEL:localhost:$VNC" | head -1)
 if [ "${ONLY:-vnc}" = vnc ]; then
   "$CLIENT" --port $TUNNEL --bench "$N" 2>&1 | grep '^bench' || echo "vnc: no result"
 fi
+if [ -n "${DUMP:-}" ]; then
+  export GLIDECAST_DUMP=$(mktemp -t glidecast-dump).ppm
+fi
 if [ "${ONLY:-video}" = video ]; then
   "$CLIENT" --video "$ADDR:$PORT" --fingerprint "$FP" --bench "$N" 2>&1 \
     | grep -E "${GREP:-^bench|glidecast:}" || echo "video: no result"
+fi
+if [ -n "${DUMP:-}" ] && [ -f "$GLIDECAST_DUMP" ]; then
+  shot=$(mktemp -t glidecast-shot).ppm
+  ssh "$DESKTOP" 'cd ~/.cache/glidecast-bench && XDG_RUNTIME_DIR=/run/user/$(id -u) WAYLAND_DISPLAY=$(cat display) nix shell nixpkgs#grim -c grim -t ppm -' > "$shot"
+  python3 - "$GLIDECAST_DUMP" "$shot" <<'PY'
+import sys
+def ppm(p):
+    b = open(p, 'rb').read()
+    parts = b.split(maxsplit=4)
+    return int(parts[1]), int(parts[2]), parts[4]
+w, h, a = ppm(sys.argv[1]); w2, h2, b = ppm(sys.argv[2])
+assert (w, h) == (w2, h2), ((w, h), (w2, h2))
+same = differ = 0
+for ty in range(0, h, 64):
+    for tx in range(0, w, 64):
+        rows = [(y * w + tx) * 3 for y in range(ty, min(ty + 64, h))]
+        n = min(64, w - tx) * 3
+        if b''.join(a[r:r + n] for r in rows) == b''.join(b[r:r + n] for r in rows):
+            same += 1
+        else:
+            differ += 1
+print(f"client's picture vs screenshot: {same} of {same + differ} tiles pixel-exact")
+PY
+  rm -f "$GLIDECAST_DUMP" "$shot"
 fi

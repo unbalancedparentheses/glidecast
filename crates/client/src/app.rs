@@ -92,6 +92,7 @@ pub enum Remote {
         clock: Arc<Mutex<ClockSync>>,
         regions: video::Regions,
         overview: video::Slot,
+        lossless: crate::tiles::Shared,
     },
 }
 
@@ -264,6 +265,9 @@ pub struct App {
     /// Video: the last main picture and where it went, drawn again over each overview
     /// picture (the overview is the whole desktop, blurred; the viewport stays sharp).
     last_main: Option<(crate::decode::Picture, [u32; 4])>,
+    /// `--bench` with GLIDECAST_DUMP=FILE: when the keys were done (the desktop texture is
+    /// written to FILE a little later, once the last tiles are in).
+    bench_done: Option<Instant>,
     /// macOS: the display at 120 Hz while there is activity.
     #[cfg(target_os = "macos")]
     refresh: Option<crate::macos::Refresh>,
@@ -311,6 +315,7 @@ impl App {
             title: title.into(),
             link_down: None,
             last_main: None,
+            bench_done: None,
             sent_view: None,
             sent_view_at: None,
             #[cfg(target_os = "macos")]
@@ -676,13 +681,16 @@ impl App {
                 slot,
                 regions,
                 overview,
+                lossless,
                 ..
             } => {
                 let whole = [0, 0, self.vp.desk.w as u32, self.vp.desk.h as u32];
                 let shown = slot.lock().unwrap().take();
                 // The overview first, the whole desktop; then the viewport's picture over it:
                 // the new one, or else the last again.
+                let mut overview_drew = false;
                 if let Some(o) = overview.lock().unwrap().take() {
+                    overview_drew = true;
                     let at = video::region_of(regions, o.stream, o.frame).unwrap_or(whole);
                     renderer.picture(&o.picture, at);
                     if shown.is_none()
@@ -699,6 +707,16 @@ impl App {
                     captured = sh.capture_us;
                     parts = Some((sh.server_us, sh.arrived_us, sh.decoded_us));
                     self.last_main = Some((sh.picture, at));
+                }
+                // Lossless tiles over whatever video went in, and new tiles at once.
+                let drew = fresh || overview_drew;
+                let news = lossless
+                    .lock()
+                    .unwrap()
+                    .as_mut()
+                    .is_some_and(|l| renderer.tiles(l));
+                if drew || news {
+                    renderer.blend_tiles();
                 }
             }
         }
@@ -1105,8 +1123,26 @@ impl ApplicationHandler<UserEvent> for App {
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let view_due = self.send_viewport();
         if self.bench.is_some() {
-            if !self.bench_step() {
-                return event_loop.exit();
+            if self.bench_done.is_none() && !self.bench_step() {
+                // GLIDECAST_DUMP=FILE: what the desktop texture holds, as a PPM, after
+                // GLIDECAST_DUMP_AFTER_MS more (default 1000: the last tiles come).
+                match std::env::var("GLIDECAST_DUMP") {
+                    Ok(_) => self.bench_done = Some(Instant::now()),
+                    Err(_) => return event_loop.exit(),
+                }
+            }
+            if let Some(t) = self.bench_done {
+                let after = std::env::var("GLIDECAST_DUMP_AFTER_MS")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(1000);
+                if t.elapsed() >= Duration::from_millis(after) {
+                    let path = std::env::var("GLIDECAST_DUMP").unwrap_or_default();
+                    if let Err(e) = self.renderer.as_ref().unwrap().dump(&path) {
+                        eprintln!("glidecast: dump: {e}");
+                    }
+                    return event_loop.exit();
+                }
             }
             let at = Instant::now() + Duration::from_millis(20);
             return event_loop.set_control_flow(ControlFlow::WaitUntil(at));

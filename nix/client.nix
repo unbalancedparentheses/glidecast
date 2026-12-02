@@ -7,6 +7,7 @@
   rustPlatform,
   pkg-config,
   ffmpeg-headless,
+  zstd,
   libGL,
   libxkbcommon,
   vulkan-loader,
@@ -47,7 +48,11 @@ rustPlatform.buildRustPackage {
     pkg-config
     rustPlatform.bindgenHook
   ];
-  buildInputs = [ ffmpeg-headless ];
+  # zstd: lossless tiles (nixpkgs' Rust builds link the system library).
+  buildInputs = [
+    ffmpeg-headless
+    zstd
+  ];
   # glidecast-net's tests do a QUIC handshake over loopback.
   __darwinAllowLocalNetworking = true;
   cargoBuildFlags = [ "--package=glidecast-client" ];
