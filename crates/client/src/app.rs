@@ -706,7 +706,13 @@ impl App {
         }
         let plain = !(self.mods.control_key() || self.mods.alt_key() || self.mods.super_key());
         let ch = plain.then(|| keys::keysym_char(sym)).flatten();
-        predict.lock().unwrap().key(ch, Instant::now());
+        let mut p = predict.lock().unwrap();
+        let before = p.shown().count();
+        p.key(ch, Instant::now());
+        // A guess to draw now, or guesses to erase: not when the next picture comes.
+        if p.shown().count() != before {
+            self.redraw();
+        }
     }
 
     /// Typing prediction's guesses, drawn over the picture where they will appear.
@@ -1234,6 +1240,15 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let view_due = self.send_viewport();
+        // Typing prediction: guesses whose echo never came are erased, picture or not.
+        let guess_due = {
+            let Remote::Video { predict, .. } = &self.remote;
+            let mut p = predict.lock().unwrap();
+            if p.expire(Instant::now()) {
+                self.redraw();
+            }
+            p.due()
+        };
         if self.bench.is_some() {
             if self.bench_done.is_none() && !self.bench_step() {
                 // GLIDECAST_DUMP=FILE: what the desktop texture holds, as a PPM, after
@@ -1281,8 +1296,8 @@ impl ApplicationHandler<UserEvent> for App {
                 event_loop.set_control_flow(ControlFlow::WaitUntil(at));
             }
         }
-        // A viewport change still to send: come back for it.
-        if let Some(due) = view_due
+        // A viewport change still to send, or guesses to expire: come back for them.
+        if let Some(due) = view_due.into_iter().chain(guess_due).min()
             && !matches!(event_loop.control_flow(), ControlFlow::WaitUntil(t) if t < due)
         {
             event_loop.set_control_flow(ControlFlow::WaitUntil(due));

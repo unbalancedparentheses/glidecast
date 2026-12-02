@@ -13,8 +13,24 @@ unit-tested; drawn by `Bar::guesses` through the renderer's prediction layer), o
 underlined, centred in the learned cell: the glyph cache from lossless tiles (below) is not
 done yet (the client keeps no CPU copy of the tiles), nor colours taken from the terminal.
 `--bench` reports "key to guess drawn" and how many guesses were confirmed or wrong; use
-letters (GLIDECAST_BENCH_KEYS=61,62,63,…), since BackSpace disarms. Not measured yet (the
-desktop was offline).
+letters (GLIDECAST_BENCH_KEYS=61,62,63,…), since BackSpace disarms.
+
+**Measured** (2026-12-02, `scripts/bench.sh 40` with `KEYS=61,…,68`, headless sway and foot
+over Tailscale's direct path): 38 of 40 keys guessed (the first two arm it), 38 confirmed, 0
+wrong. The first measurement found 0 guesses drawn for 38 confirmed: a guess waited for the
+next redraw, which was the echo's own picture, so it was never seen. Now a key that makes a
+guess asks for a redraw at once, and a guess whose echo doesn't come within 400 ms is erased
+by a timer, not by the next picture. Key to guess drawn: 0.1 ms p50 (the frame with it is
+submitted; it reaches the panel at the next refresh, ≤ 8.3 ms at 120 Hz, not timed
+separately), against 25 ms key to screen for the desktop's own picture of it (28 ms with
+`GLIDECAST_PREDICT=0`: the same, within the noise of the path). Not measured: over a long
+path (where it matters), and on the live niri session.
+
+The glyphs from the tiles are not cheap as things are: the client keeps no CPU copy of what
+its tile texture holds (tiles go straight to the GPU, and scroll moves happen there), so it
+would need that copy (the whole desktop, 29 MB at 5120×1440, kept in step with every tile
+and move, as the server's mirror is) or a read-back from the GPU, then a cache from
+character to cell pixels filled 150 ms after each confirmed echo. Left for later.
 
 ## Candidates
 

@@ -675,3 +675,24 @@ for pixel against the capture, so a wrong guess costs only the check. Same bench
 - Not measured: the live niri desktop, where whole-window repaints with nothing different
   (a browser's, a GTK app's) should be the common case of "unchanged".
 
+
+## Typing prediction (2026-12-02)
+
+`scripts/bench.sh 40` with letters only (`KEYS=61,62,63,64,65,66,67,68`; BackSpace disarms),
+headless sway and foot at 1920×1080, Tailscale's direct path:
+
+| | key to screen p50 / p95 | guesses drawn | confirmed / wrong | key to guess drawn p50 |
+|---|---|---|---|---|
+| prediction on, as shipped (a8c7885) | 20.1 / 85.5 ms | 0 | 38 / 0 | — |
+| prediction on, redraw on the key | 25.2 / 86.8 ms | 38 | 38 / 0 | 0.1 ms |
+| `GLIDECAST_PREDICT=0` | 28.2 / 70.4 ms | — | — | — |
+
+- As shipped, the predictor guessed every key after the first two and every guess was right,
+  but none was ever seen: a guess waited for the next redraw, and that was the echo's
+  picture, which also confirmed (and so erased) it. A key that makes a guess now redraws at
+  once, and a guess not echoed within 400 ms is erased by a timer.
+- "Key to guess drawn" is when the frame with the guess is submitted; it reaches the panel
+  at the next refresh (≤ 8.3 ms at 120 Hz), not timed separately. Key to screen is the
+  desktop's own picture and doesn't change with prediction (the runs differ by the path's
+  noise). The point is the gap between the two, which grows with the round trip: not
+  measured over a long path yet.

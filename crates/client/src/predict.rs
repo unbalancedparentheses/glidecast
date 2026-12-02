@@ -101,17 +101,34 @@ impl Predictor {
         }
     }
 
-    /// A frame's damage (desktop x, y, w, h; None: all of it), at `now`.
-    pub fn frame(&mut self, damage: Option<&[[u32; 4]]>, now: Instant) {
-        // Nothing echoed in time: whatever is there isn't a terminal at a prompt.
-        if self
+    /// When the oldest guess drawn stops waiting for its echo (then [`Predictor::expire`]).
+    pub fn due(&self) -> Option<Instant> {
+        if self.guesses.is_empty() {
+            return None;
+        }
+        self.waiting.front().map(|(_, t)| *t + PATIENCE)
+    }
+
+    /// A key that waited too long for its echo stops the guessing (a password prompt, an
+    /// editor in normal mode), frame or no frame. True if guesses were erased.
+    pub fn expire(&mut self, now: Instant) -> bool {
+        if !self
             .waiting
             .front()
             .is_some_and(|(_, t)| now.duration_since(*t) > PATIENCE)
         {
-            self.waiting.clear();
-            self.disarm();
+            return false;
         }
+        let drawn = !self.guesses.is_empty();
+        self.waiting.clear();
+        self.disarm();
+        drawn
+    }
+
+    /// A frame's damage (desktop x, y, w, h; None: all of it), at `now`.
+    pub fn frame(&mut self, damage: Option<&[[u32; 4]]>, now: Instant) {
+        // Nothing echoed in time: whatever is there isn't a terminal at a prompt.
+        self.expire(now);
         let Some(rects) = damage else {
             self.disarm();
             return;
@@ -205,6 +222,25 @@ mod tests {
         assert_eq!(p.shown().count(), 0);
         assert_eq!(p.confirmed, 3);
         assert!(p.armed());
+    }
+
+    #[test]
+    fn a_guess_never_echoed_expires_without_a_frame() {
+        let t = Instant::now();
+        let mut p = Predictor::new(false);
+        p.key(Some('l'), t);
+        p.frame(Some(&echo(0)), t);
+        p.key(Some('s'), t);
+        p.frame(Some(&echo(1)), t);
+        assert_eq!(p.due(), None);
+        p.key(Some('x'), t);
+        assert_eq!(p.due(), Some(t + PATIENCE));
+        assert!(!p.expire(t + PATIENCE / 2));
+        assert_eq!(p.shown().count(), 1);
+        assert!(p.expire(t + PATIENCE + Duration::from_millis(1)));
+        assert_eq!(p.shown().count(), 0);
+        assert!(!p.armed());
+        assert_eq!(p.wrong, 1);
     }
 
     #[test]

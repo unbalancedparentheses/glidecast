@@ -161,11 +161,13 @@ adding up.
 Show on the client what will very likely happen, then correct it when the real picture
 arrives; away from home, this is what makes it feel local.
 
-- [ ] Typing: draw the typed character at the cursor, in the terminal's font, at once (mosh's
-      local echo), for terminals that are at a prompt or in an editor. Designed
+- [x] Typing: draw the typed character at the cursor at once (mosh's local echo), for
+      terminals that are at a prompt or in an editor
       ([docs/prediction.md](docs/prediction.md)): the cursor and cell size learned from the
-      echoes' damage (text-input-v3 only reaches an input method, relative to a popup it
-      can't place), armed after two confirmed echoes, glyphs from the lossless tiles.
+      echoes' damage, armed after two confirmed echoes. Headless foot: 38 of 40 letters
+      guessed, all confirmed, none wrong; drawn the moment the key goes. Still to do: the
+      terminal's own glyphs and colours (from the lossless tiles; the client needs a CPU
+      copy of them first), and a measurement over a long path.
 - [ ] Scrolling: move the picture already there at once; fill in the revealed lines as they
       arrive.
 - [ ] niri's actions (focus a column, switch workspace, move a window): played locally from
