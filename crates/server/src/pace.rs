@@ -204,7 +204,10 @@ impl Pacer {
     }
 
     /// The client lacks these: what is still kept goes again, ahead of everything waiting.
+    /// A loss all the same: if we were pushing, slow down ([`Pacer::loss`]; repaired, the
+    /// frame no longer reaches the client's loss count, which was the signal before).
     pub fn resend(&self, nacks: &[Nack]) {
+        self.loss();
         let mut out = vec![];
         let mut missing = 0;
         {
@@ -366,7 +369,16 @@ impl Pacer {
             };
         }
         if let Some(how) = *self.repair.lock().unwrap() {
-            let (short, k) = how.group(path.rtt, c.loss);
+            // Not while the round trip shows a queue: that loss is ours (a link we overfill),
+            // and parity would only fill it more (measured: a 5 Mbit/s link and a flood of
+            // text, parity every 3 fragments for 36% lost).
+            let overfull = path.rtt
+                > path.min_rtt.max(Duration::from_micros(500)) * 2 + Duration::from_millis(10);
+            let (short, k) = if overfull {
+                (0, 0)
+            } else {
+                how.group(path.rtt, c.loss)
+            };
             let was = self.fec_short.swap(short, Ordering::Relaxed);
             if self.fec.swap(k, Ordering::Relaxed) != k || (was > 0) != (short > 0) {
                 eprintln!(

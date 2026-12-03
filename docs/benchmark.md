@@ -899,3 +899,43 @@ own (`net::reader`). And the client gave up on a frame twice the round trip plus
 went silent: at 30 ms and 5% loss that left no time for a second try at a resend, so a frame
 in ten that would have been repaired became a keyframe; with repair it now waits for three tries
 (5.5 round trips + 30 ms), still far less than a keyframe costs on such a link.
+
+## A weak link: degrading in order, and background motion (2026-12-02)
+
+`scripts/bench-loss.sh` with netem's `rate 5mbit limit 200` and 30 ms (no loss), the terminal
+flooding random base64 (27 lines 20 times a second: most of the screen new every frame), 40 s;
+`nodegrade` is `GLIDECAST_DEGRADE=0`. The video wants far more than the link carries: the
+pacer finds the link, but the encoder's bitrate changes only when the screen goes still (a new
+bitrate is a new encoder and a keyframe), so during the flood capture is held back and frames
+come late and unevenly. The one way to cut the bitrate at once is the frame rate: VAAPI's VBR
+budget is per frame (the bitrate over the frame rate it was opened with), so fewer frames are
+fewer bits.
+
+| 5 Mbit/s, 30 ms | frames/s | keyframes | capture → received p50 / p95 / p99 ms |
+|---|---|---|---|
+| whole view, nodegrade | 7.0 | 6 | 286 / 466 / 595 |
+| whole view, degrade | 10.4 | 6 | 60 / 250 / 691 |
+| 960×540 viewport + overview, nodegrade | 14.9 (overview 7.5) | 3 | 65 / 227 / 545 |
+| 960×540 viewport + overview, degrade | 16.7 (overview 5.3) | 4 | 60 / 103 / 229 |
+
+With the overview the ladder went overview 2 fps, overview off, 30 fps, 15 fps (and back up to 30
+later); the whole view went to 30 and 15 fps and then 3/4 and 1/2 resolution. Earlier versions
+measured on the way: stepping down after a single window behind (a keyframe's burst is one)
+oscillated (30 → 60 → 30 fps, 75% → 50% → 75%) and with the viewport made it worse (p95 142 →
+316 ms, 9 keyframes in 40 s, each size change one); hence two windows in a row for a step, four
+for a smaller picture, and 15 s before a larger one. Still poor in absolute terms: on this link
+the flood gets 10–17 frames a second, and the encoder's bitrate following the link during motion
+(without a keyframe) would do more than any of this.
+
+Repair on such a link: the client's loss reports used to be the pacer's signal to slow down, and
+repaired frames are no longer lost, so a NACK now counts as a loss for pacing (only while the
+pacer has a backlog, as before). Parity is off while the round trip shows a queue (that loss is
+ours: parity every 3 fragments was going out at 36% lost); it still comes on when the queue has
+just drained and the loss count is high, which costs some.
+
+Background motion: `WORK=spin` (a clock of nanoseconds redrawn every 5 ms at the bottom of an
+otherwise still terminal, no input; 60 Hz sway, 10 ms): at the full rate 31.0 frames a second,
+0.20 Mbit/s; at most 30 fps without input (the default, `GLIDECAST_QUIET_FPS`): 20.9 frames a
+second, 0.13 Mbit/s (the clock's ~31 updates a second fall on a 30 fps grid every other slot).
+`WORK=typespin`, typing with that clock in a corner: 31.0 and 29.8 frames a second, as the keys
+keep it at the full rate (key-to-frame times mean nothing there: the clock's frames answer too).

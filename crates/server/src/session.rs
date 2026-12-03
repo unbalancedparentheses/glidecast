@@ -350,6 +350,9 @@ pub(crate) struct Shared {
     /// Loss repair (feature::REPAIR), if agreed, and the pacer that does it (the datagram
     /// task hands it the client's nacks).
     repair: std::sync::OnceLock<crate::pace::Repair>,
+    /// When input last came from the client (`now_us`; 0: never): frames follow it at the
+    /// full rate, background motion without it at [`QUIET_FPS`].
+    input_us: Arc<AtomicU64>,
     pacer: std::sync::OnceLock<Arc<Pacer>>,
 }
 
@@ -660,6 +663,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         // The client's streams: input, and its clipboard's (if agreed).
         let stream = {
             let (conn, tx) = (conn.clone(), tx.clone());
+            let input_us = shared.input_us.clone();
             let to_desktop = clip.as_ref().map(|c| c.to_desktop.clone());
             tokio::spawn(async move {
                 while let Ok(mut r) = conn.accept_uni().await {
@@ -669,9 +673,10 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                     }
                     match StreamKind::from_u8(kind[0]) {
                         Some(StreamKind::Input) => {
-                            let tx = tx.clone();
+                            let (tx, input_us) = (tx.clone(), input_us.clone());
                             tokio::spawn(async move {
                                 while let Ok(Some(m)) = net::read_msg(&mut r).await {
+                                    input_us.store(now_us(), Ordering::Relaxed);
                                     let _ = tx.send(m); // view-only: nobody listens
                                 }
                             });
@@ -764,6 +769,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                     continue;
                 }
                 heard.store(now_us(), Ordering::Relaxed);
+                shared_dg.input_us.store(now_us(), Ordering::Relaxed);
                 match events.accept(&d) {
                     Ok(ms) => {
                         for m in ms {
@@ -1078,7 +1084,20 @@ fn video(
         pacer.repair(how);
     }
     let _ = shared.pacer.set(pacer.clone());
-    let interval = Duration::from_secs(1) / config.settings.max_fps;
+    // On a weak link, less in order (degrade.rs): the overview, then the frame rate (the
+    // capture interval), then the resolution (the view's size).
+    let mut ladder = crate::degrade::Ladder::new(config.settings.max_fps);
+    let mut interval = Duration::from_secs(1) / ladder.fps();
+    // The client's last viewport, applied again when the ladder changes the resolution.
+    let mut asked_view: Option<ViewRequest> = None;
+    // The share of the view that changed lately (smoothed), and the frame rate of background
+    // motion without input (GLIDECAST_QUIET_FPS, 30; 0: the full rate always).
+    let mut moving = 1.0;
+    let quiet_fps: u32 = std::env::var("GLIDECAST_QUIET_FPS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(QUIET_FPS);
+    let mut view_scale = 1.0;
     // A refinement waits this long for the screen to stay still.
     let still = Duration::from_millis(120);
     // The last capture (for the frame rate cap), and the last frame encoded, captured or
@@ -1185,6 +1204,23 @@ fn video(
         {
             thread::sleep(Duration::from_millis(1));
         }
+        ladder.held(held.elapsed());
+        if let Some(step) = ladder.tick(Instant::now(), ov.as_ref().is_some_and(|o| o.active)) {
+            eprintln!(
+                "glidecast-server: weak link: {}",
+                crate::degrade::Ladder::describe(step)
+            );
+            interval = Duration::from_secs(1) / ladder.fps();
+            if let Some(o) = &mut ov {
+                o.fps = step.overview_fps;
+            }
+            if step.scale != view_scale && !paused {
+                let mut v = shared.view.lock().unwrap();
+                if v.is_none() {
+                    *v = Some(asked_view.unwrap_or(([0, 0, w, h], (w, h))));
+                }
+            }
+        }
         // Held back for a frame or more: what the compositor copied meanwhile is old (the start
         // of an animation that has moved on, say). State, not a stream: skip to the screen as
         // it is now rather than send the queue's oldest picture.
@@ -1213,10 +1249,13 @@ fn video(
             continue;
         }
         if let Some((source, want)) = view {
+            asked_view = Some((source, want));
+            view_scale = ladder.step().scale;
             let (sw, sh) = (source[2].clamp(2, w), source[3].clamp(2, h));
             let scale = (f64::from(want.0) / f64::from(sw))
                 .min(f64::from(want.1) / f64::from(sh))
-                .min(1.0);
+                .min(1.0)
+                * ladder.step().scale;
             let mut out = (
                 ((f64::from(sw) * scale) as u32).max(64) & !1,
                 ((f64::from(sh) * scale) as u32).max(64) & !1,
@@ -1250,6 +1289,9 @@ fn video(
             let part = source[0] > 0 || source[1] > 0 || sw < w || sh < h;
             if overview_ok && part && ov.is_none() {
                 ov = Overview::new(&cap.render_node, (w, h), config.settings);
+                if let Some(o) = &mut ov {
+                    o.fps = o.fps.min(ladder.step().overview_fps);
+                }
             }
             if let Some(o) = &mut ov
                 && o.active != part
@@ -1281,10 +1323,24 @@ fn video(
                 last_skip_log = Instant::now();
             }
         }
-        // At most max_fps: wait out the rest of this frame's slot.
-        let wait = interval.saturating_sub(last.elapsed());
-        if !wait.is_zero() {
-            thread::sleep(wait);
+        // At most max_fps: wait out the rest of this frame's slot. Only a little moving
+        // (under a twentieth of the view, smoothed) with no input for a second (a spinner, a
+        // clock, a progress bar): QUIET_FPS; input brings the full rate back at once, so the
+        // wait looks again every 2 ms.
+        loop {
+            let quiet = quiet_fps > 0
+                && moving < 0.05
+                && now_us().saturating_sub(shared.input_us.load(Ordering::Relaxed)) > 1_000_000;
+            let slot = if quiet {
+                interval.max(Duration::from_secs(1) / quiet_fps)
+            } else {
+                interval
+            };
+            let wait = slot.saturating_sub(last.elapsed());
+            if wait.is_zero() || stop() {
+                break;
+            }
+            thread::sleep(wait.min(Duration::from_millis(2)));
         }
         let refine_at = (refine > 0).then(|| encoded_at + still);
         // The overview's next turn, if the screen changed since its last frame (or the client
@@ -1399,6 +1455,22 @@ fn video(
             }
         }
         // What changed, for the client's tiles (and ours): nothing for a refinement.
+        // How much of the view is moving (for the frame rate above).
+        if !refining {
+            let [vx, vy, vw, vh] = view_src;
+            let share = frame.damage.map_or(1.0, |rects| {
+                let px: u64 = rects
+                    .iter()
+                    .map(|&[x, y, rw, rh]| {
+                        let cw = (x + rw).min(vx + vw).saturating_sub(x.max(vx));
+                        let ch = (y + rh).min(vy + vh).saturating_sub(y.max(vy));
+                        u64::from(cw) * u64::from(ch)
+                    })
+                    .sum();
+                px as f64 / (f64::from(vw) * f64::from(vh)).max(1.0)
+            });
+            moving = moving * 0.7 + share.min(1.0) * 0.3;
+        }
         let damage = match (refining, frame.damage) {
             (true, _) => Damage::none(),
             (false, Some(r)) => Damage::from_rects(r, (w, h)),
@@ -1553,6 +1625,9 @@ fn video(
 const SETTLE_QUIET: Duration = Duration::from_millis(80);
 const SETTLE_MAX: Duration = Duration::from_millis(1500);
 
+/// Frames a second, at most, while only a little of the view moves and no input comes.
+const QUIET_FPS: u32 = 30;
+
 /// Where encoded frames go: datagrams through the pacer, or a reliable stream each.
 #[derive(Clone)]
 pub(crate) struct Out {
@@ -1607,6 +1682,8 @@ struct Overview {
     /// The screen changed since the overview's last frame.
     dirty: bool,
     last: Instant,
+    /// Frames a second at most ([`OVERVIEW_FPS`], less on a weak link; 0: none).
+    fps: u32,
 }
 
 const OVERVIEW_FPS: u32 = 10;
@@ -1647,6 +1724,7 @@ impl Overview {
                     active: false,
                     dirty: false,
                     last: Instant::now(),
+                    fps: OVERVIEW_FPS,
                 })
             }
             Err(e) => {
@@ -1678,7 +1756,8 @@ impl Overview {
 
     /// When its next frame is due, if one is.
     fn due_at(&self) -> Option<Instant> {
-        (self.active && self.dirty).then(|| self.last + Duration::from_secs(1) / OVERVIEW_FPS)
+        (self.active && self.dirty && self.fps > 0)
+            .then(|| self.last + Duration::from_secs(1) / self.fps)
     }
 
     fn send(&mut self, frame: &crate::capture::Frame, out: &Out, shared: &Shared, max: usize) {

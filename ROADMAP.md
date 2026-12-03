@@ -165,7 +165,16 @@ adding up.
       after them.
 - [ ] State, not a stream (mosh's SSP): after a loss, send the newest picture, never a stale one. Done
       for a link that falls behind: capture skips to the newest picture (logged).
-- [ ] Degrade overview first, then viewport fps, then resolution.
+- [x] Degrade in order on a weak link (crates/server/src/degrade.rs): when capture is held
+      back by the pacer's backlog for over a quarter of a second in two windows in a row, a
+      step down: the overview at 2 fps, then off; the main stream at most 60, 30, 15 fps
+      (the one way to cut the video's bitrate at once: VAAPI's VBR budget is per frame, and a
+      new bitrate is a new encoder and a keyframe); then 3/4 and 1/2 resolution (a keyframe
+      each, so only after four windows behind, and back up only after 15 s). Up a step after
+      3 s without falling behind, twice as long after an undone step up. A 5 Mbit/s link
+      (netem) and a terminal flooding random text, whole view: 7.0 → 10.4 frames a second, capture to
+      received p50 286 → 60 ms, p95 466 → 250 ms; a viewport with the overview: p95 227 → 103
+      ms, the overview going first (docs/benchmark.md). Not tried on a real link.
 - [x] The desk monitor powered off by an idle daemon (swayidle → `niri msg action
       power-off-monitors`): niri stops sending windows frame callbacks, so they stop drawing
       and the capture freezes (copies still complete; nothing changes). The server reads the
@@ -215,7 +224,13 @@ arrives; away from home, this is what makes it feel local.
 - [ ] Viewport follows focus.
 - [ ] Per-window streams, including windows scrolled off-screen; pin a remote window as its
       own client window.
-- [ ] Attention-aware bitrate: focused window and cursor area first.
+- [x] Background motion at a lower frame rate: with no input for a second and under a
+      twentieth of the view changing (a spinner, a clock, a progress bar), at most 30 fps
+      (GLIDECAST_QUIET_FPS); input brings the full rate back at once. A clock redrawn every
+      5 ms: 31 → 21 frames a second, 0.20 → 0.13 Mbit/s.
+- [ ] Attention-aware bitrate: focused window and cursor area first (ROI: ffmpeg's VAAPI
+      encoders take regions of interest as frame side data, and the RX 9060 XT reports 32
+      ROI regions; whether Mesa honours them with VBR is not measured yet. Not started).
 - [ ] Warm a workspace's stream on hover.
 
 ## Phase 9: beyond niri, beyond GPUs

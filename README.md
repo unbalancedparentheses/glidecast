@@ -178,8 +178,10 @@ A workspace come back to shows at once from a picture cache (each side keeps the
 picture of the workspaces left), and a sideways swipe drags niri's strip, drawn under the
 fingers at once. Single windows come in Mac windows of their own, the pointer in them. Lost
 datagrams are asked for again, or rebuilt from parity when the round trip is long, instead of
-costing a keyframe. Next, in order: degrading in order on a weak link, a frame rate and
-quality that follow what matters, and adapters for sway and Hyprland. See [ROADMAP.md](ROADMAP.md).
+costing a keyframe; on a link too weak for the picture the overview goes first, then the frame
+rate, then the resolution; motion nobody is driving (a spinner, a clock) runs at 30 fps. Next,
+in order: more quality around the pointer and the focused window, and adapters for sway and
+Hyprland. See [ROADMAP.md](ROADMAP.md).
 
 ## Numbers
 
