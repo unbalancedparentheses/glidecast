@@ -59,10 +59,11 @@ private network (Tailscale) as well; the protocol does not rely on that.
 | Notifications (if agreed) | unidirectional stream, kind 9 | server → client | server, with the first |
 | Cursor: shape, position | unidirectional stream, kind 3 | server → client | server |
 | Video | datagrams, kind 0 | server → client | — |
+| Video parity (if agreed) | datagrams, kind 1 | server → client | — |
+| Video fragments to send again (if agreed) | datagrams, kind 3 | client → server | — |
 | Video, reliably (keyframes) | one unidirectional stream per frame, kind 7 | server → client | server |
 
 Each stream begins with one byte, its kind. Reserved kinds: 4 viewport updates (phase 4).
-Reserved datagram kind: 1 FEC parity (phase 6).
 
 Features are agreed in the handshake: `Hello.features` is what the client can do,
 `Welcome.features` what the server will do of it. Bit 1: input as datagrams. Bit 2: niri
@@ -76,7 +77,7 @@ refresh_hz) and to Welcome (after the Ethernet address); absent, 0. Bit 256: str
 (below; with bit 2). Bit 512: single windows (below; with bit 2); the server sets it only if
 niri's screencast service is on its session bus. Bit 1024: the pointer onto single windows
 as points of their pictures (`WindowPointer`, below; with bit 512); not from a view-only
-server.
+server. Bit 2048: loss repair (below).
 
 ### Session
 
@@ -282,7 +283,7 @@ into fragments that each fit one datagram. Every fragment carries the 24-byte he
 | Bytes | Field |
 |---|---|
 | 0 | kind = 0 (video) |
-| 1 | flags: bit 0 keyframe, bit 1 refinement (the previous picture encoded again to sharpen it; not a new capture), bit 2 damage (the frame's data starts with its damage: lossless tiles, below), bit 3 strip (then, after the damage if any: u8 gesture, f32 total; strip drags, below) |
+| 1 | flags: bit 0 keyframe, bit 1 refinement (the previous picture encoded again to sharpen it; not a new capture), bit 2 damage (the frame's data starts with its damage: lossless tiles, below), bit 3 strip (then, after the damage if any: u8 gesture, f32 total; strip drags, below); bits 4–7: with loss repair, a parity datagram follows every this many fragments (0: none) |
 | 2–3 | u16 stream (0: the main picture; 1: the overview; 2 and up: single windows) |
 | 4–7 | u32 frame id, +1 per frame per stream, wrapping |
 | 8–9 | u16 fragment index |
@@ -293,10 +294,12 @@ into fragments that each fit one datagram. Every fragment carries the 24-byte he
 then that fragment's bytes. Fragments are as large as the path allows (QUIC's
 `max_datagram_size`, about 1200 bytes through a Tailscale tunnel).
 
-Loss: fragments are never resent. The client decodes frames strictly in order; when a later
-frame completes while an earlier one is still missing pieces, the earlier one is lost, the
-client drops everything up to the next keyframe and sends `KeyframeRequest`. Phase 6 adds FEC
-parity datagrams (kind 1) and reference-frame invalidation instead.
+Loss: the client decodes frames strictly in order; a frame missing pieces holds the ones
+after it. With loss repair (feature bit 2048, below) the missing pieces are asked for and
+sent again, or rebuilt from parity. A frame still missing pieces when nothing of it has come
+for twice the round trip plus 60 ms is lost: the client drops everything up to the next
+keyframe and sends `KeyframeRequest`. (Reference-frame invalidation instead of the keyframe
+needs an encoder of our own: ROADMAP, phase 6.)
 
 Frames are damage-driven: the server sends one only when the screen changed, at most
 `max_fps` a second (the server's `--fps`, 120 by default, lowered to the client's
@@ -304,6 +307,36 @@ Frames are damage-driven: the server sends one only when the screen changed, at 
 when the client asks: `KeyframeRequest` is on the reliable control stream, and a client with
 nothing decodable asks again every couple of seconds. (`--gop N` on the server adds a
 keyframe every N frames as well; each is a whole picture, so the default is none.)
+
+## Loss repair
+
+With feature bit 2048 lost video datagrams are repaired, as WebRTC does, by what the round
+trip allows (`crates/proto/src/repair.rs`; the receiving side is the shared `Reassembler`):
+
+- **Asking again (NACK).** The client looks for what is missing: fragments behind one that
+  came, a frame's tail once a later frame came or it has been silent 20 ms, and frames of
+  which nothing came, between the last one decoded and the newest heard of. It sends their
+  numbers in a datagram of kind 3: then, to the end, per frame `u16 stream, u32 frame, u16 n,
+  n × u16 fragment index` (n 0: the whole frame, its count unknown). It asks again when a
+  round trip and a half plus 10 ms pass without them, three times at most, and never while
+  waiting for a keyframe. The server keeps every video datagram it sent for a second (16 MB at
+  most) and sends those asked for again as they were, ahead of everything waiting to go. So
+  that a frame lost whole is noticed when nothing comes after it, the server sends the last
+  datagram of a burst once more 30 ms after it if nothing followed.
+- **Parity (FEC).** While QUIC sees packets lost, frames of one fragment (typing's echo,
+  whose loss a resend repairs only once it is noticed) get parity, and when the round trip is
+  long (20 ms or more by default) every frame does: a parity datagram (kind 1) follows every k
+  fragments of a frame (and its last, shorter group), padded to the largest datagram (QUIC
+  would otherwise put a short frame and its parity in one packet, lost together): the frame's 24-byte header with byte 0 = 1, index = the group's first
+  fragment and the flags' bits 4–7 = k, then `u16` the XOR of the group's payload lengths,
+  then the XOR of the payloads (each padded with zeros to the longest). The fragments of such
+  a frame say k in the same bits and leave two bytes of room, so the parity datagram fits
+  too. One fragment lost in a group is rebuilt on arrival, without the round trip; what
+  parity can't rebuild is asked for as above, once the group's parity came or should have.
+  k is 10 under 2% loss, 5 under 6%, 3 above (QUIC's lost packets over those sent, each
+  second, smoothed).
+
+Keyframes go on reliable streams and need neither.
 
 ## Lossless tiles
 

@@ -176,8 +176,10 @@ On a metered network (a phone's hotspot, Low Data Mode) the Mac caps the video a
 
 A workspace come back to shows at once from a picture cache (each side keeps the last exact
 picture of the workspaces left), and a sideways swipe drags niri's strip, drawn under the
-fingers at once. Single windows come in Mac windows of their own, the pointer in them. Next,
-in order: loss recovery without keyframes, and adapters for sway and Hyprland. See [ROADMAP.md](ROADMAP.md).
+fingers at once. Single windows come in Mac windows of their own, the pointer in them. Lost
+datagrams are asked for again, or rebuilt from parity when the round trip is long, instead of
+costing a keyframe. Next, in order: degrading in order on a weak link, a frame rate and
+quality that follow what matters, and adapters for sway and Hyprland. See [ROADMAP.md](ROADMAP.md).
 
 ## Numbers
 
@@ -191,6 +193,7 @@ Measured on the setup above (details and method in [docs/benchmark.md](docs/benc
 | Bandwidth fitted, text changing everywhere | ~7.8 Mbit/s (whole monitor: ~17) |
 | A terminal: typing / output / idle | 0.64 / 0.13 / ~0 Mbit/s |
 | Still text to pixel-exact | ~156 ms |
+| Typing with 5% loss at 30 ms, key to frame p99 | 436 → 52–77 ms (repair) |
 
 ## How it works
 
@@ -201,7 +204,8 @@ Measured on the setup above (details and method in [docs/benchmark.md](docs/benc
 - **Client (Rust: winit + wgpu):** VideoToolbox decoding straight into Metal textures on the
   Mac (ffmpeg elsewhere), drawn the moment a picture is decoded; the desktop kept as one
   texture that the viewport, overview and tiles each paint into, so zoom and pan never wait.
-- **Transport:** QUIC (quinn). Video as paced datagrams with keyframes on reliable streams,
+- **Transport:** QUIC (quinn). Video as paced datagrams (lost ones asked for again, or
+  rebuilt from parity on a long round trip) with keyframes on reliable streams,
   input as redundant datagrams, control, tiles and clipboard on their own streams; the
   bitrate follows the link. Specified in [docs/protocol.md](docs/protocol.md).
 

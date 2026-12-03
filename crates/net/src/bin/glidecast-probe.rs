@@ -107,7 +107,7 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         "probe: server fingerprint {}",
         pin.seen.lock().unwrap().clone().unwrap_or_default()
     );
-    let (mut send, mut recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
+    let (mut send, recv) = conn.open_bi().await.map_err(|e| e.to_string())?;
     send.write_all(&[StreamKind::Control as u8])
         .await
         .map_err(|e| e.to_string())?;
@@ -160,6 +160,12 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                 wire::feature::WINDOWS | wire::feature::WINDOW_POINTER
             } else {
                 0
+            }
+            // Loss repair as the client does it, unless GLIDECAST_REPAIR=0.
+            | if std::env::var_os("GLIDECAST_REPAIR").is_some_and(|v| v == "0") {
+                0
+            } else {
+                wire::feature::REPAIR
             },
         refresh_hz: 0,
     };
@@ -232,6 +238,10 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
     let mut reasm = Reassembler::default();
     let (mut frames, mut bytes, mut keys, mut lost) = (0u64, 0u64, 0u64, 0u64);
     let mut lat: Vec<i64> = vec![];
+    // When each new picture (not a refinement) came out of the reassembler: the longest
+    // waits between them are what a loss costs (a held frame, or a keyframe's round trip).
+    let mut shown: Vec<Instant> = vec![];
+    let mut repair = false;
     let mut bench = std::env::var("GLIDECAST_PROBE_KEYS")
         .ok()
         .and_then(|n| n.parse::<u32>().ok())
@@ -246,7 +256,10 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
     let end = tokio::time::sleep(Duration::from_secs(secs));
     tokio::pin!(end);
     let mut first = None;
-    let (whole_tx, mut whole_rx) = tokio::sync::mpsc::unbounded_channel::<wire::Frame>();
+    // Frames on reliable streams (keyframes): as the client, a frame whose stream has started
+    // is coming (not lost while it does), and then whole (Err: its stream failed).
+    let (whole_tx, mut whole_rx) =
+        tokio::sync::mpsc::unbounded_channel::<Result<wire::Frame, wire::Fragment>>();
     // Lossless tiles: messages as they come, the picture they make, bytes, and from the last
     // change on the screen to each pass's first message.
     let (tiles_tx, mut tiles_rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
@@ -270,12 +283,15 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
     let (mut tile_bytes, mut tile_raw, mut tile_count) = (0u64, 0u64, 0u64);
     let mut last_change: Option<Instant> = None;
     let mut still_ms: Vec<f64> = vec![];
-    let mut tick = tokio::time::interval(Duration::from_millis(20));
+    let mut tick = tokio::time::interval(Duration::from_millis(5));
+    let mut msgs = net::reader(recv);
     loop {
+        // A missing frame waits as long as the client lets it (a round trip for a resend).
+        let wait = glidecast_proto::repair::loss_wait_us(clock.rtt_us().unwrap_or(50_000), repair);
         // Window streams' frames: counted (and written, if asked).
         for (&st, w) in wins.iter_mut() {
             loop {
-                match w.reasm.poll(now_us(start), 200_000) {
+                match w.reasm.poll(now_us(start), wait) {
                     Assembled::Frame(f) => {
                         w.frames += 1;
                         w.bytes += f.data.len() as u64;
@@ -301,7 +317,7 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         }
         // The overview's frames: counted, and the last one's age kept.
         loop {
-            match ov_reasm.poll(now_us(start), 200_000) {
+            match ov_reasm.poll(now_us(start), wait) {
                 Assembled::Frame(f) => {
                     ov_frames += 1;
                     ov_bytes += f.data.len() as u64;
@@ -322,7 +338,7 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         }
         // Everything decodable now.
         loop {
-            match reasm.poll(now_us(start), 200_000) {
+            match reasm.poll(now_us(start), wait) {
                 Assembled::Frame(f) => {
                     if first.is_none() {
                         println!(
@@ -374,6 +390,9 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                             "probe: keyframe {} bytes, capture to received {late:?} ms",
                             f.data.len()
                         );
+                    }
+                    if !f.head.refine() {
+                        shown.push(Instant::now());
                     }
                     if let Some(b) = &mut bench
                         && !f.head.refine()
@@ -499,6 +518,19 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                 Assembled::Pending => break,
             }
         }
+        // What is missing, asked for again (feature::REPAIR), as the client does.
+        if repair {
+            let (rtt, now) = (clock.rtt_us().unwrap_or(50_000), now_us(start));
+            let mut nacks = reasm.nacks(now, rtt);
+            nacks.extend(ov_reasm.nacks(now, rtt));
+            for w in wins.values_mut() {
+                nacks.extend(w.reasm.nacks(now, rtt));
+            }
+            let max = conn.max_datagram_size().unwrap_or(1200);
+            for d in glidecast_proto::repair::nack_datagrams(&nacks, max) {
+                let _ = conn.send_datagram(d.into());
+            }
+        }
         tokio::select! {
             _ = &mut end => break,
             _ = tick.tick() => {
@@ -602,7 +634,7 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                 let m = Msg::Ping { client_us: now_us(start) };
                 net::write_msg(&mut send, &m).await.map_err(|e| e.to_string())?;
             }
-            m = net::read_msg(&mut recv) => match m.map_err(|e| e.to_string())? {
+            m = msgs.recv() => match m.unwrap_or(Ok(None)).map_err(|e| e.to_string())? {
                 Some(Msg::Pong { client_us, server_us }) => {
                     clock.sample(client_us, server_us, now_us(start));
                 }
@@ -623,6 +655,7 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                 Some(Msg::Welcome { width, height, features, .. }) => {
                     size = (width, height);
                     datagrams = features & wire::feature::INPUT_DATAGRAMS != 0;
+                    repair = features & wire::feature::REPAIR != 0;
                     eprintln!("probe: input as {}", if datagrams { "datagrams" } else { "a stream" });
                     if !win_open.is_empty() {
                         println!(
@@ -697,14 +730,24 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                 }
             }
             Some(f) = whole_rx.recv() => {
-                if f.head.stream >= wire::STREAM_WINDOWS {
-                    if let Some(w) = wins.get_mut(&f.head.stream) {
-                        w.reasm.push_frame(f, now_us(start));
+                let st = match &f {
+                    Ok(f) => f.head.stream,
+                    Err(h) => h.stream,
+                };
+                let r = if st >= wire::STREAM_WINDOWS {
+                    match wins.get_mut(&st) {
+                        Some(w) => &mut w.reasm,
+                        None => continue,
                     }
-                } else if f.head.stream == wire::STREAM_OVERVIEW {
-                    ov_reasm.push_frame(f, now_us(start));
+                } else if st == wire::STREAM_OVERVIEW {
+                    &mut ov_reasm
                 } else {
-                    reasm.push_frame(f, now_us(start));
+                    &mut reasm
+                };
+                match f {
+                    Ok(f) => r.push_frame(f, now_us(start)),
+                    Err(h) if h.count == 0 => r.coming(h.frame),
+                    Err(h) => r.not_coming(h.frame),
                 }
             }
             Some(m) = tiles_rx.recv() => {
@@ -866,10 +909,22 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                     if StreamKind::from_u8(kind[0]) != Some(StreamKind::Frame) {
                         return;
                     }
-                    if let Ok(b) = r.read_to_end(64 << 20).await
-                        && let Ok((head, data)) = wire::Fragment::read(&b)
-                    {
-                        let _ = tx.send(wire::Frame { head, data: data.to_vec() });
+                    let mut hb = [0u8; wire::Fragment::LEN];
+                    if r.read_exact(&mut hb).await.is_err() {
+                        return;
+                    }
+                    let Ok((mut head, _)) = wire::Fragment::read(&hb) else { return };
+                    head.count = 0; // coming
+                    let _ = tx.send(Err(head));
+                    match r.read_to_end(64 << 20).await {
+                        Ok(data) => {
+                            head.count = 1;
+                            let _ = tx.send(Ok(wire::Frame { head, data }));
+                        }
+                        Err(_) => {
+                            head.count = 1; // failed
+                            let _ = tx.send(Err(head));
+                        }
                     }
                 });
             }
@@ -882,12 +937,13 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
     let dur = first.map_or(0.0, |f| f.elapsed().as_secs_f64()).max(0.001);
     println!(
         "frames {frames} ({:.1}/s), keyframes {keys}, lost {lost}, {:.2} Mbit/s, rtt {:?} µs, \
-         capture→received µs p50 {:?} p95 {:?} max {:?}",
+         capture→received µs p50 {:?} p95 {:?} p99 {:?} max {:?}",
         frames as f64 / dur,
         bytes as f64 * 8.0 / dur / 1e6,
         clock.rtt_us(),
         pct(0.5),
         pct(0.95),
+        pct(0.99),
         lat.last(),
     );
     for (stream, w) in &wins {
@@ -906,6 +962,21 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
             w.sizes,
         );
     }
+    // Loss: what repair did, and the longest waits between new pictures.
+    let mut gaps: Vec<f64> = shown
+        .windows(2)
+        .map(|w| (w[1] - w[0]).as_secs_f64() * 1000.0)
+        .collect();
+    gaps.sort_by(f64::total_cmp);
+    let gp = |p: f64| gaps.get(((gaps.len() as f64 - 1.0) * p) as usize).copied();
+    println!(
+        "repair: {:?}; between pictures ms p50 {:.1} p99 {:.1} max {:.1}, over 100 ms {}",
+        reasm.repair,
+        gp(0.5).unwrap_or(0.0),
+        gp(0.99).unwrap_or(0.0),
+        gaps.last().copied().unwrap_or(0.0),
+        gaps.iter().filter(|&&g| g > 100.0).count()
+    );
     if ov_frames > 0 {
         println!(
             "overview: frames {ov_frames} ({:.1}/s), keyframes {ov_keys}, {:.2} Mbit/s",
@@ -1109,11 +1180,12 @@ impl KeyBench {
         };
         let keys: Vec<f64> = self.samples.iter().map(|s| s.0).collect();
         println!(
-            "probe keys: key to frame received, {} samples ({} missed): p50 {:.2} ms, p95 {:.2} ms, min {:.2}, max {:.2}; server capture to sent p50 {:.2} ms",
+            "probe keys: key to frame received, {} samples ({} missed): p50 {:.2} ms, p95 {:.2} ms, p99 {:.2} ms, min {:.2}, max {:.2}; server capture to sent p50 {:.2} ms",
             keys.len(),
             self.missed,
             q(&keys, 0.5),
             q(&keys, 0.95),
+            q(&keys, 0.99),
             q(&keys, 0.0),
             q(&keys, 1.0),
             q(&server, 0.5),

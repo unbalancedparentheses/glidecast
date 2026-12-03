@@ -826,3 +826,76 @@ acknowledged one evicted). ffmpeg's `vaapi_encode_h265.c` and `cbs_h265` are the
 1 500–2 500 lines, a few days, with VideoToolbox's handling of a P frame against an older
 picture to verify (it must keep the DPB the RPS names). The same encoder then gives intra
 refresh and temporal layers. Not built: this is the estimate asked for before building it.
+
+## Loss repair: resends and parity, chosen by the round trip (2026-12-02)
+
+Before, a lost video datagram lost its frame: the client dropped everything up to a keyframe
+and asked for one, a whole picture (~230 KB of text at 1920×1080) on a reliable stream over the
+same lossy link. Now (feature bit 1024, docs/protocol.md "Loss repair") the client asks for what
+is missing and the server sends it again from the last second it keeps; parity (one XOR
+datagram per k fragments) rebuilds a lost fragment without the round trip; `auto`, the default,
+adds parity to every frame when the round trip is 20 ms or more and QUIC sees loss, and to
+frames of a single datagram (typing's echo) at any round trip.
+
+`scripts/bench-loss.sh`, on the desktop with nothing of the live session touched: a throwaway
+headless sway (1920×1080 at 60 Hz, foot), and the server and `glidecast-probe` on loopback in a
+network namespace of their own (`unshare -rn`) whose loopback has netem's delay and loss, each
+way (so the round trip is twice the delay, and NACKs, acks and pings are lost too). The probe
+takes frames out of the shared `Reassembler` as the client does, with its NACKs and waits.
+`type`: 150 keys (x and BackSpace by turns), each 100 ms after the last was answered, timed from
+the key to its frame out of the reassembler. `scroll`: foot printing 50 lines a second for 20 s
+(30 frames a second of ~2.5 KB, 1–3 datagrams each). Columns: `off`, the probe doesn't offer
+repair (what clients did before); `nack`, resends only; `fec`, parity on every frame and
+resends; `auto`, the default.
+
+Typing, key to frame, p99 (max), ms. The p50 is the same in every column (13.3–13.7,
+33.2–33.6, 103.4–103.7 ms: the round trip and ~3 ms):
+
+| round trip, loss | off | nack | fec | auto |
+|---|---|---|---|---|
+| 10 ms, 1% | 240 (243) | 35 (43) | 26 (30) | 23 (43) |
+| 10 ms, 5% | 297 (320) | 54 (144) | 28 (30) | 35 (44) |
+| 30 ms, 1% | 317 (317) | 63 (64) | 42 (183) | 42 (43) |
+| 30 ms, 5% | 436 (436) | 65 (183) | 52 (55) | 77 (244) |
+| 100 ms, 1% | 608 (617) | 119 (133) | 108 (110) | 110 (110) |
+| 100 ms, 5% | 609 (613) | 136 (325) | 125 (126) | 126 (126) |
+
+Without repair 4–16 frames of each run were lost and as many keyframes asked for; with it, none.
+(The Mbit/s below are the video received, keyframes included, not the parity: that is one full
+datagram per k fragments, and one per frame of a single datagram; ~0.3 Mbit/s at 30 such frames
+a second.) The `auto` rows at 10 ms are with parity on single-datagram frames (the other columns
+were measured before that was its rule; at 30 and 100 ms `auto` is `fec`).
+A typing frame is one datagram, so a lost one is a lost frame, noticed only when something
+comes after it: the server repeats a burst's last datagram 30 ms after it, so a resend comes a
+round trip after that (63 ms at 30 ms). Parity is there already (padded to a full datagram: QUIC
+put the frame and an unpadded parity in one packet, lost together, and nothing was rebuilt until
+it was padded). Hence parity for single-datagram frames at any round trip.
+
+Scrolling: frames a second (of 30), keyframes, Mbit/s, and the wait between pictures p99 (max), ms:
+
+| round trip, loss | off | nack | fec | auto |
+|---|---|---|---|---|
+| 10 ms, 1% | 27.3, 10, 1.68, 289 (337) | 30.5, 1, 0.63, 72 (75) | 30.8, 1, 0.62, 42 (74) | 30.8, 1, 0.99, 42 (75) |
+| 10 ms, 5% | 3.7, 62, 5.67, 411 (559) | 30.7, 1, 0.61, 73 (98) | 30.6, 1, 0.62, 64 (105) | 30.7, 2 (1 lost), 0.72, 76 (285) |
+| 30 ms, 1% | 3.2, 57, 5.21, 575 (576) | 30.7, 1, 0.62, 42 (94) | 30.8, 1, 0.55, 38 (92) | 30.7, 1, 0.56, 42 (93) |
+| 30 ms, 5% | 2.4, 32, 3.01, 1034 (1162) | 30.8, 1, 0.57, 93 (185) | 30.6, 1, 0.55, 92 (146) | 30.8, 1, 0.55, 87 (128) |
+| 100 ms, 1% | 1.0, 21, 1.96, 1594 (2693) | 30.5, 1, 0.53, 43 (325) | 30.2, 1, 0.55, 100 (164) | 30.6, 1, 0.55, 100 (163) |
+| 100 ms, 5% | 1.0, 9, 0.85, 3682 (4573) | 7.5, 5, 0.58, 3220 (4835) | 7.7, 3, 0.40, 601 (6424) | 8.4, 3, 0.41, 501 (6272) |
+
+Without repair a scrolling terminal on a lossy link was a slideshow of keyframes (1–4 frames a
+second at 5%, or at 1% from 30 ms up), each lost frame costing a 230 KB keyframe that itself
+crossed the lossy link; with it, all 30 frames a second and the first keyframe only, at a
+third of the bitrate. The one case still broken is 100 ms with 5% loss: the server sends its
+30 frames a second (~0.5 Mbit/s) and the probe gets 8; at that loss QUIC's congestion window
+(loss-based: Cubic) carries about that much, so datagrams wait or are dropped at the sender
+whatever repair asks for, and the keyframe after a loss takes seconds. That wants delay-based
+congestion control (ROADMAP, phase 6), not more repair.
+
+Two things the runs found on the way. The probe, the client and the server read their control
+stream inside a `select!`, and reading a message isn't cancel-safe: a message half arrived (its
+bytes come in pieces on a lossy link) was dropped when another branch won, and the stream's
+framing with it ("bad message length", the session gone). Each now reads it in a task of its
+own (`net::reader`). And the client gave up on a frame twice the round trip plus 60 ms after it
+went silent: at 30 ms and 5% loss that left no time for a second try at a resend, so a frame
+in ten that would have been repaired became a keyframe; with repair it now waits for three tries
+(5.5 round trips + 30 ms), still far less than a keyframe costs on such a link.

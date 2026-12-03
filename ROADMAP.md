@@ -135,14 +135,25 @@ adding up.
       screen's keyframes stop growing on a fast link (wallpaper 2.07 → 1.14 MB, text 0.60 →
       0.46 MB); the client may cap the bitrate (the Mac's data saver on a metered network:
       4 Mbit/s). QVBR measured worse (docs/benchmark.md).
-- [ ] Delay-based rate control (GCC-style). Today: pacing towards QUIC's own estimate of
+- [ ] Delay-based rate control (GCC-style); and delay-based congestion control under QUIC
+      too (BBR): at 5% random loss and 100 ms, Cubic's window carries ~0.5 Mbit/s and video
+      waits for it whatever is repaired (docs/benchmark.md, loss repair). Today: pacing towards QUIC's own estimate of
       the path (window / RTT), cut on loss or a growing round trip; the encoder's bitrate
       follows it (60%, from --bitrate up to 100 Mbit/s, changed when the screen is still,
       since a VAAPI encoder restarts with a keyframe to change it); capture held back while
       the link drains.
 - [ ] ECN / L4S: the network marks congestion before queues build (quinn and Apple support it).
-- [ ] Loss recovery by RTT, as WebRTC does: retransmit what's lost (NACK) when the round trip
-      is short, FEC when it's long.
+- [x] Loss repair by RTT, as WebRTC does (feature bit 1024; docs/protocol.md, "Loss
+      repair"): the client asks for missing fragments and frames (NACK datagrams), the server
+      sends them again from the last second it keeps, ahead of everything waiting, and repeats a
+      burst's last datagram 30 ms after it so that a frame lost whole is noticed; while QUIC
+      sees loss, parity (one XOR datagram per 10, 5 or 3 fragments, by the loss) on every frame
+      when the round trip is 20 ms or more, and on single-datagram frames (typing's echo) at
+      any. scripts/bench-loss.sh (netem in a namespace of its own, 10/30/100 ms, 1 and 5%):
+      typing's p99 240–609 ms → 23–126 ms, no keyframe after a loss; a scrolling terminal
+      from 1–27 frames a second of keyframes to 30 (docs/benchmark.md). Not fixed: 100 ms with
+      5% loss still stalls (QUIC's loss-based congestion window, see delay-based control);
+      not tried on a real lossy link yet.
 - [ ] Long-term reference frames: after a loss, the next frame builds on one the client
       acknowledged, instead of a keyframe (Zoom, NVIDIA's reference-frame invalidation).
       Not through ffmpeg's `hevc_vaapi`: it picks every reference itself (the previous

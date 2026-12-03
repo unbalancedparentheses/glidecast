@@ -619,6 +619,10 @@ impl Net {
         if crate::notify::wanted() {
             features |= feature::NOTIFY;
         }
+        // Lost video datagrams asked for again (and parity taken) unless GLIDECAST_REPAIR=0.
+        if std::env::var_os("GLIDECAST_REPAIR").is_none_or(|v| v != "0") {
+            features |= feature::REPAIR;
+        }
         if std::env::var_os("GLIDECAST_INPUT_STREAM").is_some() {
             features &= !feature::INPUT_DATAGRAMS;
         }
@@ -650,6 +654,7 @@ impl Net {
 
         let (mut width, mut height, mut codec, mut datagrams, mut wm) = (0, 0, 0, false, false);
         let mut clipboard = false;
+        let mut repair = false;
         while codec == 0 {
             match net::read_msg(&mut recv).await.map_err(s)? {
                 Some(Msg::Welcome {
@@ -666,6 +671,7 @@ impl Net {
                     (width, height) = (w, h);
                     datagrams = f & features & feature::INPUT_DATAGRAMS != 0;
                     clipboard = f & features & feature::CLIPBOARD != 0;
+                    repair = f & features & feature::REPAIR != 0;
                     *self.lossless.lock().unwrap() = (f & features & feature::LOSSLESS != 0)
                         .then(|| crate::tiles::Lossless::new(w, h));
                     wm = f & features & feature::WINDOW_MANAGER != 0;
@@ -730,11 +736,16 @@ impl Net {
 
         // Per stream: frames put back together, and when a keyframe was last asked for.
         let mut reasm = [Reassembler::default(), Reassembler::default()];
+        // The control stream, read by a task of its own (net::reader: not in the select).
+        let mut msgs = net::reader(recv);
         // Frames sent reliably come on streams of their own, read by tasks of their own.
         let (whole_tx, mut whole_rx) = unbounded_channel::<Reliable>();
         // Keyframe requests: at once on a loss, then again each second while still waiting.
         let mut asked = [Some(Instant::now()); 2]; // the first frame is a keyframe anyway
         let mut expire = tokio::time::interval(Duration::from_millis(50));
+        // Loss repair: what is missing is looked for this often while frames are in flight.
+        let mut nack_tick = tokio::time::interval(Duration::from_millis(5));
+        nack_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut ping = tokio::time::interval(Duration::from_millis(500));
         let mut report = tokio::time::interval(Duration::from_secs(1));
         // Input datagrams: the newest events, and when to send them again (after the last
@@ -764,7 +775,8 @@ impl Net {
         };
         loop {
             // Whatever is decodable now goes to the decoder; a loss asks for a keyframe.
-            let wait = self.clock.lock().unwrap().rtt_us().unwrap_or(50_000) * 2 + 60_000;
+            let rtt = self.clock.lock().unwrap().rtt_us().unwrap_or(50_000);
+            let wait = glidecast_proto::repair::loss_wait_us(rtt, repair);
             for (stream, reasm) in reasm.iter_mut().enumerate() {
                 loop {
                     match reasm.poll(now_us(), wait) {
@@ -810,7 +822,23 @@ impl Net {
                     }
                 }
             }
+            // What is still missing, asked for again (feature::REPAIR), single windows too.
+            if repair {
+                let rtt = self.clock.lock().unwrap().rtt_us().unwrap_or(50_000);
+                let now = now_us();
+                let mut nacks: Vec<_> = reasm.iter_mut().flat_map(|r| r.nacks(now, rtt)).collect();
+                for w in wins.values_mut() {
+                    nacks.extend(w.reasm.nacks(now, rtt));
+                }
+                let max = conn.max_datagram_size().unwrap_or(1200);
+                for d in glidecast_proto::repair::nack_datagrams(&nacks, max) {
+                    let _ = conn.send_datagram(d.into());
+                }
+            }
             tokio::select! {
+                _ = nack_tick.tick(), if repair
+                    && (reasm.iter().any(|r| r.in_flight() > 0)
+                        || wins.values().any(|w| w.reasm.in_flight() > 0)) => {}
                 _ = check.tick() => {
                     #[cfg(target_os = "macos")]
                     if clipboard
@@ -894,7 +922,7 @@ impl Net {
                     let on_tiles = (self.lossless.clone(), self.wake.clone());
                     tokio::spawn(read_uni(r, whole_tx.clone(), on_niri.clone(), on_tiles));
                 }
-                m = net::read_msg(&mut recv) => match m.map_err(s)? {
+                m = msgs.recv() => match m.unwrap_or(Ok(None)).map_err(s)? {
                     Some(Msg::Pong { client_us, server_us }) => {
                         heard = Instant::now();
                         let mut c = self.clock.lock().unwrap();
@@ -1041,6 +1069,15 @@ impl Net {
                     net::write_msg(&mut send, &m).await.map_err(s)?;
                 }
                 _ = report.tick() => {
+                    // Loss repair's counts, both streams, for the overlay.
+                    let mut c = glidecast_proto::repair::Counts::default();
+                    for r in &reasm {
+                        c.asked += r.repair.asked;
+                        c.asked_whole += r.repair.asked_whole;
+                        c.resent += r.repair.resent;
+                        c.rebuilt += r.repair.rebuilt;
+                    }
+                    self.stats.lock().unwrap().repair = c;
                     let st = {
                         let mut st = self.stats.lock().unwrap();
                         st.tick();

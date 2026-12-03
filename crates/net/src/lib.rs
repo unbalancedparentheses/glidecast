@@ -495,6 +495,28 @@ pub async fn read_msg_max(r: &mut quinn::RecvStream, max: usize) -> io::Result<O
     Msg::decode(&body).map(Some).map_err(io::Error::other)
 }
 
+/// The messages of a stream as they come, read by a task of their own. [`read_msg`] is not
+/// cancel-safe: a message half read when a `select!` takes another branch is lost, and the
+/// stream's framing with it ("bad message length"; it happened on a lossy link, where a
+/// message's bytes come in pieces). A loop that selects over a stream takes this instead.
+/// After `Ok(None)` (finished) or an error, nothing more; a closed channel is the same as
+/// finished.
+pub fn reader(
+    mut r: quinn::RecvStream,
+) -> tokio::sync::mpsc::UnboundedReceiver<io::Result<Option<Msg>>> {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let m = read_msg(&mut r).await;
+            let more = matches!(m, Ok(Some(_)));
+            if tx.send(m).is_err() || !more {
+                break;
+            }
+        }
+    });
+    rx
+}
+
 /// Read one message; None when the peer finished the stream cleanly.
 pub async fn read_msg(r: &mut quinn::RecvStream) -> io::Result<Option<Msg>> {
     let mut head = [0; 4];

@@ -100,10 +100,15 @@ fn err<T>(s: &str) -> Result<T, Error> {
 /// Datagram kinds, the first byte of each.
 pub mod datagram {
     pub const VIDEO: u8 = 0;
-    // Reserved: 1 FEC parity (phase 6).
+    /// Server to client: the parity of a group of video fragments (`feature::REPAIR`,
+    /// [`crate::repair`]).
+    pub const FEC: u8 = 1;
     /// Client to server: input events, sequence-numbered, each datagram repeating the last
     /// few ([`InputSender`], [`InputReceiver`]).
     pub const INPUT: u8 = 2;
+    /// Client to server: video fragments to send again (`feature::REPAIR`,
+    /// [`crate::repair::Nack`]).
+    pub const NACK: u8 = 3;
 }
 
 /// Optional abilities, as bits of `Msg::Hello::features` (what the client can do) and
@@ -154,6 +159,10 @@ pub mod feature {
     /// the window on screen first for a click if it must. Without it, only floating windows
     /// take the pointer (the client maps them; niri says where they are).
     pub const WINDOW_POINTER: u16 = 1024;
+    /// Lost video datagrams repaired ([`crate::repair`]): the client asks for what is
+    /// missing ([`super::datagram::NACK`]) and the server sends it again; on a long round
+    /// trip the server adds parity ([`super::datagram::FEC`]).
+    pub const REPAIR: u16 = 2048;
 }
 
 /// The main picture's stream: the client's viewport.
@@ -237,6 +246,12 @@ impl Fragment {
         self.flags & STRIP != 0
     }
 
+    /// With parity (`feature::REPAIR`): a parity datagram follows every this many
+    /// fragments (the flags' high four bits); 0, none.
+    pub fn fec_k(&self) -> u8 {
+        self.flags >> 4
+    }
+
     pub fn write(&self, out: &mut Vec<u8>) {
         out.push(datagram::VIDEO);
         out.push(self.flags);
@@ -315,7 +330,24 @@ struct Partial {
     have: usize,
     /// When its latest fragment came (receiver's clock).
     seen_us: u64,
+    /// Per group of `fec_k` fragments, its parity once here: the XOR of the lengths and of
+    /// the payloads (`feature::REPAIR`).
+    parity: Vec<Option<(u16, Vec<u8>)>>,
+    /// Per fragment: when it was last asked for again, and how often.
+    asked: Vec<(u64, u8)>,
+    /// The highest fragment index known to have been sent (one came, or a parity's group).
+    top: Option<u16>,
 }
+
+/// Loss repair's timing (`feature::REPAIR`). A frame silent this long with fragments still
+/// missing is asked for (its tail was lost; the server repeats a burst's last datagram
+/// 10 ms after it, so this is for when that is lost too).
+const TAIL_US: u64 = 20_000;
+/// Asked again when nothing came this long after a round trip; at most this often.
+pub const RETRY_SLACK_US: u64 = 10_000;
+pub const MAX_TRIES: u8 = 3;
+/// Frames of which nothing came are looked for this far back at most.
+const MAX_GAP: u32 = 64;
 
 /// Puts frames back together, for one stream, and hands them out in decodable order: each
 /// frame after the one before it, or a keyframe after a loss.
@@ -338,39 +370,83 @@ pub struct Reassembler {
     gap_since: Option<u64>,
     /// Frames on their way over reliable streams: they arrive, however long it takes.
     coming: Vec<u32>,
+    /// The stream, and the newest frame any datagram has come of (loss repair).
+    stream: u16,
+    top_frame: Option<u32>,
+    /// Frames of which nothing came, asked for whole: when last, and how often.
+    whole: Vec<(u32, u64, u8)>,
+    /// What loss repair did (`feature::REPAIR`).
+    pub repair: crate::repair::Counts,
 }
 
 impl Reassembler {
-    /// One datagram, arriving at `now_us`.
+    /// One datagram, arriving at `now_us`: a fragment, or a group's parity.
     pub fn push(&mut self, d: &[u8], now_us: u64) -> Result<(), Error> {
-        let (head, payload) = Fragment::read(d)?;
+        let (head, payload, parity) = if d.first() == Some(&datagram::FEC) {
+            let (h, len, p) = crate::repair::read_parity(d)?;
+            (h, p, Some(len))
+        } else {
+            let (h, p) = Fragment::read(d)?;
+            (h, p, None)
+        };
         if self.last.is_some_and(|l| !newer(head.frame, l)) {
             return Ok(()); // a straggler from a frame already done or given up on
         }
         if self.ready.iter().any(|r| r.0.head.frame == head.frame) {
             return Ok(()); // already complete (it also came reliably)
         }
+        self.stream = head.stream;
+        if self.top_frame.is_none_or(|t| newer(head.frame, t)) {
+            self.top_frame = Some(head.frame);
+        }
         let i = match self.partial.iter().position(|p| p.head.frame == head.frame) {
             Some(i) => i,
             None => {
+                let n = head.count as usize;
+                let k = head.fec_k() as usize;
                 self.partial.push(Partial {
                     head,
-                    parts: vec![None; head.count as usize],
+                    parts: vec![None; n],
                     have: 0,
                     seen_us: now_us,
+                    parity: vec![None; if k > 0 { n.div_ceil(k) } else { 0 }],
+                    asked: vec![(0, 0); n],
+                    top: None,
                 });
                 self.partial.len() - 1
             }
         };
         let p = &mut self.partial[i];
         p.seen_us = now_us;
-        if p.head.count != head.count {
+        if p.head.count != head.count || p.head.fec_k() != head.fec_k() {
             return err("fragment count changed within a frame");
         }
-        let slot = &mut p.parts[head.index as usize];
-        if slot.is_none() {
-            *slot = Some(payload.to_vec());
-            p.have += 1;
+        let at = head.index as usize;
+        let group = match parity {
+            Some(len) => {
+                let k = head.fec_k() as usize;
+                p.parity[at / k].get_or_insert_with(|| (len, payload.to_vec()));
+                let end = (at + k).min(p.parts.len()) - 1;
+                p.top = p.top.max(Some(end as u16));
+                Some(at / k)
+            }
+            None => {
+                let slot = &mut p.parts[at];
+                if slot.is_none() {
+                    *slot = Some(payload.to_vec());
+                    p.have += 1;
+                    if p.asked[at].1 > 0 || self.whole.iter().any(|w| w.0 == head.frame) {
+                        self.repair.resent += 1;
+                    }
+                }
+                p.top = p.top.max(Some(head.index));
+                (head.fec_k() > 0).then(|| at / head.fec_k() as usize)
+            }
+        };
+        if let Some(g) = group
+            && rebuild(p, g)
+        {
+            self.repair.rebuilt += 1;
         }
         if p.have == p.parts.len() {
             let p = self.partial.swap_remove(i);
@@ -381,6 +457,93 @@ impl Reassembler {
             self.complete(Frame { head: p.head, data }, now_us);
         }
         Ok(())
+    }
+
+    /// What to ask the server for again now (`feature::REPAIR`; the caller sends it,
+    /// [`crate::repair::nack_datagrams`]): fragments missing behind ones that came (with
+    /// parity, only once their group's parity can't rebuild them), a frame's tail once the
+    /// frame has been silent for [`TAIL_US`] or a later one came, and frames of which nothing
+    /// came. Each is asked again if it hasn't come a round trip later, a few times at most.
+    /// Nothing while waiting for a keyframe: what came before it is of no use.
+    pub fn nacks(&mut self, now_us: u64, rtt_us: u64) -> Vec<crate::repair::Nack> {
+        use crate::repair::Nack;
+        let Some(last) = self.last.filter(|_| !self.broken) else {
+            return vec![];
+        };
+        let retry = rtt_us + rtt_us / 2 + RETRY_SLACK_US;
+        let due = |(at, tries): (u64, u8)| {
+            tries == 0 || (tries < MAX_TRIES && now_us.saturating_sub(at) >= retry)
+        };
+        let top_frame = self.top_frame;
+        let mut out = vec![];
+        for p in &mut self.partial {
+            if !newer(p.head.frame, last) {
+                continue;
+            }
+            let n = p.parts.len();
+            let k = p.head.fec_k() as usize;
+            let over = top_frame.is_some_and(|t| newer(t, p.head.frame))
+                || now_us.saturating_sub(p.seen_us) > TAIL_US;
+            // Every fragment below this should have come (or been rebuilt) by now.
+            let upto = match p.top.map(usize::from) {
+                _ if over => n,
+                None => 0,
+                Some(t) if k == 0 => t,
+                Some(t) if p.parity[t / k].is_some() => ((t / k + 1) * k).min(n),
+                Some(t) => t / k * k,
+            };
+            let mut indices = vec![];
+            for i in 0..upto {
+                if p.parts[i].is_some() || !due(p.asked[i]) {
+                    continue;
+                }
+                if p.asked[i].1 == 0 {
+                    self.repair.asked += 1;
+                }
+                p.asked[i] = (now_us, p.asked[i].1 + 1);
+                indices.push(i as u16);
+            }
+            if !indices.is_empty() {
+                out.push(Nack {
+                    stream: p.head.stream,
+                    frame: p.head.frame,
+                    indices,
+                });
+            }
+        }
+        // Frames between the last handed out and the newest heard of, of which nothing came.
+        self.whole.retain(|w| newer(w.0, last));
+        if let Some(top) = top_frame {
+            let mut f = last.wrapping_add(1);
+            for _ in 0..MAX_GAP {
+                if !newer(top, f) {
+                    break;
+                }
+                let known = self.partial.iter().any(|p| p.head.frame == f)
+                    || self.ready.iter().any(|r| r.0.head.frame == f)
+                    || self.coming.contains(&f);
+                if !known {
+                    let w = match self.whole.iter().position(|w| w.0 == f) {
+                        Some(i) => &mut self.whole[i],
+                        None => {
+                            self.repair.asked_whole += 1;
+                            self.whole.push((f, 0, 0));
+                            self.whole.last_mut().unwrap()
+                        }
+                    };
+                    if due((w.1, w.2)) {
+                        *w = (f, now_us, w.2 + 1);
+                        out.push(Nack {
+                            stream: self.stream,
+                            frame: f,
+                            indices: vec![],
+                        });
+                    }
+                }
+                f = f.wrapping_add(1);
+            }
+        }
+        out
     }
 
     /// A frame has started to arrive on a reliable stream: it is not lost while it comes.
@@ -398,6 +561,7 @@ impl Reassembler {
     /// A whole frame, from a reliable stream.
     pub fn push_frame(&mut self, f: Frame, now_us: u64) {
         self.coming.retain(|&c| c != f.head.frame);
+        self.stream = f.head.stream;
         if self.last.is_some_and(|l| !newer(f.head.frame, l))
             || self.ready.iter().any(|r| r.0.head.frame == f.head.frame)
         {
@@ -497,6 +661,32 @@ impl Reassembler {
     pub fn in_flight(&self) -> usize {
         self.partial.len() + self.ready.len()
     }
+}
+
+/// With its group's parity here and one fragment of the group missing: that fragment, rebuilt
+/// (the parity XOR the others). Whether it did.
+fn rebuild(p: &mut Partial, g: usize) -> bool {
+    let k = p.head.fec_k() as usize;
+    let Some(Some((len, parity))) = p.parity.get(g) else {
+        return false;
+    };
+    let (s, e) = (g * k, ((g + 1) * k).min(p.parts.len()));
+    let mut missing = (s..e).filter(|&i| p.parts[i].is_none());
+    let (Some(m), None) = (missing.next(), missing.next()) else {
+        return false;
+    };
+    let (mut acc, mut len) = (parity.clone(), *len);
+    for part in p.parts[s..e].iter().flatten() {
+        crate::repair::xor_into(&mut acc, part);
+        len ^= part.len() as u16;
+    }
+    if usize::from(len) > acc.len() {
+        return false; // not a parity of these fragments
+    }
+    acc.truncate(len.into());
+    p.parts[m] = Some(acc);
+    p.have += 1;
+    true
 }
 
 /// `a` comes after `b`, with wraparound.
@@ -1818,6 +2008,77 @@ mod tests {
         let (head, data) = frame(1, false, 10);
         r.push_frame(Frame { head, data }, 10_000_000);
         assert_eq!(ids(&drain(&mut r, 10_000_000)), [Some(1), Some(2)]);
+    }
+
+    fn nacked(n: &[crate::repair::Nack]) -> Vec<(u32, Vec<u16>)> {
+        n.iter().map(|n| (n.frame, n.indices.clone())).collect()
+    }
+
+    #[test]
+    fn a_gap_is_asked_for_and_filled() {
+        let mut r = Reassembler::default();
+        assert_eq!(ids(&feed(&mut r, &parts(0, true), 0)), [Some(0)]);
+        let one = parts(1, false); // 4 fragments
+        assert_eq!(one.len(), 4);
+        // 1 lost: nothing to ask while 0 is the newest; asked once 2 shows it missing.
+        feed(&mut r, &one[..1], 0);
+        assert!(r.nacks(1000, 30_000).is_empty());
+        feed(&mut r, &one[2..3], 1000);
+        assert_eq!(nacked(&r.nacks(1000, 30_000)), [(1, vec![1])]);
+        // Not again before a round trip; the tail (3) once silent for TAIL_US.
+        assert!(r.nacks(5000, 30_000).is_empty());
+        assert_eq!(nacked(&r.nacks(30_000, 30_000)), [(1, vec![3])]);
+        assert_eq!(nacked(&r.nacks(60_000, 30_000)), [(1, vec![1])]);
+        // Frame 3 arrives, 2 never did: 2 is asked for whole.
+        feed(&mut r, &parts(3, false), 61_000);
+        assert_eq!(nacked(&r.nacks(61_000, 30_000)), [(2, vec![])]);
+        // The resends come: everything decodes, nothing lost.
+        let got = feed(&mut r, &[one[1].clone(), one[3].clone()], 62_000);
+        assert_eq!(ids(&got), [Some(1)]);
+        assert_eq!(
+            ids(&feed(&mut r, &parts(2, false), 63_000)),
+            [Some(2), Some(3)]
+        );
+        assert_eq!(r.repair.asked, 2);
+        assert_eq!(r.repair.asked_whole, 1);
+        assert_eq!(r.repair.resent, 2 + 4);
+        assert!(r.nacks(200_000, 30_000).is_empty());
+    }
+
+    #[test]
+    fn parity_rebuilds_one_lost_fragment_per_group() {
+        let mut r = Reassembler::default();
+        assert_eq!(ids(&feed(&mut r, &parts(0, true), 0)), [Some(0)]);
+        let (head, data) = frame(1, false, 9000);
+        let ds = crate::repair::fragments(head, &data, 1000, 4);
+        // 10 fragments and 3 parities: lose one fragment of each group.
+        assert_eq!(ds.len(), 13);
+        let kept: Vec<Vec<u8>> = ds
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| ![1, 7, 11].contains(i))
+            .map(|(_, d)| d.clone())
+            .collect();
+        match &feed(&mut r, &kept, 10)[..] {
+            [Assembled::Frame(f)] => assert_eq!(f.data, data),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(r.repair.rebuilt, 3);
+        // Two lost in a group: asked for once the group's parity can't rebuild them.
+        let (head, data) = frame(2, false, 9000);
+        let ds = crate::repair::fragments(head, &data, 1000, 4);
+        let kept: Vec<Vec<u8>> = ds
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| ![0, 2].contains(i))
+            .map(|(_, d)| d.clone())
+            .collect();
+        feed(&mut r, &kept[..2], 20); // 1 and 3: the group isn't over
+        assert!(r.nacks(20, 30_000).is_empty());
+        feed(&mut r, &kept[2..3], 21); // its parity
+        assert_eq!(nacked(&r.nacks(21, 30_000)), [(2, vec![0, 2])]);
+        feed(&mut r, &kept[3..], 22);
+        assert_eq!(ids(&feed(&mut r, &[ds[0].clone()], 30)), [Some(2)]);
     }
 
     #[test]

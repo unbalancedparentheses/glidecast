@@ -34,6 +34,8 @@ pub struct Stats {
     pub rtt_us: Option<u64>,
     pub server: Option<ServerStats>,
     pub hardware: bool,
+    /// Loss repair since connecting (feature::REPAIR), both streams.
+    pub repair: glidecast_proto::repair::Counts,
 }
 
 #[derive(Clone, Default)]
@@ -62,6 +64,7 @@ impl Stats {
             rtt_us: None,
             server: None,
             hardware: false,
+            repair: Default::default(),
         })
     }
 
@@ -163,6 +166,13 @@ impl Stats {
         }
         if l.lost > 0 || l.skipped > 0 {
             out.push(format!("lost {}  not shown {}", l.lost, l.skipped));
+        }
+        let r = &self.repair;
+        if r.asked + r.asked_whole + r.rebuilt > 0 {
+            out.push(format!(
+                "repaired  {} resent of {} asked (+{} frames)  {} rebuilt",
+                r.resent, r.asked, r.asked_whole, r.rebuilt
+            ));
         }
         out
     }

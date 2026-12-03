@@ -347,6 +347,10 @@ pub(crate) struct Shared {
     /// Where the single windows are on screen, from their casts' cursor metadata (place.rs):
     /// window threads write, the input thread reads.
     pub(crate) places: Arc<crate::place::Places>,
+    /// Loss repair (feature::REPAIR), if agreed, and the pacer that does it (the datagram
+    /// task hands it the client's nacks).
+    repair: std::sync::OnceLock<crate::pace::Repair>,
+    pacer: std::sync::OnceLock<Arc<Pacer>>,
 }
 
 impl Shared {
@@ -485,6 +489,12 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
     let scroll = lossless
         && features & wire::feature::SCROLL != 0
         && std::env::var_os("GLIDECAST_SCROLL").is_none_or(|v| v != "0");
+    // Lost video datagrams repaired, if the client can (GLIDECAST_REPAIR=off here: never).
+    let repair = Some(crate::pace::Repair::from_env())
+        .filter(|r| features & wire::feature::REPAIR != 0 && *r != crate::pace::Repair::Off);
+    if let Some(r) = repair {
+        let _ = shared.repair.set(r);
+    }
     // The capture side starts here: the output's size answers the Hello.
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     // The video thread's announcements (a new viewport's StreamStart) for the control stream.
@@ -566,6 +576,11 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         }
         | if window_pointer {
             wire::feature::WINDOW_POINTER
+        } else {
+            0
+        }
+        | if repair.is_some() {
+            wire::feature::REPAIR
         } else {
             0
         }
@@ -734,6 +749,17 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         let datagrams = tokio::spawn(async move {
             let mut events = wire::InputReceiver::default();
             while let Ok(d) = conn.read_datagram().await {
+                if d.first() == Some(&wire::datagram::NACK) {
+                    match glidecast_proto::repair::read_nacks(&d) {
+                        Ok(n) => {
+                            if let Some(p) = shared_dg.pacer.get() {
+                                p.resend(&n);
+                            }
+                        }
+                        Err(e) => eprintln!("glidecast-server: bad nack datagram: {e}"),
+                    }
+                    continue;
+                }
                 if d.first() != Some(&wire::datagram::INPUT) {
                     continue;
                 }
@@ -793,12 +819,14 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
     // Window streams, by stream id (feature::WINDOWS).
     let mut windows = crate::windows::Windows::new(shared.clone(), config.settings, starts_win);
 
-    // Control: pings, keyframe requests, config, stats both ways.
+    // Control: pings, keyframe requests, config, stats both ways (read by a task of its own:
+    // reading in the select below would lose a message half read when another branch won).
+    let mut msgs = net::reader(recv);
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     shared.heard_us.store(now_us(), Ordering::Relaxed);
     let result = loop {
         tokio::select! {
-            m = net::read_msg(&mut recv) => { if let Ok(Some(_)) = &m {
+            m = msgs.recv() => { let m = m.unwrap_or(Ok(None)); if let Ok(Some(_)) = &m {
                 shared.heard_us.store(now_us(), Ordering::Relaxed);
             } match m {
                 Ok(Some(Msg::Ping { client_us })) => {
@@ -1046,6 +1074,10 @@ fn video(
 
     let stop = || shared.stop.load(Ordering::Relaxed);
     let pacer = Pacer::new(conn.clone(), config.rate, config.max_rate);
+    if let Some(&how) = shared.repair.get() {
+        pacer.repair(how);
+    }
+    let _ = shared.pacer.set(pacer.clone());
     let interval = Duration::from_secs(1) / config.settings.max_fps;
     // A refinement waits this long for the screen to stay still.
     let still = Duration::from_millis(120);
@@ -1505,6 +1537,12 @@ fn video(
         }
     }
     pacer.stop();
+    if shared.repair.get().is_some() {
+        eprintln!(
+            "glidecast-server: repair: {:?}",
+            pacer.repaired.lock().unwrap()
+        );
+    }
     if healthy {
         keep_warm(cap, enc);
     }
@@ -1552,7 +1590,7 @@ impl Out {
                 unacked.fetch_sub(n, Ordering::Relaxed);
             });
         } else {
-            self.pacer.send(wire::fragments(*head, &p.data, max));
+            self.pacer.send(self.pacer.fragments(*head, &p.data, max));
         }
     }
 }
