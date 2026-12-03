@@ -6,6 +6,10 @@
 //! the movements sent before P minus a refresh interval: that total goes with the frame
 //! ([`crate::wire::StripTag`]), and the client draws its picture shifted by what it has sent
 //! since, following the finger at once instead of a round trip later.
+//!
+//! That timing is only a guess (off by a steady 30-100 px in a nested niri, whose frame times
+//! aren't vblanks): the server measures each picture's actual shift where it can
+//! (crates/server/src/shift.rs) and tags frames with that; this is the fallback.
 
 use std::collections::VecDeque;
 
@@ -48,6 +52,25 @@ impl Log {
         if !self.moves.is_empty() {
             self.ended = Some(t_us);
         }
+    }
+
+    /// The drag going on (or let go less than [`TAIL_US`] ago): its gesture.
+    pub fn gesture(&self) -> Option<u8> {
+        self.moves.front().map(|m| m.1)
+    }
+
+    /// The totals sent so far, least and most (0 included: where the drag began).
+    pub fn range(&self) -> (f32, f32) {
+        self.moves
+            .iter()
+            .fold((0.0f32, 0.0f32), |(lo, hi), m| (lo.min(m.2), hi.max(m.2)))
+    }
+
+    /// A picture presented at `presented_us` was drawn after the drag was let go: it shows
+    /// all of the drag (and niri's own settling after it).
+    pub fn after_end(&self, presented_us: u64, frame_us: u64) -> bool {
+        self.ended
+            .is_some_and(|e| presented_us.saturating_sub(frame_us) >= e)
     }
 
     /// The newest movement sent: when, and the total then.
@@ -117,5 +140,20 @@ mod tests {
                 total: 0.0
             })
         );
+    }
+
+    #[test]
+    fn range_and_end() {
+        let mut l = Log::default();
+        assert_eq!(l.gesture(), None);
+        l.begin(0, 3);
+        l.moved(1000, 120.0);
+        l.moved(2000, -40.0);
+        assert_eq!(l.gesture(), Some(3));
+        assert_eq!(l.range(), (-40.0, 120.0));
+        assert!(!l.after_end(10_000, 7000));
+        l.end(5000);
+        assert!(!l.after_end(10_000, 7000));
+        assert!(l.after_end(12_000, 7000));
     }
 }

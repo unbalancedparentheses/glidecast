@@ -141,19 +141,22 @@ adding up.
       30 ms and 5% 75 → 41 ms; a clean 5 ms path's typing p50 8.2 → 8.3 ms (noise). A higher
       bitrate now restarts the encoder only at twice the current one (each restart is a
       keyframe; BBR's window climbs in steps). Not tried on a real lossy link (docs/benchmark.md).
-- [ ] Delay-based rate control (GCC-style) for the video itself. Today: pacing towards QUIC's
-      estimate of the path (window / RTT), cut on loss or a growing round trip; the encoder's
-      bitrate follows it when the screen is still (a VAAPI encoder restarts with a keyframe to
-      change it); capture held back while the link drains. On a 5 Mbit/s link with a 400 ms
-      netem queue the pacer carries ~2.7 Mbit/s: it under-uses a bloated link.
-- [ ] The bitrate following the link during motion. Measured (docs/benchmark.md, 2026-12-03):
-      Mesa's VBR hardly limits content that changes everywhere (3 Mbit/s asked, ~43 given, its
-      QP floor), and a QP offset per frame (a whole-picture region of interest) does work
-      offline: +12 QP halves the bits, no keyframe. A trim moving that offset by the encoder's
-      output and capture's waits (crates/server/src/trim.rs) made the 5 Mbit/s flood worse
-      (p95 0.3 → 1.1 s, the same 12 frames a second), for reasons not found yet: the bits it
-      measured didn't fall with the offset. Off unless GLIDECAST_TRIM=1. Next: log each frame's
-      size against its offset on the server to see whether the offset takes effect there.
+- [ ] Delay-based rate control (GCC-style) for the video itself. Today: pacing (crates/server/
+      src/pace.rs) that cuts to what the path carried when the round trip shows a queue (25 ms
+      and half the path's own over it), cuts for a loss only with such a queue, and grows only
+      while its rate is used; the encoder's bitrate follows it when the screen is still (a
+      VAAPI encoder restarts with a keyframe to change it); capture held back while the link
+      drains. A 5 Mbit/s link (netem) and a flood of text: capture to received p50 ~100 → 70 ms,
+      p95 250–880 → 157–171 ms, the same ~12.3 frames a second (docs/benchmark.md). The old
+      pacer's ~2.7 of 5 Mbit/s came from loss reports that weren't congestion (GSO batches
+      arriving 20 ms apart read as a frame's tail lost). Not tried on a real weak link.
+- [ ] The bitrate following the link during motion. Measured live (docs/benchmark.md,
+      2026-12-03, later): on content that changes everywhere VBR is already at QP 51 (2 or
+      10 Mbit/s asked make what CQP 51 makes), so a per-frame QP offset can't cut anything and
+      the trim that drove one is removed. What cuts the bits there is fewer frames or fewer
+      pixels (the ladder). Open: VBR's budget per frame assumes the configured 60 fps, so at the
+      ladder's 15 a frame gets less than the link allows; telling it the real frame rate means
+      a new encoder.
 - [ ] ECN / L4S: the network marks congestion before queues build (quinn and Apple support it).
 - [x] Loss repair by RTT, as WebRTC does (feature bit 2048; docs/protocol.md, "Loss
       repair"): the client asks for missing fragments and frames (NACK datagrams), the server
@@ -221,12 +224,14 @@ arrives; away from home, this is what makes it feel local.
       picture shifted by the rest, so it follows the fingers at once and niri's frames take
       over (docs/protocol.md, Strip drags). Nested niri, 600 points in 400 ms: the picture
       moves here 8 ms after the swipe starts at any round trip, niri's own picture 75 / 101 /
-      159 ms at +0 / 30 / 100 ms. niri moves exactly by what is sent (scripts/test-strip.sh);
-      whether each frame's tag is exact depends on the compositor's presentation times, off by
-      30–100 px in the nested niri (not vblank times there), not measured on a real output.
-      Not yet: what the drag reveals is black until niri's picture comes (the picture cache
-      has nothing of the columns off screen), and the live desktop (Mod comes from the uinput
-      keyboard; never tried there).
+      159 ms at +0 / 30 / 100 ms. niri moves exactly by what is sent (scripts/test-strip.sh).
+      Each frame's tag is measured on the picture (crates/server/src/shift.rs: rows of the
+      frame matched against the frame before's, shifted; the timing's guess only where no
+      clear shift is found): `MOVE=1 scripts/test-strip.sh`, every tagged frame of three
+      drags checked against a screenshot, 100% exact while dragging at 1000 and 3000 px/s
+      (the timing's guess: 16 and 48 px off). Not yet: what the drag reveals is black until
+      niri's picture comes (the picture cache has nothing of the columns off screen), and the
+      live desktop (Mod comes from the uinput keyboard; never tried there).
 - [ ] niri's other actions (focus a column, switch workspace, move a window): played locally
       from the cache and niri's geometry, the real frames replacing them. niri 26.04's IPC
       gives no tile positions for tiled windows (newer niri does, for those in view).
@@ -245,11 +250,14 @@ arrives; away from home, this is what makes it feel local.
 - [x] More quality in the focused window (the user's choice: not the pointer's area): a region
       of interest GLIDECAST_FOCUS_QP (6) QP better than the rest. Mesa honours regions under
       VBR (offline, 2 Mbit/s: 37.2 → 42.9 dB inside, the rest 37.6 → 38.2). Where the window
-      is: niri's focus ring on the captured picture, found with the tile's size from IPC
-      (crates/server/src/focus.rs): tiled windows exact to the pixel 24 times of 24 in
-      scripts/test-focus.sh (nested niri); a floating one not (IPC and the picture disagreed);
-      no ring found, no region. Not measured on the live desktop: the quality gained there, the
-      lookups' cost; a focus ring that isn't bright and bluish isn't found.
+      is: niri's focus ring on the captured picture, found with the tile's size from IPC and
+      the ring's colours from niri's own config (active-color or active-gradient, read again
+      when it changes; crates/server/src/focus.rs). scripts/test-focus.sh with the user's ring
+      (a gradient from the accent blue into violet, rounded corners, shadow, translucent
+      blurred terminals): 27 of 27 exact, floating windows included (IPC's floating place was
+      right: the nested niri's picture is upside down in its buffers); an orange ring 9 of 9
+      (the old bluish rule: 4 of 9 and 0 of 9). Not measured on the live desktop: the quality
+      gained there, the lookups' cost.
 - [ ] Warm a workspace's stream on hover.
 
 ## Phase 9: beyond niri, beyond GPUs

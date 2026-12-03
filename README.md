@@ -166,8 +166,10 @@ fingers at once. Lost datagrams are asked for again, or rebuilt from parity when
 trip is long, instead of costing a keyframe; on a link too weak for the picture the overview
 goes first, then the frame rate, then the resolution; motion nobody is driving (a spinner, a
 clock) runs at 30 fps; random loss doesn't stall the video (BBR under QUIC), and the focused
-window gets more of the bits. Next, in order: the bitrate following a weak link during motion,
-and adapters for sway and Hyprland. See [ROADMAP.md](ROADMAP.md).
+window gets more of the bits (found by niri's own focus ring, colours from its config). A
+strip drag's frames say exactly how far niri's picture has moved, measured on the picture.
+Next, in order: more frames on a weak link (the ladder stepping back up), and adapters for
+sway and Hyprland. See [ROADMAP.md](ROADMAP.md).
 
 ## Numbers
 

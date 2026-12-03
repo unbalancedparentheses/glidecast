@@ -2,12 +2,13 @@
 //! keyframe of the whole desktop is hundreds of kilobytes; blasted at once into a link of a
 //! few tens of Mbit/s (a home upload, a phone), most of it is dropped at the first queue.
 //!
-//! The rate adapts: down by 30% when the client reports a loss while we had a backlog
-//! (congestion we caused; a loss with nothing queued is the network's noise and changes
-//! nothing), down 15% when the round trip stays over twice the path's own while we push (a
-//! queue building somewhere), and otherwise towards what QUIC's congestion control finds the
-//! path carries (window / round trip, which keyframes on reliable streams measure), by a
-//! quarter at most each second, between the floor and `max`.
+//! The rate adapts (once a second, [`Pacer::adapt`]): when the round trip shows a queue (25 ms
+//! and half the path's own over it), down to 90% of what the path carried that second (what
+//! QUIC sent, less what went into the growing queue) and by 15% at least; with no queue, up
+//! by a quarter, but only while the rate is used (backlogged, or over half of it sent: a rate
+//! nobody uses would let the next burst fill a queue we can't see). A loss the client reports
+//! while we push cuts 30%, but only with a queue behind it: a loss without one is the path's
+//! noise or a burst that came late, and cutting for it kept a 5 Mbit/s link at ~2.4.
 //! The encoder's bitrate follows it ([`Pacer::target`]), so the picture gets the link's
 //! capacity, not a fixed 10 Mbit/s. A stopgap for real delay-based control (ROADMAP phase 6).
 //!
@@ -31,8 +32,15 @@ use glidecast_net::quinn;
 use glidecast_proto::repair::{self, Nack};
 use glidecast_proto::wire::{Fragment, datagram};
 
-/// What may go out at once, unpaced: a small frame never waits.
+/// What may go out at once, unpaced: a small frame never waits. At most 10 ms of the rate
+/// (a burst queues at the path's bottleneck: 32 kB is 51 ms of a 5 Mbit/s link, and the
+/// round trip it shows read as a queue we keep), and at least two datagrams.
 const BURST: f64 = 32_000.0;
+const BURST_MIN: f64 = 2_400.0;
+
+fn burst(rate_bytes: f64) -> f64 {
+    (rate_bytes * 0.010).clamp(BURST_MIN, BURST)
+}
 
 /// Datagrams sent are kept this long, to send again (and at most [`KEEP_BYTES`]).
 const KEEP: Duration = Duration::from_secs(1);
@@ -93,6 +101,14 @@ impl Repair {
     }
 }
 
+/// Whether a round trip of `rtt` over the path's own `min` shows a queue we keep: 25 ms and
+/// half of `min` more. (Less is no queue of ours: a burst of datagrams sent together, GSO's
+/// ~12 kB, reaches the receiver in one piece after a slow link's 20 ms, and its round trip
+/// says so.)
+fn queue_in(rtt: Duration, min: Duration) -> bool {
+    rtt.saturating_sub(min) > Duration::from_millis(25).max(min / 2)
+}
+
 /// One frame's datagrams, kept to send again.
 struct Sent {
     at: Instant,
@@ -119,13 +135,13 @@ pub struct RepairStats {
 }
 
 pub struct Pacer {
+    conn: quinn::Connection,
     queue: Mutex<VecDeque<Vec<u8>>>,
     wake: Condvar,
     queued: AtomicUsize,
     rate: AtomicU64,
     min: u64,
     max: u64,
-    start: u64,
     stop: AtomicBool,
     /// Rate control's bookkeeping: the last cut, and bytes sent this second.
     control: Mutex<Control>,
@@ -136,6 +152,8 @@ pub struct Pacer {
     fec: AtomicU8,
     fec_short: AtomicU8,
     pub repaired: Mutex<RepairStats>,
+    /// GLIDECAST_FRAME_LOG: what the pacer does, once a second.
+    log: bool,
 }
 
 struct Control {
@@ -145,25 +163,27 @@ struct Control {
     since: Instant,
     sent: u64,
     busy: bool,
-    /// The last second's round trip was well over the path's own.
-    queueing: bool,
     /// QUIC's packets sent and lost at the last look, and the share lost (smoothed).
     sent_packets: u64,
     lost_packets: u64,
     loss: f64,
+    /// All of QUIC's UDP bytes sent at the last look, and the queue (round trip over the
+    /// path's own) then.
+    udp_bytes: u64,
+    queue: Duration,
 }
 
 impl Pacer {
     /// Start at `start` bit/s, never above `max`.
     pub fn new(conn: quinn::Connection, start: u64, max: u64) -> Arc<Pacer> {
         let p = Arc::new(Pacer {
+            conn: conn.clone(),
             queue: Mutex::default(),
             wake: Condvar::new(),
             queued: AtomicUsize::new(0),
             rate: AtomicU64::new(start.min(max)),
             min: 1_000_000,
             max,
-            start: start.min(max),
             stop: AtomicBool::new(false),
             control: Mutex::new(Control {
                 last_cut: Instant::now(),
@@ -171,16 +191,18 @@ impl Pacer {
                 since: Instant::now(),
                 sent: 0,
                 busy: false,
-                queueing: false,
                 sent_packets: 0,
                 lost_packets: 0,
                 loss: 0.0,
+                udp_bytes: 0,
+                queue: Duration::ZERO,
             }),
             repair: Mutex::new(None),
             history: Mutex::default(),
             fec: AtomicU8::new(0),
             fec_short: AtomicU8::new(0),
             repaired: Mutex::default(),
+            log: std::env::var_os("GLIDECAST_FRAME_LOG").is_some(),
         });
         let q = p.clone();
         thread::Builder::new()
@@ -222,6 +244,25 @@ impl Pacer {
                     missing += 1;
                     continue;
                 };
+                if self.log {
+                    let queued = self
+                        .queue
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|d| {
+                            d.len() >= 8
+                                && u32::from_le_bytes(d[4..8].try_into().unwrap()) == n.frame
+                        })
+                        .count();
+                    eprintln!(
+                        "glidecast-server: nack: frame {} asks {:?} of {}, sent {:.1} ms ago, {queued} of it still queued",
+                        n.frame,
+                        n.indices,
+                        s.data.len(),
+                        s.at.elapsed().as_secs_f64() * 1000.0
+                    );
+                }
                 if n.indices.is_empty() {
                     out.extend(s.data.iter().cloned());
                 } else {
@@ -315,13 +356,20 @@ impl Pacer {
         (self.rate() as f64 * 0.6) as u64
     }
 
-    /// The client lost something: slow down (once per 300 ms at most), if we were pushing.
+    /// The client lost something: slow down (once per 300 ms at most), if we were pushing
+    /// and the round trip shows a queue. A loss with no queue behind it is the path's noise
+    /// (random loss, or a burst that came late: a resend repairs it), not a link we fill:
+    /// cutting for it kept a 5 Mbit/s link at ~2.4 (docs/benchmark.md, 2026-12-03).
     pub fn loss(&self) {
+        let path = self.conn.stats().path;
         let mut c = self.control.lock().unwrap();
         let pushing = c
             .last_busy
             .is_some_and(|t| t.elapsed() < Duration::from_secs(1));
-        if !pushing || c.last_cut.elapsed() < Duration::from_millis(300) {
+        if !pushing
+            || c.last_cut.elapsed() < Duration::from_millis(300)
+            || !queue_in(path.rtt, path.min_rtt)
+        {
             return;
         }
         c.last_cut = Instant::now();
@@ -339,11 +387,9 @@ impl Pacer {
         self.wake.notify_one();
     }
 
-    /// Once a second: towards what QUIC's congestion control finds the path carries (its
-    /// window over the round trip: the keyframes on reliable streams fill it, so it is
-    /// measured, not guessed), a quarter at most at a time; down when the round trip stays
-    /// well over the path's own (a queue building) while we push.
-    fn adapt(&self, sent: usize, path: &quinn::PathStats) {
+    /// Once a second: down to what the path carried when the round trip shows a queue, up a
+    /// quarter while the rate is used and there is none (the module's doc).
+    fn adapt(&self, sent: usize, path: &quinn::PathStats, udp_bytes: u64) {
         let mut c = self.control.lock().unwrap();
         c.sent += sent as u64;
         if self.backlog() > BURST as usize {
@@ -395,30 +441,59 @@ impl Pacer {
         }
         let r = self.rate.load(Ordering::Relaxed);
         let base = path.min_rtt.max(Duration::from_micros(500));
-        let queueing = path.rtt > base * 2 + Duration::from_millis(10);
-        let queued_twice = queueing && c.queueing;
-        c.queueing = queueing;
+        let t = c.since.elapsed();
+        // The queue at the bottleneck (round trip over the path's own), and what the path
+        // carried this second: all QUIC sent (keyframes on streams too), less what went into
+        // a growing queue, more what came out of a shrinking one.
+        let queue = path.rtt.saturating_sub(base);
+        let all = udp_bytes.saturating_sub(c.udp_bytes) as f64 * 8.0;
+        let span = t.as_secs_f64() + queue.as_secs_f64() - c.queue.as_secs_f64();
+        let carried = (span > t.as_secs_f64() / 4.0).then(|| (all / span) as u64);
+        c.queue = queue;
+        let queueing = queue_in(path.rtt, base);
         let carries = (path.cwnd as f64 * 8.0 / path.rtt.max(base).as_secs_f64() * 0.8) as u64;
-        if queued_twice && c.busy && c.last_cut.elapsed() > Duration::from_secs(1) {
+        if self.log {
+            eprintln!(
+                "glidecast-server: pacer: rate {:.2} sent {:.2} Mbit/s (all of QUIC {:.2}), carries {:.2} (cwnd {} rtt {:.1} min {:.1} ms), lost {lost_n}/{sent_n}, congestion events {}, queued {}",
+                r as f64 / 1e6,
+                c.sent as f64 * 8.0 / c.since.elapsed().as_secs_f64() / 1e6,
+                udp_bytes.saturating_sub(c.udp_bytes) as f64 * 8.0
+                    / c.since.elapsed().as_secs_f64()
+                    / 1e6,
+                carries as f64 / 1e6,
+                path.cwnd,
+                path.rtt.as_secs_f64() * 1000.0,
+                path.min_rtt.as_secs_f64() * 1000.0,
+                path.congestion_events,
+                self.backlog(),
+            );
+        }
+        let used = c.sent as f64 * 8.0 / t.as_secs_f64();
+        if queueing && c.last_cut.elapsed() > Duration::from_millis(500) {
+            // A queue: down to a little under what the path carried (the rate behind it is
+            // more than the path takes), and at least by 15%.
             c.last_cut = Instant::now();
-            let cut = ((r as f64 * 0.85) as u64).max(self.min);
+            let to = carried.map_or(r, |k| (k as f64 * 0.9) as u64);
+            let cut = to.min((r as f64 * 0.85) as u64).max(self.min);
             self.rate.store(cut, Ordering::Relaxed);
             eprintln!(
-                "glidecast-server: round trip {} ms over {} ms; pacing at {:.1} Mbit/s",
+                "glidecast-server: round trip {} ms over {} ms (carried {:.1} Mbit/s); pacing at {:.1} Mbit/s",
                 path.rtt.as_millis(),
                 base.as_millis(),
+                carried.unwrap_or(0) as f64 / 1e6,
                 cut as f64 / 1e6
             );
-        } else if !queueing && c.last_cut.elapsed() > Duration::from_secs(2) {
-            let to = carries.clamp(self.start.min(r), self.max);
-            let next = if to > r {
-                to.min(r + r / 4)
-            } else {
-                to.max(r - r / 10)
-            };
+        } else if !queueing
+            && c.last_cut.elapsed() > Duration::from_secs(2)
+            && (c.busy || used > r as f64 / 2.0)
+        {
+            // No queue while we use the rate: a quarter more (never for a rate we don't
+            // use: it would only let the next burst fill a queue we don't see).
+            let next = (r + r / 4).min(carries.max(r)).min(self.max);
             self.rate.store(next.max(self.min), Ordering::Relaxed);
         }
         c.since = Instant::now();
+        c.udp_bytes = udp_bytes;
         c.sent = 0;
         c.busy = false;
     }
@@ -428,6 +503,7 @@ impl Pacer {
         let mut at = Instant::now();
         // The last datagram of a burst, and when it went (repeated once, see TAIL_REPEAT).
         let mut tail: Option<(Vec<u8>, Instant)> = None;
+        let mut last_dg: Option<(u32, Instant)> = None;
         loop {
             let d = {
                 let mut q = self.queue.lock().unwrap();
@@ -453,7 +529,7 @@ impl Pacer {
             };
             let rate = self.rate.load(Ordering::Relaxed) as f64 / 8.0; // bytes/s
             let now = Instant::now();
-            tokens = (tokens + now.duration_since(at).as_secs_f64() * rate).min(BURST);
+            tokens = (tokens + now.duration_since(at).as_secs_f64() * rate).min(burst(rate));
             at = now;
             let need = d.len() as f64;
             if tokens < need {
@@ -463,6 +539,21 @@ impl Pacer {
                 at = now;
             }
             tokens -= need;
+            if self.log && d.len() >= 10 && d[0] == datagram::VIDEO {
+                let f = u32::from_le_bytes(d[4..8].try_into().unwrap());
+                let i = u16::from_le_bytes([d[8], d[9]]);
+                if let Some((lf, lt)) = last_dg
+                    && lf == f
+                    && lt.elapsed() > Duration::from_millis(8)
+                {
+                    eprintln!(
+                        "glidecast-server: pacer gap: frame {f} fragment {i} {:.1} ms after the one before (rate {:.2})",
+                        lt.elapsed().as_secs_f64() * 1000.0,
+                        rate * 8.0 / 1e6
+                    );
+                }
+                last_dg = Some((f, Instant::now()));
+            }
             let n = d.len();
             self.queued.fetch_sub(n, Ordering::Relaxed);
             let repeat = (self.queued.load(Ordering::Relaxed) == 0
@@ -475,7 +566,8 @@ impl Pacer {
                 return;
             }
             tail = repeat.map(|d| (d, Instant::now()));
-            self.adapt(n, &conn.stats().path);
+            let stats = conn.stats();
+            self.adapt(n, &stats.path, stats.udp_tx.bytes);
         }
     }
 }

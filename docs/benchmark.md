@@ -1047,3 +1047,129 @@ and once the ring was found at 480 too; not understood, so IPC's floating place 
 of where to look. Not measured: the quality gained in the focused window on the live desktop,
 and the cost of the lookups there (a row and two columns of the picture read back every
 250 ms while frames come).
+
+## Strip drags measured, the bitrate during motion explained, the pacer, niri's own ring (2026-12-03, later)
+
+### Strip drags: each frame's tag measured on the picture
+
+Until now a frame's strip tag (how much of the drag its picture shows) came from its timing:
+the movements sent one refresh before it was presented. In the nested niri that was off by a
+steady amount. Now the server measures it (`crates/server/src/shift.rs`): niri moves every
+tile by the same whole number of pixels, so six rows across the middle of each frame are the
+previous frame's rows shifted; the shift is searched within 160 px of what the timing says,
+comparing edges (a pixel unlike its left neighbour, the pair compared, so a shift a pixel off
+inside a run doesn't match too), taken when over half of them match exactly and clearly more
+than any other shift, and added up from the picture the drag began on (the input thread rings
+the capture's bell when a drag begins, so that picture is the last one before niri moves).
+Frames drawn after the drag was let go carry all of it (what moves then is niri settling).
+Where no clear shift is found, the timing's tag stands in.
+
+`MOVE=1 scripts/test-strip.sh`: the probe drags a nested niri (1920×1080 at 144 Hz, five
+terminals of text) out to 600 px and back to −300 in steps of `STEP` px every 8 ms, three
+drags; the server dumps eight rows of every tagged frame (`GLIDECAST_STRIP_DUMP`), and each is
+matched against a screenshot taken before the drag for what it really shows:
+
+| | frames checked | measured tag: exact while dragging | timing's guess: off by (p50 / max) |
+|---|---|---|---|
+| 1000 px/s (STEP 8) | 102, 115, 115 | 100%, 100%, 100% | 16 / 16 px |
+| 3000 px/s (STEP 24) | 43, 45, 45 | 100%, 100%, 100% | 48 / 48 px |
+
+The timing's error here is one refresh's worth of travel plus one step, the same every
+frame: the "steady 30–100 px" of the swipes measured on 2026-12-02 was this at their speed.
+Frames after the let-go are off by up to 4 px (1000 px/s) and 12 px (3000 px/s): that is niri
+settling, which the client is meant to show as it comes. The client is unchanged. Not
+measured: the reads' cost on the live 5120-wide output (six rows a frame, only while a drag
+is tagged), and the live desktop.
+
+### The bitrate during motion: VBR is already at its highest QP
+
+The trim (a QP offset on the whole picture, per frame) did nothing live, and now it is clear
+why. A frame log (`GLIDECAST_FRAME_LOG=1`: each frame's size, the pacer's rate and backlog)
+and a fixed offset, on the flood of text (1920×1080, unlimited link, ~18 frames a second,
+mean P-frame):
+
+| encoder | offset 0 | offset +12 |
+|---|---|---|
+| VBR 10 Mbit/s (the default) | 43.4 kB | 42.3 kB |
+| VBR 2 Mbit/s | 41.8 kB | 41.3 kB |
+| VBR 2 Mbit/s, qmax 51 or qmin 1 | 6.46 Mbit/s | 6.25 Mbit/s |
+| VBR 50 Mbit/s | 118.4 kB | 104.6 kB |
+| CQP 30 / 40 / 51 | 19.7 / 17.7 / 6.2 Mbit/s received | |
+
+ffmpeg's debug log shows the region reaching the driver on every frame (`ROI: ... -> +12`).
+But the encoder asked for 2 or 10 Mbit/s makes what CQP 51 makes: on content that changes
+everywhere, at ~18 frames a second, VBR is already at the highest QP there is, and an offset
+can't go past it. (The offline clip of 2026-12-03 sat at its QP floor of 24, where +12 halves
+the bits; the live flood doesn't.) So during such motion only fewer frames or fewer pixels cut
+the bits, which the ladder already does; the trim is removed (`crates/server/src/trim.rs`).
+A side finding: VBR's budget per frame assumes the configured 60 fps, so at 18 it gives each
+frame less than the link allows; telling the encoder the real frame rate would mean a new
+encoder (a keyframe) per change.
+
+### The pacer on the 5 Mbit/s link
+
+Why the pacer carried ~2.7 of 5 Mbit/s, from the logs: every loss report cut it by 30%, and
+the reports were not congestion. quinn sends datagrams in batches of up to 10 (GSO, ~12 kB);
+on the netem link a batch arrives in one piece after 20 ms, and the client's 20 ms "a frame's
+tail went silent" rule asked for fragments still on their way (the server's log: no gap over
+8 ms between fragments it sent; the probe's: silent 20–23 ms after fragment 9 of 31; QUIC
+counted 0 packets lost). Each such NACK was a loss, and a cut. The link itself carries 4.8
+Mbit/s of UDP (a 1200-byte blaster through the same netem).
+
+Changes (`crates/server/src/pace.rs`): a loss cuts only when the round trip shows a queue (25
+ms and half the path's own over it); a queue cuts to 90% of what the path carried that second
+(what QUIC sent, less what went into the growing queue), at least 15%, in one second (it took
+two); the rate grows only while it is used (backlogged, or over half of it sent), so it can't
+climb unused to 20 Mbit/s and let the next burst fill a queue the pacer doesn't see (a first
+try without that: p95 1.8–3.5 s); a burst unpaced is at most 10 ms of the rate (was 32 kB, 51
+ms of this link).
+
+`scripts/bench-loss.sh`, `RATE=5mbit RTTS=30 LOSSES=0 WORK=flood SECS=40` (the ladder on):
+
+| 5 Mbit/s, 30 ms, flood | frames/s | capture → received p50 / p95 ms |
+|---|---|---|
+| before (this session, five runs) | 10.8–12.6 | 101–150 / 250–877 |
+| before (2026-12-03, earlier, four runs) | 12.5–12.7 | 98–108 / 264–359 |
+| after (three runs) | 12.3, 12.4, 12.3 | 70 / 157, 70 / 170, 72 / 171 |
+
+Latency falls by a third (p50) and half (p95); the frame rate doesn't rise. Not the pacer's
+doing any more: the ladder settles at 15 fps and half resolution (~21 kB a frame, ~2.5 Mbit/s)
+and the pacer carries all of it with ~15–25 ms of round trip to spare; the 25 ms threshold is
+what keeps a GSO batch from reading as a queue. More frames on this link need the ladder to
+try a step up again (75% resolution is ~4.5 Mbit/s of this flood, at the edge), not tried.
+Elsewhere, the same runs: typing on a clean 5 ms path p50 8.11 and 8.25 ms (before 8.15–8.33),
+p99 9.8 and 9.0; at 30 ms and 5% loss typing p99 40.5 ms (before 40.6), a scrolling terminal
+31.1 frames a second (31.8); at 100 ms and 5% typing p99 126.6 ms (before 110.6; one run
+each, the p50 104 both times) and scrolling 31.0 frames a second (30.9), its longest wait
+456 ms (294).
+
+### niri's own focus ring
+
+The detector took "bright and bluish" for niri's active ring. Now it reads the ring from
+niri's config (`crates/server/src/focus.rs`: the niri behind the socket, its `-c` or
+NIRI_CONFIG or ~/.config/niri/config.kdl, read again when it changes): `active-color` or
+`active-gradient` (sRGB: every ring pixel lies on the line between its two colours, within
+28 a channel; another colour space, 56), `off` (no lookups); with no config, the bluish rule.
+With the ring's own colours a false pair of runs is rare enough that one tile-tall column
+(left ring or right) confirms it: the other may be under a floating window.
+
+The floating window's disagreement (IPC y 480, the screenshot 200): a nested niri's output is
+Flipped180, its pictures upside down in its buffers, and the server captures them so; grim
+turns them back. IPC was right: the ring in the capture was at 1080 − 200 − 400 = 480. The
+capturer now keeps each output's transform, IPC's floating place is turned with it, and the
+test's truth is turned the same way. (Tiled windows are centred vertically, so the flip never
+showed there.)
+
+`scripts/test-focus.sh` now uses the user's ring and its surroundings (modules/niri/niri.kdl in
+the dotfiles: 3 px, `#7fc8ff` fading into `#957fb8` at 45° relative to the workspace view,
+rounded corners of 10 with clip-to-geometry, the shadow, struts, foots at 0.88 alpha with
+niri's blur behind; the truth is the foot's background within 31 a channel); `RING=` another
+gradient:
+
+| | old detector | new |
+|---|---|---|
+| the user's ring, 9 steps (4 tiled positions, floating, back) | 4 of 9 | 27 of 27 (3 runs) |
+| an orange ring (`#ff9e64` → `#e46876`) | 0 of 9 | 9 of 9 |
+
+The old detector's misses with the user's ring: the floating window covering one side of a
+tiled tile's ring (it wanted both columns) and the floating window itself (the flip).

@@ -105,13 +105,13 @@ pub struct Encoder {
     quality: Quality,
 }
 
-/// Per-frame quality, as regions of interest (frame side data hevc_vaapi passes to the
-/// driver; Mesa honours them under VBR, docs/benchmark.md): `offset` QP added to the whole
-/// picture (the bitrate during motion without a new encoder, trim.rs), and `focus` (input
-/// pixels) `boost` QP better than the rest (the focused window).
+/// Per-frame quality, as a region of interest (frame side data hevc_vaapi passes to the
+/// driver; Mesa honours them under VBR, docs/benchmark.md): `focus` (input pixels) `boost`
+/// QP better than the rest (the focused window). (A QP offset on the whole picture, to cut
+/// the bits during motion, was tried and removed: on content that changes everywhere VBR
+/// is already at QP 51 there, docs/benchmark.md, 2026-12-03.)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Quality {
-    pub offset: i32,
     pub focus: Option<[u32; 4]>,
     pub boost: i32,
 }
@@ -227,6 +227,11 @@ impl Encoder {
 
     pub fn set_view(&mut self, view: Option<View>) {
         self.view = view;
+    }
+
+    /// The quality set for the frames now.
+    pub fn quality(&self) -> Quality {
+        self.quality
     }
 
     /// The quality of the frames from the next one on.
@@ -521,11 +526,8 @@ impl Encoder {
             let y1 = ((f64::from(fy + fh) - f64::from(v.crop[1])) * sy).round() as i32;
             let r = [x0.max(0), y0.max(0), x1.min(ow), y1.min(oh)];
             if r[2] - r[0] >= 16 && r[3] - r[1] >= 16 {
-                rois.push(roi(r, q.offset - q.boost));
+                rois.push(roi(r, -q.boost));
             }
-        }
-        if q.offset != 0 {
-            rois.push(roi([0, 0, ow, oh], q.offset));
         }
         if rois.is_empty() {
             return;

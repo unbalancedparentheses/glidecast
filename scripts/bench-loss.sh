@@ -22,6 +22,9 @@
 #   RATE=3mbit LOSSES=0 MODES="nodegrade degrade" WORK=scroll scripts/bench-loss.sh
 #                                  netem's rate too: a weak link (the ladder's log is shown)
 #   SERVER_ENV="GLIDECAST_QUIET_FPS=0" ...  more of the server's environment
+#                                  (GLIDECAST_FRAME_LOG=1: a line per frame and the pacer's
+#                                  second, in server-*.log there)
+#   SERVER_ARGS="--bitrate 2000" PROBE_ENV=... ...  the server's arguments, the probe's env
 #   VIEW=0,0,960,540,960,540 OVERVIEW=1 ...   the probe asks for that viewport and takes the
 #                                  overview (what degrades first)
 #
@@ -32,7 +35,7 @@ rsync -a --delete --exclude target --exclude result --exclude .git \
   "$(git rev-parse --show-toplevel)/" "$DESKTOP:.cache/glidecast-bench-loss-src/"
 ssh "$DESKTOP" RTTS="'${RTTS:-30 100}'" LOSSES="'${LOSSES:-1 5}'" MODES="'${MODES:-off nack fec auto}'" \
   WORK="'${WORK:-type scroll}'" KEYS="${KEYS:-200}" SECS="${SECS:-20}" FEC_RTT="${FEC_RTT:-20}" \
-  SIZE="${SIZE:-1920x1080}" RATE="'${RATE:-}'" SERVER_ENV="'${SERVER_ENV:-}'" VIEW="${VIEW:-}" OVERVIEW="${OVERVIEW:-}" bash -s <<'REMOTE'
+  SIZE="${SIZE:-1920x1080}" RATE="'${RATE:-}'" SERVER_ENV="'${SERVER_ENV:-}'" PROBE_ENV="'${PROBE_ENV:-}'" SERVER_ARGS="'${SERVER_ARGS:-}'" VIEW="${VIEW:-}" OVERVIEW="${OVERVIEW:-}" bash -s <<'REMOTE'
 set -e
 FLAKE=path:$HOME/.cache/glidecast-bench-loss-src
 dir=~/.cache/glidecast-bench-loss; mkdir -p "$dir"; cd "$dir"
@@ -90,9 +93,9 @@ C
       export PATH=$dir/iproute2/bin:\$PATH
       ip link set lo up
       tc qdisc add dev lo root netem delay $((rtt / 2))ms loss $loss% $rate
-      env GLIDECAST_DEGRADE=$degrade GLIDECAST_REPAIR=$smode GLIDECAST_FEC_RTT_MS=$FEC_RTT $SERVER_ENV $quiet timeout 400 $dir/server/bin/glidecast-server --listen 127.0.0.1:7423 > server-$work-$rtt-$loss-$mode.log 2>&1 &
+      env GLIDECAST_DEGRADE=$degrade GLIDECAST_REPAIR=$smode GLIDECAST_FEC_RTT_MS=$FEC_RTT $SERVER_ENV $quiet timeout 400 $dir/server/bin/glidecast-server --listen 127.0.0.1:7423 $SERVER_ARGS > server-$work-$rtt-$loss-$mode.log 2>&1 &
       sleep 2
-      env $pe $view GLIDECAST_REPAIR=$probe_repair GLIDECAST_FINGERPRINT=$fp timeout 360 \
+      env $pe $view $PROBE_ENV GLIDECAST_REPAIR=$probe_repair GLIDECAST_FINGERPRINT=$fp timeout 360 \
         $dir/server/bin/glidecast-probe 127.0.0.1:7423 $secs 2> probe-$work-$rtt-$loss-$mode.log
       kill %1; wait
     " | grep -E '^frames|^overview|^repair|^probe keys' || true)

@@ -347,9 +347,13 @@ during the drag, so it goes past the edges), and on `end` lets go of both and pu
 back; niri then settles on a column. It notes when each movement went to the compositor.
 
 Each main-stream frame drawn during a drag, and for a second after it ends, has flag bit 3:
-its data says how much of the drag its picture shows, `gesture` and `total` as of one
-refresh of the output before the picture was presented (a compositor draws a frame after one
-vblank for the next). The client draws its picture shifted by what it has sent and the picture
+its data says how much of the drag its picture shows, `gesture` and `total`. The server
+measures it on the picture: niri moves every tile by the same whole number of pixels, so a
+few rows of each frame are the frame before's, shifted; the shifts found add up from the
+picture the drag began on (`crates/server/src/shift.rs`). Where no clear shift is found, the
+total sent one refresh of the output before the picture was presented stands in (a
+compositor draws a frame after one vblank for the next). A frame drawn after the drag was let
+go shows all of it (what moves then is niri settling on a column). The client draws its picture shifted by what it has sent and the picture
 doesn't show yet, so the strip follows the fingers at once; each picture takes over more of
 the way, and the shift is gone once a picture shows the whole drag. niri's Mod has to come from
 a real keyboard: on a physical output the server's uinput keyboard (Input, above).

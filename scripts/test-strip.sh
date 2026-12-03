@@ -5,12 +5,21 @@
 # how far the picture really moved (columns of distinct text, matched against the first).
 #
 #   scripts/test-strip.sh [TOTALS]     default 200,400,600,300,-200,-500 (desktop pixels)
+#   MOVE=1 scripts/test-strip.sh       instead, drags going on: out to 600 and back to -300
+#                                      in steps of STEP (8) px every 8 ms, three times; every
+#                                      frame tagged during them is dumped by the server
+#                                      (GLIDECAST_STRIP_DUMP: 8 rows across the middle) and
+#                                      matched against the screenshot from before, and its tag
+#                                      (measured, shift.rs) and the timing's guess are checked
+#                                      against what it really shows
 set -euo pipefail
+MOVE=${MOVE:-}
+STEP=${STEP:-8}
 TOTALS=${1:-200,400,600,300,-200,-500}
 DESKTOP=${DESKTOP:-desktop}
 rsync -a --delete --exclude target --exclude result --exclude .git \
   "$(git rev-parse --show-toplevel)/" "$DESKTOP:.cache/glidecast-bench-src/"
-ssh "$DESKTOP" TOTALS="$TOTALS" bash -s <<'REMOTE'
+ssh "$DESKTOP" TOTALS="$TOTALS" MOVE="$MOVE" STEP="$STEP" bash -s <<'REMOTE'
 set -e
 dir=~/.cache/glidecast-test-strip; mkdir -p "$dir"; cd "$dir"
 stop() {
@@ -70,13 +79,67 @@ fp=$("$dir/server/bin/glidecast-server" fingerprint)
 # Super held on the outer sway's keyboard (a real one to the nested niri: its Mod).
 WAYLAND_DISPLAY=$sw nohup timeout 120 "$dir/server/bin/glidecast-server" --listen 127.0.0.1:7431 \
   > outer.log 2>&1 < /dev/null &
-WAYLAND_DISPLAY=$nd GLIDECAST_VERBOSE=1 nohup timeout 120 "$dir/server/bin/glidecast-server" \
+rm -rf dump; mkdir -p dump
+WAYLAND_DISPLAY=$nd GLIDECAST_VERBOSE=1 GLIDECAST_STRIP_DUMP=$dir/dump nohup timeout 120 "$dir/server/bin/glidecast-server" \
   --listen 127.0.0.1:7430 > server.log 2>&1 < /dev/null &
 sleep 2
 GLIDECAST_PROBE_KEYSEQ=ffeb+ GLIDECAST_FINGERPRINT=$fp timeout 100 "$dir/server/bin/glidecast-probe" 127.0.0.1:7431 90 \
   > hold.out 2> hold.log &
 sleep 2
 WAYLAND_DISPLAY=$nd "$dir/grim/bin/grim" -t ppm shot-ref.ppm
+if [ -n "$MOVE" ]; then
+  # Three drags, each let go and the view put back before the next.
+  for k in 1 2 3; do
+    t=$( { seq "$STEP" "$STEP" 600; seq 600 "-$STEP" -300; seq -300 "$STEP" 0; } | paste -sd, -)
+    rm -rf dump; mkdir dump
+    GLIDECAST_PROBE_STRIP=$t GLIDECAST_PROBE_STRIP_MS=8 GLIDECAST_FINGERPRINT=$fp \
+      timeout 60 "$dir/server/bin/glidecast-probe" 127.0.0.1:7430 8 > probe.out 2> probe.log
+    sleep 1.5
+    "$dir/niri/bin/niri" msg action focus-column 3 >/dev/null
+    sleep 1
+    WAYLAND_DISPLAY=$nd "$dir/grim/bin/grim" -t ppm shot-after.ppm
+    PYTHONPATH=$(echo "$dir"/numpy/lib/python3*/site-packages) "$dir/python3/bin/python3" - <<'PY'
+import os, numpy as np
+def ppm(p):
+    b = open(p, 'rb').read(); parts = b.split(maxsplit=4)
+    w, h = int(parts[1]), int(parts[2])
+    return np.frombuffer(parts[4], np.uint8)[:w*h*3].reshape(h, w, 3).astype(np.int16)
+ref = ppm('shot-ref.ppm'); h, w = ref.shape[:2]
+# The server's rows h/2-4.. of its capture; the nested niri's picture is upside down there.
+y0 = h // 2 - 4
+band_ref = ref[h - 1 - (y0 + 7):h - y0][::-1]
+def truth(band):
+    best = None
+    for dx in range(-900, 901):
+        if dx >= 0: a, b = band[:, dx:], band_ref[:, :w - dx]
+        else: a, b = band[:, :dx], band_ref[:, -dx:]
+        e = np.abs(a - b).mean()
+        if best is None or e < best[0]: best = (e, dx)
+    return best
+rows = []
+for line in open('dump/tags'):
+    f, tag, timing, how = line.split(maxsplit=3)
+    raw = np.frombuffer(open(f'dump/frame-{f}.raw', 'rb').read(), np.uint8).reshape(8, w, 4)
+    band = raw[:, :, [2, 1, 0]].astype(np.int16)
+    e, dx = truth(band)
+    if e > 8: continue   # the clock's line or what the drag revealed: no clear truth
+    rows.append((int(f), dx, float(tag), float(timing), how.strip()))
+def stats(errs):
+    a = np.sort(np.abs(np.array(errs)))
+    return f"p50 {np.percentile(a, 50):.0f} p95 {np.percentile(a, 95):.0f} max {a.max():.0f} px, exact {np.mean(a <= 1) * 100:.0f}%"
+mt = [r[2] - r[1] for r in rows]; tt = [r[3] - r[1] for r in rows]
+moving = [r for r in rows if not r[4].startswith('Ended')]
+print(f"drag: {len(rows)} frames checked ({len(moving)} while dragging)")
+print(f"  tag (measured): {stats(mt)}")
+print(f"  timing's guess: {stats(tt)}")
+print(f"  while dragging, measured: {stats([r[2] - r[1] for r in moving])}; timing: {stats([r[3] - r[1] for r in moving])}")
+print("  " + ", ".join(f"{r[1]}/{r[2]:.0f}/{r[3]:.0f}" for r in rows[::max(1, len(rows) // 12)]) + "  (truth/tag/timing)")
+PY
+    cp shot-after.ppm shot-ref.ppm
+  done
+  grep -E 'panic|error' server.log | tail -3 || true
+  exit 0
+fi
 n=$(echo "$TOTALS" | tr ',' '\n' | wc -l)
 GLIDECAST_PROBE_STRIP=$TOTALS GLIDECAST_PROBE_STRIP_MS=1000 GLIDECAST_FINGERPRINT=$fp \
   timeout 60 "$dir/server/bin/glidecast-probe" 127.0.0.1:7430 $((n + 4)) > probe.out 2> probe.log &

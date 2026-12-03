@@ -61,9 +61,9 @@ mod pace;
 #[cfg(target_os = "linux")]
 mod session;
 #[cfg(target_os = "linux")]
-mod tiles;
+mod shift;
 #[cfg(target_os = "linux")]
-mod trim;
+mod tiles;
 #[cfg(target_os = "linux")]
 mod uinput;
 #[cfg(target_os = "linux")]

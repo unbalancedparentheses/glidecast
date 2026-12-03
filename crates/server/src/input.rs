@@ -181,6 +181,8 @@ pub struct Injector {
     dragged: Option<u8>,
     /// When each drag movement went to the compositor, for the video thread to tag frames.
     pub strip: Option<Arc<Mutex<glidecast_proto::strip::Log>>>,
+    /// Rung when a drag begins: the video thread keeps the picture it starts on (shift.rs).
+    pub strip_began: Option<Box<dyn Fn() + Send>>,
 }
 
 /// Super (niri's Mod), left and right.
@@ -277,6 +279,7 @@ impl Injector {
             drag: None,
             dragged: None,
             strip: None,
+            strip_began: None,
         })
     }
 
@@ -467,6 +470,9 @@ impl Injector {
             self.drag = Some((gesture, 0.0, !held));
             if let Some(l) = &self.strip {
                 l.lock().unwrap().begin(crate::clock::now_us(), gesture);
+            }
+            if let Some(ring) = &self.strip_began {
+                ring();
             }
         }
         let d = self.drag.as_mut().unwrap();

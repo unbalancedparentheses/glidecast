@@ -600,6 +600,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
             let keymap = config.keymap.clone();
             let heard = shared.heard_us.clone();
             let strip_log = strip.then(|| shared.strip.clone());
+            let strip_bell = shared.clone();
             // xkb's state isn't Send: everything input is made on its own thread.
             thread::spawn(move || {
                 let inj = Keymap::new(&keymap.0, &keymap.1).and_then(|km| {
@@ -608,6 +609,9 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                 });
                 match inj {
                     Ok(mut inj) => {
+                        if strip_log.is_some() {
+                            inj.strip_began = Some(Box::new(move || strip_bell.ring()));
+                        }
                         inj.strip = strip_log;
                         inj.run(rx, heard)
                     }
@@ -980,6 +984,9 @@ fn video(
     // One refresh of the output: a picture presented at P was drawn about this long before.
     let frame_us = 1_000_000 / u64::from(cap.refresh_hz().unwrap_or(60).max(1));
     let verbose = std::env::var_os("GLIDECAST_VERBOSE").is_some();
+    // GLIDECAST_FRAME_LOG=1: a line per frame encoded (its size, the QP offset, ...).
+    let frame_log = std::env::var_os("GLIDECAST_FRAME_LOG").is_some();
+    let log_t0 = now_us();
     // Lossless tiles: still regions sent exactly (tiles.rs). The video under them then needs
     // no sharpening: no refinements.
     let mut tiles = lossless.then(|| {
@@ -1034,11 +1041,8 @@ fn video(
     let mut last = Instant::now() - interval;
     let mut encoded_at = Instant::now();
     let mut id: u32 = 0;
-    // What the encoder runs at now (follows the link, see below), and between its restarts,
-    // the bits of each frame (trim.rs).
+    // What the encoder runs at now (follows the link, see below).
     let mut encoding = config.settings.bitrate_kbps;
-    let mut trim = crate::trim::Trim::new();
-    let mut trim_target = 0u64;
     // The focused window gets GLIDECAST_FOCUS_QP (6) better than the rest, where niri's
     // focus ring shows it (focus.rs); looked for again every 250 ms and when the focus moves.
     let focus_qp: i32 = std::env::var("GLIDECAST_FOCUS_QP")
@@ -1049,7 +1053,13 @@ fn video(
         .then(crate::wm::socket)
         .flatten()
         .map(|p| crate::focus::watch(p, cap.output_name.clone()));
+    if verbose && focus.is_some() && cap.flipped() {
+        eprintln!("glidecast-server: focus: the output is upside down in its buffers (Flipped180)");
+    }
     let mut focus_at: Option<[u32; 4]> = None;
+    // How much of a strip drag each frame really shows (shift.rs).
+    let mut shift = crate::shift::Tracker::new((w, h));
+    let strip_dump = std::env::var("GLIDECAST_STRIP_DUMP").ok();
     let mut focus_looked: Option<(crate::focus::Tile, Instant)> = None;
     let mut refine = 0;
     let mut max = 1200;
@@ -1124,8 +1134,8 @@ fn video(
         {
             thread::sleep(Duration::from_millis(1));
         }
-        trim.held(held.elapsed());
-        ladder.held(held.elapsed());
+        let held_for = held.elapsed();
+        ladder.held(held_for);
         if let Some(step) = ladder.tick(Instant::now(), ov.as_ref().is_some_and(|o| o.active)) {
             eprintln!(
                 "glidecast-server: weak link: {}",
@@ -1272,6 +1282,21 @@ fn video(
             None => tiles_at,
         };
         let until = [refine_at, ov_at, tiles_at].into_iter().flatten().min();
+        // A strip drag began: the picture it starts from is the last one captured (taken
+        // before the first frame niri draws for it, the input thread rings for this).
+        let strip_gesture = || {
+            shared
+                .strip_on
+                .load(Ordering::Relaxed)
+                .then(|| shared.strip.lock().unwrap().gesture())
+                .flatten()
+        };
+        if let Some(g) = strip_gesture()
+            && shift.gesture() != Some(g)
+        {
+            shift.begin(&cap, g);
+        }
+        let strip_seen = shift.gesture();
         // A keyframe or a viewport asked for while the screen is still: don't wait for it to
         // change (the top of the loop captures one at once).
         let has_ov = ov.is_some();
@@ -1281,6 +1306,7 @@ fn video(
                 || shared.view.lock().unwrap().is_some()
                 || (has_ov && shared.overview_key.load(Ordering::Relaxed))
                 || shared.workspace.load(Ordering::Relaxed) != ws_seen
+                || strip_gesture().is_some_and(|g| Some(g) != strip_seen)
         };
         // Where the focused window is, on the last picture.
         if let Some(f) = &focus {
@@ -1336,6 +1362,13 @@ fn video(
                 break;
             }
         };
+        // The same frame, borrowed from the capturer only to read (shift.rs reads rows of it
+        // while it is still to be sent), its damage kept.
+        let damage_kept = frame.damage.map(<[_]>::to_vec);
+        let Some(mut frame) = cap.last() else {
+            continue;
+        };
+        frame.damage = damage_kept.as_deref();
         if !refining {
             last = Instant::now();
             encoded_at = last;
@@ -1354,13 +1387,9 @@ fn video(
             };
             let want = ((pacer.target() / 1000) as u32)
                 .clamp(config.settings.bitrate_kbps.min(most), most);
-            // During motion, frame by frame: what the link carries, under the client's cap,
-            // not floored at --bitrate.
-            trim_target = pacer.target().min(u64::from(most) * 1000);
             let over = encoding > most;
             // Worth a new encoder (and its keyframe): down by a quarter, up only to twice
-            // or to the most (a path's estimate climbs in steps, each one a keyframe; motion
-            // over the encoder's rate is trimmed per frame meanwhile, trim.rs).
+            // or to the most (a path's estimate climbs in steps, each one a keyframe).
             let worth = want < encoding - encoding / 4
                 || want >= encoding.saturating_mul(2)
                 || (want == most && want > encoding + encoding / 4);
@@ -1427,7 +1456,6 @@ fn video(
             (damage.clone(), rects, id)
         });
         enc.set_quality(crate::encode::Quality {
-            offset: trim.offset(Instant::now(), trim_target),
             focus: focus_at,
             boost: focus_qp,
         });
@@ -1442,39 +1470,70 @@ fn video(
             }
         };
         let encoded = now_us();
-        trim.frame(
-            Instant::now(),
-            packets.iter().map(|p| p.data.len()).sum(),
-            packets.iter().any(|p| p.keyframe),
-        );
+        if frame_log {
+            let q = enc.quality();
+            eprintln!(
+                "glidecast-server: frame {id} t {:.1} bytes {} key {} focus {} held {:.1} pacing {:.2} backlog {} enc {:.1} at {}x{} {} kbit/s",
+                (encoded - log_t0) as f64 / 1000.0,
+                packets.iter().map(|p| p.data.len()).sum::<usize>(),
+                packets.iter().any(|p| p.keyframe) as u8,
+                q.focus.is_some() as u8,
+                held_for.as_secs_f64() * 1000.0,
+                pacer.rate() as f64 / 1e6,
+                pacer.backlog(),
+                (encoded - t0) as f64 / 1000.0,
+                view_out.map_or(w, |v| v.0),
+                view_out.map_or(h, |v| v.1),
+                encoding,
+            );
+        }
         match conn.max_datagram_size() {
             Some(m) => max = m,
             None if conn.close_reason().is_some() => break,
             None => {}
         }
         let mut damage = Some(damage);
-        // How much of a strip drag the picture shows (feature::STRIP).
-        let mut strip_tag = shared
-            .strip_on
-            .load(Ordering::Relaxed)
-            .then(|| {
-                shared
-                    .strip
-                    .lock()
-                    .unwrap()
-                    .shown(frame.capture_us, frame_us)
-            })
-            .flatten();
-        if verbose && let Some(t) = strip_tag {
-            let newest = shared.strip.lock().unwrap().newest();
-            let now = now_us();
-            eprintln!(
-                "glidecast-server: strip: frame {id} presented {} ms ago shows {:.0} of drag {}; sent {:?} (ms ago, total)",
-                (now.saturating_sub(frame.capture_us)) as f64 / 1000.0,
-                t.total,
-                t.gesture,
-                newest.map(|(at, total)| ((now.saturating_sub(at)) as f64 / 1000.0, total))
-            );
+        // How much of a strip drag the picture shows (feature::STRIP): measured on the
+        // picture (shift.rs), the timing's guess where that finds nothing clear.
+        let mut strip_tag = None;
+        if shared.strip_on.load(Ordering::Relaxed) && !refining {
+            let (timing, range, ended) = {
+                let mut l = shared.strip.lock().unwrap();
+                (
+                    l.shown(frame.capture_us, frame_us),
+                    l.range(),
+                    l.after_end(frame.capture_us, frame_us),
+                )
+            };
+            if let Some(t) = timing {
+                let (tag, how) = shift.frame(&cap, t, range, ended);
+                if verbose {
+                    let newest = shared.strip.lock().unwrap().newest();
+                    let now = now_us();
+                    eprintln!(
+                        "glidecast-server: strip: frame {id} presented {} ms ago shows {:.0} of drag {} ({how:?}; timing {:.0}); sent {:?} (ms ago, total)",
+                        (now.saturating_sub(frame.capture_us)) as f64 / 1000.0,
+                        tag.total,
+                        tag.gesture,
+                        t.total,
+                        newest.map(|(at, total)| ((now.saturating_sub(at)) as f64 / 1000.0, total))
+                    );
+                }
+                // GLIDECAST_STRIP_DUMP=dir: 8 rows across the middle of each tagged frame,
+                // and its tags, for scripts/test-strip.sh to check against screenshots.
+                if let Some(dir) = &strip_dump
+                    && let Some(px) = cap.read([0, h / 2 - 4, w, 8])
+                {
+                    let _ = std::fs::write(format!("{dir}/frame-{id}.raw"), px);
+                    let line = format!("{id} {} {} {:?}\n", tag.total, t.total, how);
+                    let _ = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(format!("{dir}/tags"))
+                        .and_then(|mut f| std::io::Write::write_all(&mut f, line.as_bytes()));
+                }
+                strip_tag = Some(tag);
+            }
         }
         for mut p in packets {
             let mut flags = if p.keyframe { KEYFRAME } else { 0 };

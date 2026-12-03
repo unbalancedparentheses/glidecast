@@ -132,6 +132,8 @@ struct State {
     frame: Pending,
     /// Each output's current refresh rate, mHz.
     refresh: Vec<(wl_output::WlOutput, u32)>,
+    /// Each output's transform (how its buffers, and so our captures, are turned).
+    transforms: Vec<(wl_output::WlOutput, wl_output::Transform)>,
     /// The compositor's main GPU (linux-dmabuf feedback), as a dev_t.
     main_device: Option<u64>,
 }
@@ -201,6 +203,7 @@ impl Capturer {
             shm: None,
             frame: Pending::default(),
             refresh: vec![],
+            transforms: vec![],
             main_device: None,
         };
         // Globals, then the outputs' names.
@@ -282,6 +285,15 @@ impl Capturer {
             .find(|r| r.0 == self.output)
             .map(|r| r.1.div_ceil(1000))
             .filter(|&hz| hz > 0)
+    }
+
+    /// Whether the output's pictures come upside down (a transform of Flipped180: a nested
+    /// niri, whose GL window is drawn bottom up). Its layout's y then runs the other way.
+    pub fn flipped(&self) -> bool {
+        self.state
+            .transforms
+            .iter()
+            .any(|t| t.0 == self.output && t.1 == wl_output::Transform::Flipped180)
     }
 
     /// The output's size in pixels, as the compositor would capture it.
@@ -802,6 +814,13 @@ impl Dispatch<wl_output::WlOutput, ()> for State {
                 if let Some(o) = state.outputs.iter_mut().find(|o| o.0 == *output) {
                     o.1 = name;
                 }
+            }
+            wl_output::Event::Geometry {
+                transform: WEnum::Value(t),
+                ..
+            } => {
+                state.transforms.retain(|o| o.0 != *output);
+                state.transforms.push((output.clone(), t));
             }
             wl_output::Event::Mode {
                 flags: WEnum::Value(f),
