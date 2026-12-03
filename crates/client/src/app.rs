@@ -317,6 +317,9 @@ pub struct App {
     /// Single windows in Mac windows of their own (views.rs), and those named on the command
     /// line not yet found among niri's windows.
     views: HashMap<WindowId, WinView>,
+    /// The view whose Mac window has the keyboard: only its pointer hovers on the desktop
+    /// (niri's focus follows the pointer: a hover elsewhere would take the keys away).
+    view_focused: Option<WindowId>,
     pending: Vec<String>,
     /// The whole desktop's window is shown (not with `--window` alone).
     main_shown: bool,
@@ -380,6 +383,7 @@ impl App {
             #[cfg(target_os = "macos")]
             refresh: None,
             views: HashMap::new(),
+            view_focused: None,
             pending: vec![],
             main_shown: true,
             test_until: std::env::var("GLIDECAST_TEST_SECS")
@@ -516,6 +520,7 @@ impl App {
             }
             WindowEvent::Focused(true) => {
                 crate::notify::FOCUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                self.view_focused = Some(id);
                 // Keys go to the focused window: have niri focus this one.
                 if let Some(v) = self.views.get(&id) {
                     let n = v.niri.to_string();
@@ -524,12 +529,15 @@ impl App {
             }
             WindowEvent::Focused(false) => {
                 crate::notify::FOCUSED.store(false, std::sync::atomic::Ordering::Relaxed);
+                if self.view_focused == Some(id) {
+                    self.view_focused = None;
+                }
                 self.release_all();
                 if let Some(v) = self.views.get_mut(&id)
                     && v.buttons != 0
                 {
                     v.buttons = 0;
-                    self.view_pointer(id);
+                    self.view_pointer(id, true);
                 }
             }
             WindowEvent::ModifiersChanged(m) => {
@@ -545,7 +553,7 @@ impl App {
                 if let Some(v) = self.views.get_mut(&id) {
                     let p = position.to_logical::<f64>(v.window.scale_factor());
                     v.cursor = Point::new(p.x, p.y);
-                    self.view_pointer(id);
+                    self.view_pointer(id, false);
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {
@@ -561,7 +569,7 @@ impl App {
                     } else {
                         v.buttons &= !mask;
                     }
-                    self.view_pointer(id);
+                    self.view_pointer(id, true);
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -575,14 +583,15 @@ impl App {
                 v.wheel += dy;
                 let clicks = (v.wheel / 15.0).trunc();
                 v.wheel -= clicks * 15.0;
-                let Some((x, y)) = self.view_at(id) else {
-                    return;
-                };
                 let buttons = self.views[&id].buttons;
                 let bit = if clicks < 0.0 { 8 } else { 16 };
+                // Only the Mac window with the keyboard scrolls (as it hovers).
+                if self.view_focused != Some(id) {
+                    return;
+                }
                 for _ in 0..clicks.abs() as u32 {
-                    self.send_pointer(x, y, buttons | bit);
-                    self.send_pointer(x, y, buttons);
+                    self.view_pointer_with(id, buttons | bit, false);
+                    self.view_pointer_with(id, buttons, false);
                 }
             }
             _ => {}
@@ -600,10 +609,37 @@ impl App {
         v.to_desk(w, shown)
     }
 
-    /// A view's pointer and buttons to the desktop, where it maps onto the window.
-    fn view_pointer(&self, id: WindowId) {
-        if let Some((x, y)) = self.view_at(id) {
-            self.send_pointer(x, y, self.views[&id].buttons);
+    /// A view's pointer and buttons to the desktop, where it maps onto the window;
+    /// `buttons_changed`: a press or a release, which goes even from a Mac window without the
+    /// keyboard, or off the picture (a release: at its nearest edge).
+    fn view_pointer(&self, id: WindowId, buttons_changed: bool) {
+        if let Some(v) = self.views.get(&id) {
+            self.view_pointer_with(id, v.buttons, buttons_changed);
+        }
+    }
+
+    /// A view's pointer to the desktop with `buttons` held (and wheel clicks: bits 3–6): from
+    /// the Mac window with the keyboard, or with a button held or changing. To a server that
+    /// finds windows itself (feature::WINDOW_POINTER), as a point of the window's picture
+    /// (held or changing buttons: off the picture, at its nearest edge); to an older one, as
+    /// a desktop point where niri says where the window is (floating ones).
+    fn view_pointer_with(&self, id: WindowId, buttons: u8, buttons_changed: bool) {
+        let Some(v) = self.views.get(&id) else { return };
+        let held = buttons & 7 != 0 || buttons_changed;
+        if self.view_focused != Some(id) && !held {
+            return;
+        }
+        let sender = self.sender();
+        if sender.window_pointer_ok() {
+            let at = v
+                .to_picture()
+                .or_else(|| held.then(|| v.to_picture_edge()).flatten());
+            if let (Some(stream), Some((x, y))) = (v.stream, at) {
+                self.active();
+                sender.window_pointer(stream, x, y, buttons);
+            }
+        } else if let Some((x, y)) = self.view_at(id) {
+            self.send_pointer(x, y, buttons);
         }
     }
 
@@ -1774,27 +1810,27 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        if let Some(t) = self.test_until {
-            if Instant::now() >= t {
-                for v in self.views.values() {
-                    let secs = v
-                        .first
-                        .map_or(0.0, |f| f.elapsed().as_secs_f64())
-                        .max(0.001);
-                    println!(
-                        "view of window {} (stream {:?}): {} pictures drawn ({:.1}/s), {:?}, Mac window {:?} points",
-                        v.niri,
-                        v.stream,
-                        v.frames,
-                        v.frames as f64 / secs,
-                        v.size,
-                        v.window
-                            .inner_size()
-                            .to_logical::<f64>(v.window.scale_factor()),
-                    );
-                }
-                return event_loop.exit();
+        if let Some(t) = self.test_until
+            && Instant::now() >= t
+        {
+            for v in self.views.values() {
+                let secs = v
+                    .first
+                    .map_or(0.0, |f| f.elapsed().as_secs_f64())
+                    .max(0.001);
+                println!(
+                    "view of window {} (stream {:?}): {} pictures drawn ({:.1}/s), {:?}, Mac window {:?} points",
+                    v.niri,
+                    v.stream,
+                    v.frames,
+                    v.frames as f64 / secs,
+                    v.size,
+                    v.window
+                        .inner_size()
+                        .to_logical::<f64>(v.window.scale_factor()),
+                );
             }
+            return event_loop.exit();
         }
         let resize_due = self.resize_views();
         let view_due = self.send_viewport();

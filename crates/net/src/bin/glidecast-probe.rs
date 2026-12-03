@@ -33,7 +33,9 @@
 //! and counts each stream's frames; GLIDECAST_PROBE_NOMAIN=1 asks for no main picture (a 0 × 0
 //! viewport), GLIDECAST_PROBE_WINDOW_CLOSE=SECS closes them after SECS, and
 //! GLIDECAST_PROBE_WINDOW_OUT=PREFIX writes each window stream's bitstream to PREFIX-STREAM
-//! (for test windows only: scripts/test-window.sh).
+//! (for test windows only: scripts/test-window.sh). GLIDECAST_PROBE_WINDOW_CLICKS=x,y;x,y
+//! left-clicks those points of the first window's picture once it opens, 800 ms apart
+//! (feature::WINDOW_POINTER; scripts/test-window-pointer.sh).
 //! Its identity is the client's (`client.cert.der`), so a server that
 //! admits the GUI client admits it too.
 
@@ -155,7 +157,7 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                 0
             }
             | if std::env::var_os("GLIDECAST_PROBE_WINDOWS").is_some() {
-                wire::feature::WINDOWS
+                wire::feature::WINDOWS | wire::feature::WINDOW_POINTER
             } else {
                 0
             },
@@ -218,6 +220,7 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         .and_then(|v| v.parse::<f64>().ok())
         .map(Duration::from_secs_f64);
     let win_out = std::env::var("GLIDECAST_PROBE_WINDOW_OUT").ok();
+    let mut win_clicks = std::env::var("GLIDECAST_PROBE_WINDOW_CLICKS").ok();
     let mut win_opened: Option<Instant> = None;
     let mut wins: std::collections::BTreeMap<u16, WinStream> = Default::default();
     let mut win_ended: Vec<(u16, u64, String)> = vec![];
@@ -640,6 +643,29 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                 Some(Msg::WindowStream { stream, window, open, reason }) => {
                     if open {
                         println!("probe window {window}: open as stream {stream}");
+                        // GLIDECAST_PROBE_WINDOW_CLICKS=x,y;x,y: left clicks on those points of
+                        // the first window's picture (feature::WINDOW_POINTER), 800 ms apart.
+                        if let Some(clicks) = win_clicks.take() {
+                            for pt in clicks.split(';') {
+                                let n: Vec<f32> =
+                                    pt.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+                                let [x, y] = n[..] else { continue };
+                                let ms = [
+                                    Msg::WindowPointer { stream, x, y },
+                                    Msg::Button { code: wire::button::LEFT, down: true },
+                                    Msg::Button { code: wire::button::LEFT, down: false },
+                                ];
+                                if datagrams {
+                                    send_datagrams(&conn, &inputs, &ms);
+                                } else {
+                                    for m in &ms {
+                                        net::write_msg(&mut input, m).await.map_err(|e| e.to_string())?;
+                                    }
+                                }
+                                println!("probe window {window}: click at {x},{y}");
+                                tokio::time::sleep(Duration::from_millis(800)).await;
+                            }
+                        }
                         let out = win_out.as_ref().and_then(|p| std::fs::File::create(format!("{p}-{stream}")).ok());
                         wins.entry(stream).or_insert_with(|| WinStream { window, out, ..Default::default() });
                     } else {

@@ -344,6 +344,9 @@ pub(crate) struct Shared {
     /// for window streams (windows.rs), once the video thread has them.
     pub(crate) out: std::sync::OnceLock<Out>,
     pub(crate) render_node: std::sync::OnceLock<String>,
+    /// Where the single windows are on screen, from their casts' cursor metadata (place.rs):
+    /// window threads write, the input thread reads.
+    pub(crate) places: Arc<crate::place::Places>,
 }
 
 impl Shared {
@@ -544,7 +547,11 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
     let windows_ok = niri.is_some()
         && features & wire::feature::WINDOWS != 0
         && std::env::var_os("GLIDECAST_WINDOWS").is_none_or(|v| v != "0")
-        && crate::cast::available().await;
+        && (crate::windows::synthetic() || crate::cast::available().await);
+    // The pointer onto single windows wherever niri shows them (their casts' cursor
+    // metadata), if the client sends it so and may move the pointer at all.
+    let window_pointer =
+        windows_ok && !config.view_only && features & wire::feature::WINDOW_POINTER != 0;
     let features = features & (wire::feature::INPUT_DATAGRAMS | wire::feature::OVERVIEW)
         | if notes.is_some() {
             wire::feature::NOTIFY
@@ -554,6 +561,11 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         | if strip { wire::feature::STRIP } else { 0 }
         | if windows_ok {
             wire::feature::WINDOWS
+        } else {
+            0
+        }
+        | if window_pointer {
+            wire::feature::WINDOW_POINTER
         } else {
             0
         }
@@ -608,6 +620,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
             let keymap = config.keymap.clone();
             let heard = shared.heard_us.clone();
             let strip_log = strip.then(|| shared.strip.clone());
+            let places = window_pointer.then(|| (shared.places.clone(), niri.clone()));
             // xkb's state isn't Send: everything input is made on its own thread.
             thread::spawn(move || {
                 let inj = Keymap::new(&keymap.0, &keymap.1).and_then(|km| {
@@ -617,6 +630,10 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                 match inj {
                     Ok(mut inj) => {
                         inj.strip = strip_log;
+                        if let Some((places, Some(niri))) = places {
+                            inj.windows =
+                                Some(crate::input::WindowInput::new(places, niri, &output));
+                        }
                         inj.run(rx, heard)
                     }
                     Err(e) => eprintln!("glidecast-server: input: {e}"),
@@ -755,6 +772,8 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
     // niri's events to the client, and its requests to niri.
     let niri_events = niri.clone().map(|path| {
         let conn = conn.clone();
+        // niri saying windows may have moved: their places aren't sure any more.
+        let places = window_pointer.then(|| shared.places.clone());
         let track = stash.then(|| {
             let shared = shared.clone();
             let on: crate::wm::OnWorkspace = Box::new(move |id| {
@@ -764,7 +783,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
             (output_name.clone(), on)
         });
         tokio::spawn(async move {
-            if let Err(e) = crate::wm::events(path, conn, track).await {
+            if let Err(e) = crate::wm::events(path, conn, track, places).await {
                 eprintln!("glidecast-server: niri events: {e}");
             }
         })

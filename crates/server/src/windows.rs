@@ -141,6 +141,11 @@ async fn run(
         open: false,
         reason,
     };
+    if synthetic() {
+        let why = made_up(stream, window, shared, stop, tell.clone()).await;
+        let _ = tell.send(ended(why));
+        return;
+    }
     let cast = match cast::open(window).await {
         Ok(c) => c,
         Err(e) => {
@@ -159,6 +164,8 @@ async fn run(
         open: true,
         reason: String::new(),
     });
+    shared.places.open(stream, window);
+    let places = shared.places.clone();
     let (done_tx, done_rx) = tokio::sync::oneshot::channel();
     {
         let (node, closed, tell_thread) = (cast.node, cast.closed.clone(), tell.clone());
@@ -178,6 +185,7 @@ async fn run(
                 let _ = done_tx.send(why);
             });
         if let Err(e) = spawned {
+            places.close(stream);
             cast.stop().await;
             let _ = tell.send(ended(e.to_string()));
             return;
@@ -186,9 +194,88 @@ async fn run(
     let why = done_rx
         .await
         .unwrap_or_else(|_| "the window's thread failed".into());
+    places.close(stream);
     cast.stop().await;
     eprintln!("glidecast-server: window {window} (stream {stream}) ended: {why}");
     let _ = tell.send(ended(why));
+}
+
+/// GLIDECAST_TEST_CURSOR=niri: for tests against a nested niri, which can't cast. No cast
+/// and no pictures: the window's stream only says where the pointer is in the window, made up
+/// from where niri says the window is (floating windows; the picture is the window itself)
+/// and where the server put the pointer: what the cast's cursor metadata would say. To test
+/// the pointer onto windows (place.rs, scripts/test-window-pointer.sh) with all the rest real.
+pub fn synthetic() -> bool {
+    std::env::var("GLIDECAST_TEST_CURSOR").is_ok_and(|v| v == "niri")
+}
+
+async fn made_up(
+    stream: u16,
+    window: u64,
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+    tell: UnboundedSender<Msg>,
+) -> String {
+    let Some(niri) = crate::wm::socket() else {
+        return "no niri".into();
+    };
+    let _ = tell.send(Msg::WindowStream {
+        stream,
+        window,
+        open: true,
+        reason: String::new(),
+    });
+    let places = shared.places.clone();
+    places.open(stream, window);
+    let why = tokio::task::spawn_blocking({
+        let places = places.clone();
+        move || {
+            let mut last = None;
+            let mut first = true;
+            loop {
+                if stop.load(Ordering::Relaxed) || shared.stop.load(Ordering::Relaxed) {
+                    break "closed by the client".to_string();
+                }
+                let (Some(ws), Some(wks)) = (
+                    crate::wm::ask_blocking(&niri, r#""Windows""#),
+                    crate::wm::ask_blocking(&niri, r#""Workspaces""#),
+                ) else {
+                    break "niri went away".into();
+                };
+                let list = ws["Ok"]["Windows"].as_array().cloned().unwrap_or_default();
+                let Some(w) = list.iter().find(|w| w["id"].as_u64() == Some(window)) else {
+                    break "the window closed".into();
+                };
+                let shown = wks["Ok"]["Workspaces"].as_array().is_some_and(|l| {
+                    l.iter().any(|k| {
+                        k["id"] == w["workspace_id"] && k["is_active"].as_bool() == Some(true)
+                    })
+                });
+                let l = &w["layout"];
+                let f = |v: &serde_json::Value, i: usize| v[i].as_f64().unwrap_or(f64::NAN);
+                let (x, y) = (
+                    f(&l["tile_pos_in_workspace_view"], 0) + f(&l["window_offset_in_tile"], 0),
+                    f(&l["tile_pos_in_workspace_view"], 1) + f(&l["window_offset_in_tile"], 1),
+                );
+                let (ww, wh) = (f(&l["window_size"], 0), f(&l["window_size"], 1));
+                let m = places.pointer().and_then(|p| {
+                    let (mx, my) = (f64::from(p.0) - x, f64::from(p.1) - y);
+                    (shown && mx >= 0.0 && my >= 0.0 && mx < ww && my < wh)
+                        .then_some((mx as i32, my as i32))
+                });
+                if m != last || first {
+                    places.sample(stream, m, crate::clock::now_us());
+                    last = m;
+                    first = false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| "the made-up cast failed".into());
+    places.close(stream);
+    why
 }
 
 /// Encode and send the window's pictures until it ends; why it did.
@@ -220,7 +307,12 @@ fn video(
         .get()
         .cloned()
         .unwrap_or_else(|| "/dev/dri/renderD128".into());
-    let mut consumer = match Consumer::new(node, settings.max_fps) {
+    // Where the pointer is in the window, from every buffer: where the window is (place.rs).
+    let on_cursor: crate::cast::OnCursor = {
+        let places = shared.places.clone();
+        Box::new(move |m, at| places.sample(stream, m, at))
+    };
+    let mut consumer = match Consumer::new(node, settings.max_fps, Some(on_cursor)) {
         Ok(c) => c,
         Err(e) => return e,
     };
@@ -243,8 +335,9 @@ fn video(
             break;
         }
         // Not faster than the link drains (the main picture's pacing is shared).
+        // PipeWire keeps running meanwhile: the cursor metadata is wanted at once.
         while out.pacer.backlog_time() > interval && !over() {
-            thread::sleep(Duration::from_millis(1));
+            consumer.pump(Duration::from_millis(1));
         }
         // A keyframe asked for ends the wait only if there is a picture to make it of.
         let have = consumer.last().is_some();
@@ -284,6 +377,11 @@ fn video(
         }
         if key.swap(false, Ordering::Relaxed) {
             enc.request_keyframe();
+        }
+        if id == 0 && consumer.cursors().0 == 0 {
+            eprintln!(
+                "glidecast-server: window stream {stream}: niri sends no cursor metadata (PipeWire older than 1.4.8?): the pointer can't find this window"
+            );
         }
         let packets = match enc.encode(&frame) {
             Ok(p) => p,

@@ -74,7 +74,9 @@ the desktop's notifications (below); the server sets it only if it can watch its
 bus. The byte is full: bits 256 and up are a second byte, appended to Hello (after
 refresh_hz) and to Welcome (after the Ethernet address); absent, 0. Bit 256: strip drags
 (below; with bit 2). Bit 512: single windows (below; with bit 2); the server sets it only if
-niri's screencast service is on its session bus.
+niri's screencast service is on its session bus. Bit 1024: the pointer onto single windows
+as points of their pictures (`WindowPointer`, below; with bit 512); not from a view-only
+server.
 
 ### Session
 
@@ -149,6 +151,7 @@ addition can append fields); an unknown type is an error. Messages are at most 1
 | 66 | Scroll | u8 axis (0 vertical, 1 horizontal), f32 value (≈ pixels, + is down/right), i32 discrete (wheel clicks, 0 for a trackpad) | input |
 | 67 | Key | u32 X keysym, u32 evdev code (0 if unknown), u8 down | input |
 | 68 | StripDrag | u8 gesture, u8 end, f32 total (desktop pixels, + moves the picture right) | input |
+| 69 | WindowPointer | u16 stream, f32 x, f32 y (pixels of that window stream's picture) | input |
 | 96 | CursorShape | u32 serial, u16 hot_x, hot_y, width, height, RGBA premultiplied | cursor |
 | 97 | CursorPosition | f32 x, f32 y, u32 serial (0: hidden) | cursor |
 | 98 | NiriEvent | JSON, to the end: one line of niri's event stream | window manager (kind 6) |
@@ -218,7 +221,7 @@ opens again the ones it shows.
 How the server does it: niri implements `org.gnome.Mutter.ScreenCast` on the session bus
 (what xdg-desktop-portal-gnome calls behind its dialog); the server is the desktop's user, so
 it calls it itself, with no portal and no dialog: `CreateSession`, `RecordWindow
-{window-id, cursor-mode: hidden}`, `Start`, and the stream's `PipeWireStreamAdded` names a
+{window-id, cursor-mode: metadata (2)}`, `Start`, and the stream's `PipeWireStreamAdded` names a
 PipeWire node. Its own PipeWire stream takes the node's buffers: niri's dmabufs, linear (the
 modifier niri fixates from what both sides list), XRGB8888 or ARGB8888, at the window's size
 with what niri draws around it (its shadow: foot's 1257 × 1368 window comes as 1267 × 1378),
@@ -232,6 +235,44 @@ continuously repaints, and is cast, once a second until it is shown again. The c
 stopped (`Session.Stop`) whenever its stream ends; a server killed mid-cast leaves niri an
 inactive cast until niri restarts (niri drops casts with their D-Bus objects, not with the
 caller's connection).
+
+**The pointer onto a window** (feature bit 1024). The client sends the pointer over a window's
+picture as `WindowPointer { stream, x, y }`, a point of that stream's picture; `Button`s and
+`Scroll`s after it happen there, until a `PointerMotion` goes back to desktop coordinates.
+The server finds where niri shows the window, which niri's IPC says only for floating windows
+(26.04's `tile_pos_in_workspace_view` is null for tiled ones; the view's scroll and the bars'
+room decide where they are). The window's cast does say it: it is made with `cursor-mode`
+metadata (2), so every buffer carries an `SPA_META_Cursor`, the pointer's position in the
+window's picture while the pointer is over the window (niri sends a 1 × 1 transparent bitmap,
+position 0, 0, when it leaves or hides), and niri queues a buffer whenever that changes. The
+server put the pointer where it is, so the picture starts at (where it put the pointer) −
+(the metadata's position). The consumer announces `SPA_PARAM_Meta` for the cursor (sizes up
+to a 1024 × 1024 bitmap; niri's is 384 × 384) and reads every buffer's, encoded or not.
+
+- A window's place is *sure* when a buffer agreed with where the pointer was put since niri
+  last said anything that may move windows (`WindowLayoutsChanged`, `WindowFocusChanged`,
+  workspace changes, a window opening or closing or changing its layout; a title changing
+  doesn't). Then a `WindowPointer` is one pointer move, at once.
+- Otherwise, and before every press and scroll unless the newest buffer, after the last move,
+  already has the pointer on that point: the server *places* it. It puts the pointer where
+  the window was (or, not known, at points it probably covers: a floating window's middle,
+  else the middle of the window's tile height in its column across the output, a bit closer
+  than the window is wide, the output's middle first), waits for the next buffer (60 ms; none
+  comes if the pointer went from off the window to off it), and moves again by what the
+  metadata says until the metadata says the pointer is on the point asked for. Before a press
+  or scroll, a window not found on screen (its workspace not shown, or nowhere the guesses
+  went) is focused (niri's `FocusWindow`, which brings it on screen), and once niri has been
+  asked to move it, a place found is checked again a buffer later (it may still be sliding).
+  At most 1.5 s for a press, 0.4 s for a hover; a press that can't be placed is left out, and
+  its release. A hover that can't find the window doesn't look again until niri's next event.
+- The output's transform: niri maps an output-bound absolute pointer (the virtual pointer)
+  through it, so the server injects the panel's point for the screen point it wants.
+
+Each look moves the desktop's pointer; with niri's focus following the pointer, a look that
+passed over other windows ends with `FocusWindow` on this one. A pointer moving over a cast
+window makes the cast queue buffers (the cursor changed) even if the window didn't change:
+each is encoded like any other (a P frame with nothing new is small). Needs PipeWire ≥ 1.4.8
+on the desktop (niri casts the cursor embedded otherwise; the server says so).
 
 ## Video datagrams
 

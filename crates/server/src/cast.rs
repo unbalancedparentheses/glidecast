@@ -13,6 +13,11 @@
 //! it does the output's captures (capture.rs, encode.rs). niri queues a buffer only when the
 //! window changed, as fast as the output refreshes, so a still window costs nothing.
 //!
+//! The cast carries the pointer as metadata (`cursor-mode` 2): each buffer says where the
+//! pointer is in the window's picture while it is over the window, which is how the server
+//! learns where a tiled window is on screen (place.rs). niri queues a buffer whenever that
+//! changes, so a pointer moving over the window makes frames even if the window doesn't.
+//!
 //! The session ends when we stop it, when niri does (the window closed), or when our
 //! PipeWire stream goes away; niri drops a session's cast when its D-Bus object goes, not
 //! when the caller's connection does, so a server killed mid-cast leaves niri an inactive one.
@@ -104,8 +109,9 @@ pub async fn open(window: u64) -> Result<Cast> {
     let result = async {
         let mut props: HashMap<&str, DValue> = HashMap::new();
         props.insert("window-id", DValue::U64(window));
-        // Hidden: the client draws its own pointer.
-        props.insert("cursor-mode", DValue::U32(0));
+        // Metadata: not drawn (the client draws its own pointer), but where it is in the
+        // window's picture comes with each buffer (place.rs).
+        props.insert("cursor-mode", DValue::U32(2));
         let reply = conn
             .call_method(Some(DEST), &session, Some(SESSION), "RecordWindow", &(props,))
             .await
@@ -204,6 +210,10 @@ struct Held {
     at_us: u64,
 }
 
+/// Where the pointer is in the window's picture as a buffer says (None: not over the window,
+/// or hidden), and when we had the buffer (µs).
+pub type OnCursor = Box<dyn Fn(Option<(i32, i32)>, u64)>;
+
 #[derive(Default)]
 struct PwState {
     format: Option<Format>,
@@ -216,6 +226,11 @@ struct PwState {
     /// The stream failed or was unlinked: why.
     ended: Option<String>,
     streaming: bool,
+    /// The pointer's bitmap as the last buffer that had one said: visible or not (niri sends
+    /// a 1 × 1 transparent one when the pointer leaves the window or hides).
+    cursor_shown: Option<bool>,
+    /// Buffers that had cursor metadata, and those of them with the pointer over the window.
+    cursors: (u64, u64),
 }
 
 pub struct Consumer {
@@ -225,6 +240,19 @@ pub struct Consumer {
     stream: pw::stream::StreamRc,
     _listener: pw::stream::StreamListener<()>,
     state: Rc<RefCell<PwState>>,
+}
+
+impl Consumer {
+    /// Buffers that had cursor metadata, and those with the pointer over the window.
+    pub fn cursors(&self) -> (u64, u64) {
+        self.state.borrow().cursors
+    }
+
+    /// Let PipeWire run for up to `d` (buffers taken, cursor metadata read) without waiting
+    /// for a picture.
+    pub fn pump(&self, d: Duration) {
+        self.mainloop.loop_().iterate(d);
+    }
 }
 
 pub enum Next<'a> {
@@ -318,6 +346,82 @@ fn enum_format(max_fps: u32) -> Vec<u8> {
     pod_bytes(Value::Object(obj))
 }
 
+/// The cursor metadata we take: room for a bitmap of up to 1024 × 1024 (niri's are 384 ×
+/// 384; we read only the position, and whether there is a pointer).
+fn cursor_meta_param() -> Vec<u8> {
+    let size = |w: i32, h: i32| {
+        (std::mem::size_of::<spa::sys::spa_meta_cursor>()
+            + std::mem::size_of::<spa::sys::spa_meta_bitmap>()) as i32
+            + w * h * 4
+    };
+    let obj = spa::pod::Object {
+        type_: SpaTypes::ObjectParamMeta.as_raw(),
+        id: spa::param::ParamType::Meta.as_raw(),
+        properties: vec![
+            Property {
+                key: spa::sys::SPA_PARAM_META_type,
+                flags: PropertyFlags::empty(),
+                value: Value::Id(spa::utils::Id(spa::sys::SPA_META_Cursor)),
+            },
+            Property {
+                key: spa::sys::SPA_PARAM_META_size,
+                flags: PropertyFlags::empty(),
+                value: Value::Choice(ChoiceValue::Int(Choice(
+                    ChoiceFlags::empty(),
+                    ChoiceEnum::Range {
+                        default: size(64, 64),
+                        min: size(1, 1),
+                        max: size(1024, 1024),
+                    },
+                ))),
+            },
+        ],
+    };
+    pod_bytes(Value::Object(obj))
+}
+
+/// A buffer's cursor metadata: Some(where the pointer is, if over the window and shown)
+/// when it has any. `shown` is what the last bitmap said (a buffer whose bitmap didn't
+/// change has none).
+///
+/// # Safety
+/// `buf` is a buffer dequeued from the stream and not yet given back.
+unsafe fn cursor_of(
+    buf: *mut pw::sys::pw_buffer,
+    shown: &mut Option<bool>,
+) -> Option<Option<(i32, i32)>> {
+    use spa::sys::{SPA_META_Cursor, spa_meta, spa_meta_bitmap, spa_meta_cursor};
+    unsafe {
+        let sb = (*buf).buffer;
+        let metas: &[spa_meta] = if (*sb).metas.is_null() || (*sb).n_metas == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts((*sb).metas, (*sb).n_metas as usize)
+        };
+        let meta = metas.iter().find(|m| {
+            m.type_ == SPA_META_Cursor
+                && m.size as usize >= std::mem::size_of::<spa_meta_cursor>()
+                && !m.data.is_null()
+        })?;
+        let c = &*(meta.data as *const spa_meta_cursor);
+        if c.id == 0 {
+            return None; // no news of the pointer in this one
+        }
+        let off = c.bitmap_offset as usize;
+        if off >= std::mem::size_of::<spa_meta_cursor>()
+            && off + std::mem::size_of::<spa_meta_bitmap>() <= meta.size as usize
+        {
+            let b = &*((meta.data as *const u8).add(off) as *const spa_meta_bitmap);
+            // niri's "no pointer" is a 1 × 1 transparent bitmap (or none at all).
+            *shown = Some(b.offset != 0 && b.size.width > 1 && b.size.height > 1);
+        }
+        let at = (c.position.x, c.position.y);
+        // Before any bitmap: niri puts a pointer that isn't over the window at 0, 0.
+        let over = shown.unwrap_or(at != (0, 0));
+        Some(over.then_some(at))
+    }
+}
+
 /// Buffers as dmabufs (niri allocates them; we only say what we take).
 fn buffers_param() -> Vec<u8> {
     let obj = spa::pod::Object {
@@ -355,7 +459,7 @@ fn drm_fourcc(f: spa::param::video::VideoFormat) -> Option<u32> {
 
 impl Consumer {
     /// Take PipeWire node `node` (a cast's), at most `max_fps` frames a second.
-    pub fn new(node: u32, max_fps: u32) -> Result<Consumer> {
+    pub fn new(node: u32, max_fps: u32, on_cursor: Option<OnCursor>) -> Result<Consumer> {
         static INIT: std::sync::Once = std::sync::Once::new();
         INIT.call_once(pw::init);
         let e = |what: &'static str| move |e: pw::Error| format!("pipewire: {what}: {e}");
@@ -417,9 +521,9 @@ impl Consumer {
                         eprintln!("glidecast-server: window cast format {f:?}");
                     }
                     state.borrow_mut().format = Some(f);
-                    let b = buffers_param();
-                    if let Some(p) = Pod::from_bytes(&b) {
-                        let _ = stream.update_params(&mut [p]);
+                    let (b, c) = (buffers_param(), cursor_meta_param());
+                    if let (Some(b), Some(c)) = (Pod::from_bytes(&b), Pod::from_bytes(&c)) {
+                        let _ = stream.update_params(&mut [b, c]);
                     }
                 }
             })
@@ -443,6 +547,16 @@ impl Consumer {
                         let b = unsafe { stream.dequeue_raw_buffer() };
                         if b.is_null() {
                             break;
+                        }
+                        // Where the pointer is, from every buffer (even one not encoded).
+                        let mut shown = s.cursor_shown;
+                        if let Some(at) = unsafe { cursor_of(b, &mut shown) } {
+                            s.cursor_shown = shown;
+                            s.cursors.0 += 1;
+                            s.cursors.1 += u64::from(at.is_some());
+                            if let Some(f) = &on_cursor {
+                                f(at, clock::now_us());
+                            }
                         }
                         let good = unsafe {
                             let sb = (*b).buffer;
@@ -587,7 +701,7 @@ pub fn probe(window: u64, secs: f64, max_fps: u32) -> Result<()> {
     eprintln!("window {window}: cast as PipeWire node {}", cast.node);
     // Whatever happens below (a panic too), the cast is stopped after.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let mut c = Consumer::new(cast.node, max_fps)?;
+        let mut c = Consumer::new(cast.node, max_fps, None)?;
         let start = Instant::now();
         let end = start + Duration::from_secs_f64(secs);
         let mut times = vec![];
@@ -634,9 +748,11 @@ pub fn probe(window: u64, secs: f64, max_fps: u32) -> Result<()> {
                 .map(|v| v.round())
         };
         let span = times.last().copied().unwrap_or(0.0) - times.first().copied().unwrap_or(0.0);
+        let (cursors, over) = c.cursors();
         println!(
             "window {window}: {n} frames, {:.1}/s, first after {:?} ms, sizes {sizes:?}; gaps ms \
-             p10 {:?} p50 {:?} p90 {:?} max {:?}{}",
+             p10 {:?} p50 {:?} p90 {:?} max {:?}; cursor metadata in {cursors} buffers, \
+             the pointer over the window in {over}{}",
             if span > 0.0 {
                 (n - 1) as f64 / span
             } else {

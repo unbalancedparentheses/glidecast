@@ -36,7 +36,8 @@ sideways forever, seen from a MacBook.
 - **Desktop (server):** Linux with a Wayland compositor that has `wlr-screencopy` and the
   virtual pointer/keyboard protocols (niri, sway, Hyprland, river, …), and a GPU with VAAPI
   encoding (AMD or Intel; tested on a Radeon RX 9060 XT). The bar needs niri for now, and
-  single windows niri's screencast service (built in by default) and PipeWire.
+  single windows niri's screencast service (built in by default) and PipeWire (1.4.8 or
+  later for the pointer in them).
 - **Viewer (client):** macOS is the main target (trackpad pinch, double tap, ProMotion,
   hardware decode with VideoToolbox). Linux and Windows build and run, without pinch.
 - **Network:** anything; a Tailscale or other WireGuard tunnel between the two is the
@@ -120,9 +121,10 @@ casts the window wherever it is, on screen, scrolled off the strip or on another
 Focusing the Mac window has niri focus the window, so keys go to it; resizing it sets the
 window's width (it stays where it is in its column) and the Mac window takes the height niri
 gives it. A window niri isn't showing repaints about once a second (niri throttles hidden
-windows) until it is shown. The pointer reaches a floating window; in a tiled one a click
-only focuses it for now (niri doesn't say where a tiled window is on the screen). The Mac
-window closes with the window.
+windows) until it is shown. The pointer works in it, tiled or floating, while it is the
+focused Mac window: the server finds where niri shows the window from its cast (where niri
+says the pointer is in the window's picture), and a click on a window that isn't on screen
+has niri bring it on first. The Mac window closes with the window.
 
 Every other key goes to the desktop, ⌘ as Super (niri's Mod), as the character the Mac's
 layout types: dead keys and the layout's own letters arrive composed (´ then a is á; a
@@ -174,9 +176,8 @@ On a metered network (a phone's hotspot, Low Data Mode) the Mac caps the video a
 
 A workspace come back to shows at once from a picture cache (each side keeps the last exact
 picture of the workspaces left), and a sideways swipe drags niri's strip, drawn under the
-fingers at once. Single windows come in Mac windows of their own. Next, in order: loss
-recovery without keyframes, adapters for sway and Hyprland, and the pointer in single tiled
-windows. See [ROADMAP.md](ROADMAP.md).
+fingers at once. Single windows come in Mac windows of their own, the pointer in them. Next,
+in order: loss recovery without keyframes, and adapters for sway and Hyprland. See [ROADMAP.md](ROADMAP.md).
 
 ## Numbers
 

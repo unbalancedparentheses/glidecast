@@ -7,9 +7,12 @@
 //!   the screen. Resizing the Mac window sets the niri window's width (`SetWindowWidth`;
 //!   a tiled window stays where it is in its column) and the Mac window takes the window's
 //!   height as niri draws it; a floating window's height follows the Mac window too.
-//! - Focusing it has niri focus the window, so keys go to it. The pointer maps onto the
-//!   window where niri says where it is: floating windows. niri 26.04 says nothing of where a
-//!   tiled window sits on the screen, so a click in a tiled window's view only focuses it.
+//! - Focusing it has niri focus the window, so keys go to it. The pointer, while it is the
+//!   focused Mac window (or a button is held in it), goes to the server as a point of the
+//!   window's picture (feature::WINDOW_POINTER): the server finds where niri shows the
+//!   window, tiled or floating, and puts the desktop's pointer there; a click on a window
+//!   that isn't on screen has niri bring it on first. An older server takes the pointer onto
+//!   floating windows only (niri says where they are), a click elsewhere only focusing.
 //! - It closes when the window does (or niri stops casting it); closing it ends the stream.
 
 use std::sync::Arc;
@@ -192,19 +195,36 @@ impl WinView {
         self.resized.map(|(_, at)| at + RESIZE_SETTLE)
     }
 
-    /// Where the pointer is on the desktop (its pixels), if niri says where the window is: a
-    /// floating window on its output's shown workspace. None elsewhere, or off the window.
-    pub fn to_desk(&self, w: &niri::Window, shown: bool) -> Option<(f64, f64)> {
+    /// Where the pointer is in the picture (its pixels), None off it.
+    pub fn to_picture(&self) -> Option<(f64, f64)> {
         let (pw, ph) = self.size?;
-        let tile = w.tile_pos.filter(|_| shown)?;
-        let inner = self.window.inner_size();
-        let (rect, per) = fit((pw, ph), inner)?;
+        let (rect, per) = fit((pw, ph), self.window.inner_size())?;
         let s = self.window.scale_factor();
-        let (px, py) = (
+        to_picture((self.cursor.x * s, self.cursor.y * s), rect, per, (pw, ph))
+    }
+
+    /// The picture's pixel nearest the pointer (a drag gone past its edge).
+    pub fn to_picture_edge(&self) -> Option<(f64, f64)> {
+        let (pw, ph) = self.size?;
+        let (rect, per) = fit((pw, ph), self.window.inner_size())?;
+        let s = self.window.scale_factor();
+        let (x, y) = (
             (self.cursor.x * s - rect[0]) * per,
             (self.cursor.y * s - rect[1]) * per,
         );
-        to_desk((px, py), (pw, ph), w.window_size, tile, w.offset_in_tile)
+        Some((
+            x.clamp(0.0, f64::from(pw) - 1.0),
+            y.clamp(0.0, f64::from(ph) - 1.0),
+        ))
+    }
+
+    /// Where the pointer is on the desktop (its pixels), if niri says where the window is: a
+    /// floating window on its output's shown workspace. None elsewhere, or off the window.
+    /// (For a server without feature::WINDOW_POINTER, which finds any window itself.)
+    pub fn to_desk(&self, w: &niri::Window, shown: bool) -> Option<(f64, f64)> {
+        let tile = w.tile_pos.filter(|_| shown)?;
+        let p = self.to_picture()?;
+        to_desk(p, self.size?, w.window_size, tile, w.offset_in_tile)
     }
 
     pub fn set_title(&self, w: &niri::Window) {
@@ -232,6 +252,13 @@ fn fit(size: (u32, u32), inner: PhysicalSize<u32>) -> Option<([f64; 4], f64)> {
     let (dw, dh) = (w * k, h * k);
     let (x, y) = (((iw - dw) / 2.0).round(), ((ih - dh) / 2.0).round());
     Some(([x, y, x + dw, y + dh], 1.0 / k))
+}
+
+/// Device pixel `d` of a Mac window whose picture (`size` pixels) is drawn in `rect` at `per`
+/// picture pixels per device pixel, as a picture pixel; None off the picture.
+fn to_picture(d: (f64, f64), rect: [f64; 4], per: f64, size: (u32, u32)) -> Option<(f64, f64)> {
+    let (x, y) = ((d.0 - rect[0]) * per, (d.1 - rect[1]) * per);
+    (x >= 0.0 && y >= 0.0 && x < f64::from(size.0) && y < f64::from(size.1)).then_some((x, y))
 }
 
 /// A picture pixel `p` of a window cast `pic` pixels large, as a desktop position: the
@@ -269,6 +296,33 @@ mod tests {
         assert_eq!(per, 2.0);
         assert_eq!(r, [250.0, 0.0, 750.0, 500.0]);
         assert!(fit((0, 10), PhysicalSize::new(10, 10)).is_none());
+    }
+
+    #[test]
+    fn mac_window_points_to_picture_points() {
+        // 1:1, the picture filling the window.
+        let (r, per) = fit((1266, 1378), PhysicalSize::new(1266, 1378)).unwrap();
+        assert_eq!(
+            to_picture((0.0, 0.0), r, per, (1266, 1378)),
+            Some((0.0, 0.0))
+        );
+        assert_eq!(
+            to_picture((1265.0, 1377.0), r, per, (1266, 1378)),
+            Some((1265.0, 1377.0))
+        );
+        // A retina window half the picture's size, letterboxed sideways.
+        let (r, per) = fit((1000, 1000), PhysicalSize::new(1000, 500)).unwrap();
+        assert_eq!(
+            to_picture((250.0, 0.0), r, per, (1000, 1000)),
+            Some((0.0, 0.0))
+        );
+        assert_eq!(
+            to_picture((500.0, 250.0), r, per, (1000, 1000)),
+            Some((500.0, 500.0))
+        );
+        // In the bars beside it: off the picture.
+        assert_eq!(to_picture((100.0, 100.0), r, per, (1000, 1000)), None);
+        assert_eq!(to_picture((800.0, 100.0), r, per, (1000, 1000)), None);
     }
 
     #[test]

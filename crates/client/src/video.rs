@@ -5,7 +5,7 @@
 //! frames into pictures and leaves only the newest in a slot for the window, which draws it
 //! as soon as it is told: no queue between decode and the screen.
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -76,20 +76,28 @@ pub fn region_of(regions: &Regions, stream: u16, frame: u32) -> Option<[u32; 4]>
 pub struct Sender {
     tx: UnboundedSender<Msg>,
     dry: bool,
-    /// The last pointer position and buttons sent: only changes go out.
-    last: Mutex<(f32, f32, u8)>,
+    /// The last pointer position (0: desktop pixels, else a window stream's picture pixels)
+    /// and buttons sent: only changes go out.
+    last: Mutex<(u16, f32, f32, u8)>,
     /// The desktop's size (width << 16 | height), updated on a reconnect.
     size: Arc<AtomicU32>,
     /// The server drags niri's strip (feature::STRIP), as of the last Welcome.
     strip: Arc<AtomicBool>,
-    /// The server streams single windows (feature::WINDOWS), as of the last Welcome.
-    windows: Arc<AtomicBool>,
+    /// The server streams single windows (feature::WINDOWS) and takes the pointer onto
+    /// them (feature::WINDOW_POINTER), as of the last Welcome: those feature bits.
+    windows: Arc<AtomicU16>,
 }
 
 impl Sender {
     /// Whether single windows can be streamed ([`Sender::window_open`]).
     pub fn windows(&self) -> bool {
-        self.windows.load(Ordering::Relaxed)
+        self.windows.load(Ordering::Relaxed) & feature::WINDOWS != 0
+    }
+
+    /// Whether the pointer goes onto single windows as points of their pictures
+    /// ([`Sender::window_pointer`]), the server finding where they are.
+    pub fn window_pointer_ok(&self) -> bool {
+        self.windows.load(Ordering::Relaxed) & feature::WINDOW_POINTER != 0
     }
 
     /// Stream niri window `window` on its own (answered by [`WinNews`]).
@@ -127,11 +135,30 @@ impl Sender {
             y.clamp(0.0, (h - 1.0).max(0.0)) as f32,
         );
         let mut last = self.last.lock().unwrap();
-        if (x, y) != (last.0, last.1) {
+        if (0, x, y) != (last.0, last.1, last.2) {
             self.send(Msg::PointerMotion { x, y });
         }
-        let pressed = buttons & !last.2;
-        let released = last.2 & !buttons;
+        self.buttons(last.3, buttons);
+        *last = (0, x, y, buttons);
+    }
+
+    /// The pointer at pixel (x, y) of window stream `stream`'s picture, with `buttons` held
+    /// (as [`Sender::pointer`]); the server puts it on that point of the window wherever niri
+    /// shows it (feature::WINDOW_POINTER).
+    pub fn window_pointer(&self, stream: u16, x: f64, y: f64, buttons: u8) {
+        let (x, y) = (x.max(0.0) as f32, y.max(0.0) as f32);
+        let mut last = self.last.lock().unwrap();
+        if (stream, x, y) != (last.0, last.1, last.2) {
+            self.send(Msg::WindowPointer { stream, x, y });
+        }
+        self.buttons(last.3, buttons);
+        *last = (stream, x, y, buttons);
+    }
+
+    /// Buttons and wheel clicks from what was held (`was`) to `buttons`.
+    fn buttons(&self, was: u8, buttons: u8) {
+        let pressed = buttons & !was;
+        let released = was & !buttons;
         for (bit, code) in [(1, button::LEFT), (2, button::MIDDLE), (4, button::RIGHT)] {
             if pressed & bit != 0 {
                 self.send(Msg::Button { code, down: true });
@@ -149,7 +176,6 @@ impl Sender {
                 });
             }
         }
-        *last = (x, y, buttons);
     }
 
     /// Show me `source` (desktop pixels: x, y, w, h) at `width` × `height` pixels.
@@ -256,7 +282,7 @@ pub fn connect(
     let clock = Arc::new(Mutex::new(ClockSync::default()));
     let size = Arc::new(AtomicU32::new(0));
     let strip = Arc::new(AtomicBool::new(false));
-    let windows = Arc::new(AtomicBool::new(false));
+    let windows = Arc::new(AtomicU16::new(0));
     let wins: WinSlots = Arc::default();
     let regions: Regions = Arc::default();
     let lossless: crate::tiles::Shared = Arc::default();
@@ -322,7 +348,7 @@ pub fn connect(
     let sender = Arc::new(Sender {
         tx: in_tx,
         dry,
-        last: Mutex::new((-1.0, -1.0, 0)),
+        last: Mutex::new((0, -1.0, -1.0, 0)),
         size,
         strip,
         windows,
@@ -359,7 +385,7 @@ struct Net {
     clock: Arc<Mutex<ClockSync>>,
     size: Arc<AtomicU32>,
     strip: Arc<AtomicBool>,
-    windows: Arc<AtomicBool>,
+    windows: Arc<AtomicU16>,
     wins: WinSlots,
     on_window: Arc<dyn Fn(WinNews) + Send + Sync>,
     regions: Regions,
@@ -606,7 +632,7 @@ impl Net {
         }
         // Single windows as streams of their own unless GLIDECAST_WINDOWS=0.
         if std::env::var_os("GLIDECAST_WINDOWS").is_none_or(|v| v != "0") {
-            features |= feature::WINDOWS;
+            features |= feature::WINDOWS | feature::WINDOW_POINTER;
         }
         let hello = Msg::Hello {
             version: wire::VERSION,
@@ -645,8 +671,10 @@ impl Net {
                     wm = f & features & feature::WINDOW_MANAGER != 0;
                     self.strip
                         .store(f & features & feature::STRIP != 0, Ordering::Relaxed);
-                    self.windows
-                        .store(f & features & feature::WINDOWS != 0, Ordering::Relaxed);
+                    self.windows.store(
+                        f & features & (feature::WINDOWS | feature::WINDOW_POINTER),
+                        Ordering::Relaxed,
+                    );
                 }
                 Some(Msg::StreamStart {
                     codec: c,

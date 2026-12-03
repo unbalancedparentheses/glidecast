@@ -308,13 +308,29 @@ windows" (feature bit 512).
 - [x] Focus: a Mac window focused asks niri `FocusWindow`, so keys go to it (they go to
       niri's focused window as from the desktop's window). Not tried live (it would move the
       live desktop's focus).
-- [ ] Pointer: mapped onto the window only where niri says where it is, floating windows
-      (unit-tested, not tried live); a click in a tiled window's view only focuses it. A
-      centred column's place can't be worked out reliably (a bar's exclusive zone shifts it:
-      here 48 px at the top, so tiles start at 60, not the 36 an even split gives). The way
-      to make it exact: cast with `cursor-mode` metadata, move the pointer once to a known
-      place on the output and read back where niri puts it relative to the window's
-      picture (only while it is over the window).
+- [x] Pointer, tiled windows too (feature bit 1024; crates/server/src/place.rs). A centred
+      column's place can't be worked out from IPC (a bar's exclusive zone shifts it: here
+      48 px at the top, so tiles start at 60, not the 36 an even split gives), so the server
+      measures it: the cast has `cursor-mode` metadata, each buffer saying where the pointer
+      is in the window's picture; the server put the pointer, so the picture starts at the
+      difference. The client sends points of the picture (`WindowPointer`, only from the
+      focused Mac window, so niri's focus-follows-mouse doesn't take the keys elsewhere);
+      the server moves by what the metadata says until it says the pointer is on the point,
+      before every press and scroll (unless the last buffer already says so), and hovers go
+      straight there while the place is sure (no niri event that may move windows since).
+      Not found on screen, a click first has niri focus the window (bringing it on) and is
+      checked again a buffer later, as niri slides it. Tested: the search (unit tests with a
+      simulated niri: a tiled window under a 48 px bar, a stale buffer, a window scrolled
+      since, off screen and sliding on, another workspace, a point off the output); and
+      end to end on a nested niri (scripts/test-window-pointer.sh: the probe clicks four
+      points of a floating wev on a workspace not shown; the server brings it on and every
+      press lands on its point, wev says) with made-up metadata (`GLIDECAST_TEST_CURSOR=niri`:
+      a nested niri can't cast), which also showed that niri maps the virtual pointer through
+      the output's transform (the nested output is Flipped180; now undone). On the live
+      session, read-only (`window-probe`): niri 26.04 with PipeWire 1.6 takes the metadata
+      param and the first buffer of a cast carries the cursor. Not tried live (it would move
+      the live pointer): a click or hover in a tiled window's Mac window, the sweep when the
+      place isn't known, the slide after focusing.
 - [x] Size, width only: the Mac window resized sets the niri window's width
       (`SetWindowWidth`, its own width: the Mac window's less the shadow margins) once the
       drag has stopped for 150 ms; a tiled window stays in its column; the Mac window then

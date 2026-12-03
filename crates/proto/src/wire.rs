@@ -148,6 +148,12 @@ pub mod feature {
     /// window screencast), and a main stream that may be paused (a [`super::Msg::Viewport`]
     /// of 0 × 0 pixels). The server offers it only if it can reach niri's screencast service.
     pub const WINDOWS: u16 = 512;
+    /// With WINDOWS: the pointer over a single window's picture goes to the desktop as a
+    /// point of that picture ([`super::Msg::WindowPointer`]); the server finds where niri
+    /// shows the window (its cast's cursor metadata) and puts the pointer there, bringing
+    /// the window on screen first for a click if it must. Without it, only floating windows
+    /// take the pointer (the client maps them; niri says where they are).
+    pub const WINDOW_POINTER: u16 = 1024;
 }
 
 /// The main picture's stream: the client's viewport.
@@ -732,6 +738,16 @@ pub enum Msg {
         end: bool,
         total: f32,
     },
+    /// The pointer over window stream `stream`'s picture at (x, y), its pixels
+    /// (`feature::WINDOW_POINTER`). The server puts the desktop's pointer on that point of the
+    /// window wherever niri shows it; buttons and scrolls that follow happen there (before a
+    /// press or a scroll the server makes sure the pointer is on that point, bringing the
+    /// window on screen if it must). A `PointerMotion` goes back to desktop coordinates.
+    WindowPointer {
+        stream: u16,
+        x: f32,
+        y: f32,
+    },
 
     // Cursor, server to client.
     /// The cursor's look: `width` × `height` RGBA (premultiplied), the hotspot inside it.
@@ -786,6 +802,7 @@ impl Msg {
             Msg::Scroll { .. } => 66,
             Msg::Key { .. } => 67,
             Msg::StripDrag { .. } => 68,
+            Msg::WindowPointer { .. } => 69,
             Msg::CursorShape { .. } => 96,
             Msg::CursorPosition { .. } => 97,
             Msg::NiriEvent(_) => 98,
@@ -1010,6 +1027,11 @@ impl Msg {
                 w.push(*end as u8);
                 put32(&mut w, total.to_bits());
             }
+            Msg::WindowPointer { stream, x, y } => {
+                put16(&mut w, *stream);
+                put32(&mut w, x.to_bits());
+                put32(&mut w, y.to_bits());
+            }
             Msg::CursorShape {
                 serial,
                 hot_x,
@@ -1204,6 +1226,11 @@ impl Msg {
                 gesture: r.u8()?,
                 end: r.u8()? != 0,
                 total: f32::from_bits(r.u32()?),
+            },
+            69 => Msg::WindowPointer {
+                stream: r.u16()?,
+                x: f32::from_bits(r.u32()?),
+                y: f32::from_bits(r.u32()?),
             },
             96 => {
                 let serial = r.u32()?;
@@ -1497,6 +1524,11 @@ mod tests {
         roundtrip(Msg::Ping { client_us: 1 << 40 });
         roundtrip(Msg::WindowOpen { window: 1 << 33 });
         roundtrip(Msg::WindowClose { stream: 3 });
+        roundtrip(Msg::WindowPointer {
+            stream: 4,
+            x: 12.5,
+            y: 1300.0,
+        });
         roundtrip(Msg::WindowStream {
             stream: 2,
             window: 41,

@@ -28,6 +28,8 @@ use wayland_protocols_wlr::virtual_pointer::v1::client::{
 };
 use xkbcommon::xkb;
 
+use crate::place::{self, P, Places};
+
 /// The virtual keyboard's keymap, and where each keysym is on it.
 #[derive(Clone)]
 pub struct Keymap {
@@ -181,6 +183,109 @@ pub struct Injector {
     dragged: Option<u8>,
     /// When each drag movement went to the compositor, for the video thread to tag frames.
     pub strip: Option<Arc<Mutex<glidecast_proto::strip::Log>>>,
+    /// The pointer onto single windows (feature::WINDOW_POINTER).
+    pub windows: Option<WindowInput>,
+}
+
+/// The pointer onto single windows wherever niri shows them (feature::WINDOW_POINTER;
+/// place.rs): the client says which point of which window's picture, the server finds where
+/// that is on the output.
+pub struct WindowInput {
+    places: Arc<Places>,
+    /// niri's socket: where windows are (guesses), and focusing one.
+    niri: std::path::PathBuf,
+    /// The window point the pointer was sent to last (stream, picture pixel); None once a
+    /// `PointerMotion` (desktop coordinates) came.
+    target: Option<(u16, P)>,
+    /// Presses not made (the window couldn't be found): their releases aren't either.
+    dropped: Vec<u32>,
+    /// Windows a hover couldn't find, and niri's events count then: not looked for again
+    /// on hovers until niri says something moved.
+    lost: HashMap<u16, u64>,
+    /// The output's transform: the virtual pointer's points are in the panel's orientation,
+    /// places on the screen (and in the casts) aren't (a nested niri's is upside down).
+    transform: place::Transform,
+}
+
+impl WindowInput {
+    /// For output `output` (niri's name for it).
+    pub fn new(places: Arc<Places>, niri: std::path::PathBuf, output: &str) -> WindowInput {
+        let transform = crate::wm::ask_blocking(&niri, r#""Outputs""#)
+            .and_then(|o| {
+                o["Ok"]["Outputs"][output]["logical"]["transform"]
+                    .as_str()
+                    .map(place::Transform::parse)
+            })
+            .unwrap_or_default();
+        WindowInput {
+            places,
+            niri,
+            target: None,
+            dropped: vec![],
+            lost: HashMap::new(),
+            transform,
+        }
+    }
+}
+
+/// How long a look for a window may take: a click (which may bring the window on screen,
+/// niri sliding it there) and a hover.
+const PLACE_CLICK: Duration = Duration::from_millis(1500);
+const PLACE_HOVER: Duration = Duration::from_millis(400);
+/// How long to wait for the window's cast to say where the pointer is after a move: a few of
+/// niri's frames (none comes if the pointer went from off the window to off it).
+const LOOK: Duration = Duration::from_millis(60);
+
+/// The real desktop, for [`place::place`].
+struct Live<'a> {
+    inj: &'a mut Injector,
+    places: Arc<Places>,
+    niri: std::path::PathBuf,
+    stream: u16,
+    window: u64,
+    seq: u64,
+    until: Instant,
+    puts: u32,
+}
+
+impl place::Desk for Live<'_> {
+    fn size(&self) -> (i32, i32) {
+        (self.inj.size.0 as i32, self.inj.size.1 as i32)
+    }
+
+    fn put(&mut self, p: P) {
+        self.inj.put_on_screen(p);
+        self.puts += 1;
+        // Once niri has the move, buffers it renders show it.
+        let _ = self.inj.queue.roundtrip(&mut self.inj.globals);
+        self.seq = self.places.seq(self.stream);
+    }
+
+    fn look(&mut self) -> Option<Option<P>> {
+        self.places
+            .wait(self.stream, self.seq, LOOK)
+            .or_else(|| self.places.current(self.stream))
+    }
+
+    fn focus(&mut self) {
+        let json = format!(r#"{{"Action":{{"FocusWindow":{{"id":{}}}}}}}"#, self.window);
+        let _ = crate::wm::ask_blocking(&self.niri, &json);
+        // niri starts sliding it on at its next frame.
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    fn guesses(&mut self) -> (Vec<P>, bool) {
+        let windows = crate::wm::ask_blocking(&self.niri, r#""Windows""#);
+        let workspaces = crate::wm::ask_blocking(&self.niri, r#""Workspaces""#);
+        match (windows, workspaces) {
+            (Some(w), Some(ws)) => place::guesses(&w, &ws, self.window, self.size()),
+            _ => (vec![], true),
+        }
+    }
+
+    fn expired(&self) -> bool {
+        Instant::now() >= self.until
+    }
 }
 
 /// Super (niri's Mod), left and right.
@@ -277,6 +382,7 @@ impl Injector {
             drag: None,
             dragged: None,
             strip: None,
+            windows: None,
         })
     }
 
@@ -370,8 +476,7 @@ impl Injector {
     }
 
     pub fn handle(&mut self, m: &Msg) {
-        let t = self.time();
-        if self.verbose && !matches!(m, Msg::PointerMotion { .. }) {
+        if self.verbose && !matches!(m, Msg::PointerMotion { .. } | Msg::WindowPointer { .. }) {
             let mods = self.state.serialize_mods(xkb::STATE_MODS_EFFECTIVE);
             eprintln!(
                 "glidecast-server: input: {m:?} (pointer at {:?}, keys down {:?}, buttons {:?}, mods {mods:#x})",
@@ -388,11 +493,17 @@ impl Injector {
                 let (w, h) = self.size;
                 let x = x.clamp(0.0, w.saturating_sub(1) as f32) as u32;
                 let y = y.clamp(0.0, h.saturating_sub(1) as f32) as u32;
-                self.at = (x, y);
-                self.pointer.motion_absolute(t, x, y, w, h);
-                self.pointer.frame();
+                if let Some(wi) = &mut self.windows {
+                    wi.target = None;
+                }
+                self.put(x, y);
             }
+            Msg::WindowPointer { stream, x, y } => self.window_pointer(stream, x, y),
             Msg::Button { code, down } => {
+                if !self.window_button(code, down) {
+                    return;
+                }
+                let t = self.time(); // after looking for the window, maybe
                 if down {
                     self.buttons.push(code);
                 } else {
@@ -411,6 +522,10 @@ impl Injector {
                 value,
                 discrete,
             } => {
+                if !self.window_ready() {
+                    return;
+                }
+                let t = self.time();
                 let a = if axis == 0 {
                     wl_pointer::Axis::VerticalScroll
                 } else {
@@ -439,6 +554,144 @@ impl Injector {
         }
     }
 
+    /// Put the pointer at (x, y), desktop pixels.
+    fn put(&mut self, x: u32, y: u32) {
+        let (w, h) = self.size;
+        self.at = (x, y);
+        self.pointer.motion_absolute(self.time(), x, y, w, h);
+        self.pointer.frame();
+        if let Some(wi) = &self.windows {
+            let on = wi
+                .transform
+                .screen((x as i32, y as i32), (w as i32, h as i32));
+            wi.places.moved(on, crate::clock::now_us());
+        }
+    }
+
+    /// Put the pointer at `p` on the screen (where niri shows it: the output's transform
+    /// undone), if that is on the output.
+    fn put_on_screen(&mut self, p: P) {
+        let (w, h) = (self.size.0 as i32, self.size.1 as i32);
+        if p.0 < 0 || p.1 < 0 || p.0 >= w || p.1 >= h {
+            return;
+        }
+        let t = self
+            .windows
+            .as_ref()
+            .map(|wi| wi.transform)
+            .unwrap_or_default();
+        let q = t.inject(p, (w, h));
+        self.put(q.0.clamp(0, w) as u32, q.1.clamp(0, h) as u32);
+    }
+
+    /// The pointer over point (x, y) of window stream `stream`'s picture: where the window is
+    /// on screen, if that is sure (or a drag goes on: where it was); else looked for, unless
+    /// a hover already failed to find it since niri last moved something.
+    fn window_pointer(&mut self, stream: u16, x: f32, y: f32) {
+        let Some(wi) = &mut self.windows else { return };
+        let p = (x.round() as i32, y.round() as i32);
+        wi.target = Some((stream, p));
+        let known = wi.places.offset(stream);
+        let dragging = !self.buttons.is_empty();
+        match known {
+            Some((o, sure)) if sure || dragging => self.put_on_screen((o.0 + p.0, o.1 + p.1)),
+            _ if dragging => {}
+            _ => {
+                let events = wi.places.events();
+                if wi.lost.get(&stream) == Some(&events) {
+                    return;
+                }
+                if self.place_window(stream, p, false).is_none()
+                    && let Some(wi) = &mut self.windows
+                {
+                    wi.lost.insert(stream, events);
+                }
+            }
+        }
+    }
+
+    /// Before a press or a scroll over a window's picture, the pointer really on that point
+    /// of the window, which is looked for (and brought on screen) if it must be (not while
+    /// a button is held: a drag goes on where it is). False: it couldn't be; leave it out.
+    fn window_ready(&mut self) -> bool {
+        let Some(wi) = &self.windows else { return true };
+        let Some((stream, p)) = wi.target else {
+            return true;
+        };
+        if !self.buttons.is_empty() || wi.places.on(stream, p) {
+            return true;
+        }
+        self.place_window(stream, p, true).is_some()
+    }
+
+    /// A button, over a window's picture: pressed only where the window is (else neither it
+    /// nor its release goes). False: leave it out.
+    fn window_button(&mut self, code: u32, down: bool) -> bool {
+        let Some(wi) = &mut self.windows else {
+            return true;
+        };
+        if !down {
+            if let Some(i) = wi.dropped.iter().position(|&c| c == code) {
+                wi.dropped.remove(i);
+                return false;
+            }
+            return true;
+        }
+        if self.window_ready() {
+            return true;
+        }
+        if let Some(wi) = &mut self.windows {
+            wi.dropped.push(code);
+        }
+        false
+    }
+
+    /// Put the pointer on point `p` of window stream `stream`'s picture (place.rs); `click`:
+    /// it may bring the window on screen, and may take longer. The window's place.
+    fn place_window(&mut self, stream: u16, p: P, click: bool) -> Option<P> {
+        let wi = self.windows.as_ref()?;
+        let (places, niri) = (wi.places.clone(), wi.niri.clone());
+        let window = places.window(stream)?;
+        let from = places.offset(stream).map(|(o, _)| o);
+        let start = Instant::now();
+        let mut live = Live {
+            inj: self,
+            places: places.clone(),
+            niri,
+            stream,
+            window,
+            seq: 0,
+            until: start + if click { PLACE_CLICK } else { PLACE_HOVER },
+            puts: 0,
+        };
+        let found = place::place(&mut live, p, from, click);
+        let puts = live.puts;
+        // Looking may have passed over other windows (niri focuses what the pointer is
+        // over): the focus back on this one, as its Mac window has it.
+        if puts > 1 && found.is_some() {
+            place::Desk::focus(&mut live);
+        }
+        match found {
+            Some(o) => {
+                places.found(stream, o);
+                if self.verbose || puts > 2 {
+                    eprintln!(
+                        "glidecast-server: input: window {window} (stream {stream}) found at {o:?} in {puts} moves, {} ms",
+                        start.elapsed().as_millis()
+                    );
+                }
+            }
+            None if click || self.verbose => eprintln!(
+                "glidecast-server: input: window {window} (stream {stream}) not found on screen ({} moves, {} ms){}",
+                puts,
+                start.elapsed().as_millis(),
+                if click { "; the click is left out" } else { "" }
+            ),
+            None => {}
+        }
+        found
+    }
+
     /// niri's view dragged as its Mod + middle-button drag does (the pointer moved by as
     /// much, relatively: niri wraps it around the output while dragging, so a drag goes
     /// on past its edges). Let go, niri settles on a column, and the pointer goes back.
@@ -460,6 +713,10 @@ impl Injector {
             let t = self.time();
             self.pointer.motion_absolute(t, w / 2, h / 2, w, h);
             self.pointer.frame();
+            if let Some(wi) = &self.windows {
+                wi.places
+                    .moved(((w / 2) as i32, (h / 2) as i32), crate::clock::now_us());
+            }
             self.pointer
                 .button(t, BTN_MIDDLE, wl_pointer::ButtonState::Pressed);
             self.pointer.frame();
@@ -497,9 +754,7 @@ impl Injector {
         if pressed {
             self.key(SUPER_L, 0, false);
         }
-        let (w, h) = self.size;
-        self.pointer.motion_absolute(t, self.at.0, self.at.1, w, h);
-        self.pointer.frame();
+        self.put(self.at.0, self.at.1);
         self.dragged = Some(gesture);
         if let Some(l) = &self.strip {
             l.lock().unwrap().end(crate::clock::now_us());
