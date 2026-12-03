@@ -49,6 +49,8 @@ mod display;
 #[cfg(target_os = "linux")]
 mod encode;
 #[cfg(target_os = "linux")]
+mod focus;
+#[cfg(target_os = "linux")]
 mod host;
 #[cfg(target_os = "linux")]
 mod input;
@@ -60,6 +62,8 @@ mod pace;
 mod session;
 #[cfg(target_os = "linux")]
 mod tiles;
+#[cfg(target_os = "linux")]
+mod trim;
 #[cfg(target_os = "linux")]
 mod uinput;
 #[cfg(target_os = "linux")]

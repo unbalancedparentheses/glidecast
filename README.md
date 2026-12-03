@@ -165,8 +165,9 @@ picture of the workspaces left), and a sideways swipe drags niri's strip, drawn 
 fingers at once. Lost datagrams are asked for again, or rebuilt from parity when the round
 trip is long, instead of costing a keyframe; on a link too weak for the picture the overview
 goes first, then the frame rate, then the resolution; motion nobody is driving (a spinner, a
-clock) runs at 30 fps. Next, in order: more quality in the focused window, and adapters for
-sway and Hyprland. See [ROADMAP.md](ROADMAP.md).
+clock) runs at 30 fps; random loss doesn't stall the video (BBR under QUIC), and the focused
+window gets more of the bits. Next, in order: the bitrate following a weak link during motion,
+and adapters for sway and Hyprland. See [ROADMAP.md](ROADMAP.md).
 
 ## Numbers
 
@@ -181,6 +182,7 @@ Measured on the setup above (details and method in [docs/benchmark.md](docs/benc
 | A terminal: typing / output / idle | 0.64 / 0.13 / ~0 Mbit/s |
 | Still text to pixel-exact | ~156 ms |
 | Typing with 5% loss at 30 ms, key to frame p99 | 436 → 52–77 ms (repair) |
+| Scrolling text at 100 ms with 5% loss | 1 → 31 frames a second (repair, then BBR) |
 
 ## How it works
 

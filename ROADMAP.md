@@ -135,13 +135,25 @@ adding up.
       screen's keyframes stop growing on a fast link (wallpaper 2.07 → 1.14 MB, text 0.60 →
       0.46 MB); the client may cap the bitrate (the Mac's data saver on a metered network:
       4 Mbit/s). QVBR measured worse (docs/benchmark.md).
-- [ ] Delay-based rate control (GCC-style); and delay-based congestion control under QUIC
-      too (BBR): at 5% random loss and 100 ms, Cubic's window carries ~0.5 Mbit/s and video
-      waits for it whatever is repaired (docs/benchmark.md, loss repair). Today: pacing towards QUIC's own estimate of
-      the path (window / RTT), cut on loss or a growing round trip; the encoder's bitrate
-      follows it (60%, from --bitrate up to 100 Mbit/s, changed when the screen is still,
-      since a VAAPI encoder restarts with a keyframe to change it); capture held back while
-      the link drains.
+- [x] Congestion control under QUIC that random loss doesn't stop: BBR (quinn's), the
+      default since 2026-12-03 (GLIDECAST_CC=cubic for Cubic). A scrolling terminal at 100 ms
+      and 5% loss: 7.3 → 30.9 frames a second, the longest wait 6.9 → 0.3 s; typing's p99 at
+      30 ms and 5% 75 → 41 ms; a clean 5 ms path's typing p50 8.2 → 8.3 ms (noise). A higher
+      bitrate now restarts the encoder only at twice the current one (each restart is a
+      keyframe; BBR's window climbs in steps). Not tried on a real lossy link (docs/benchmark.md).
+- [ ] Delay-based rate control (GCC-style) for the video itself. Today: pacing towards QUIC's
+      estimate of the path (window / RTT), cut on loss or a growing round trip; the encoder's
+      bitrate follows it when the screen is still (a VAAPI encoder restarts with a keyframe to
+      change it); capture held back while the link drains. On a 5 Mbit/s link with a 400 ms
+      netem queue the pacer carries ~2.7 Mbit/s: it under-uses a bloated link.
+- [ ] The bitrate following the link during motion. Measured (docs/benchmark.md, 2026-12-03):
+      Mesa's VBR hardly limits content that changes everywhere (3 Mbit/s asked, ~43 given, its
+      QP floor), and a QP offset per frame (a whole-picture region of interest) does work
+      offline: +12 QP halves the bits, no keyframe. A trim moving that offset by the encoder's
+      output and capture's waits (crates/server/src/trim.rs) made the 5 Mbit/s flood worse
+      (p95 0.3 → 1.1 s, the same 12 frames a second), for reasons not found yet: the bits it
+      measured didn't fall with the offset. Off unless GLIDECAST_TRIM=1. Next: log each frame's
+      size against its offset on the server to see whether the offset takes effect there.
 - [ ] ECN / L4S: the network marks congestion before queues build (quinn and Apple support it).
 - [x] Loss repair by RTT, as WebRTC does (feature bit 2048; docs/protocol.md, "Loss
       repair"): the client asks for missing fragments and frames (NACK datagrams), the server
@@ -230,9 +242,14 @@ arrives; away from home, this is what makes it feel local.
       twentieth of the view changing (a spinner, a clock, a progress bar), at most 30 fps
       (GLIDECAST_QUIET_FPS); input brings the full rate back at once. A clock redrawn every
       5 ms: 31 → 21 frames a second, 0.20 → 0.13 Mbit/s.
-- [ ] Attention-aware bitrate: focused window and cursor area first (ROI: ffmpeg's VAAPI
-      encoders take regions of interest as frame side data, and the RX 9060 XT reports 32
-      ROI regions; whether Mesa honours them with VBR is not measured yet. Not started).
+- [x] More quality in the focused window (the user's choice: not the pointer's area): a region
+      of interest GLIDECAST_FOCUS_QP (6) QP better than the rest. Mesa honours regions under
+      VBR (offline, 2 Mbit/s: 37.2 → 42.9 dB inside, the rest 37.6 → 38.2). Where the window
+      is: niri's focus ring on the captured picture, found with the tile's size from IPC
+      (crates/server/src/focus.rs): tiled windows exact to the pixel 24 times of 24 in
+      scripts/test-focus.sh (nested niri); a floating one not (IPC and the picture disagreed);
+      no ring found, no region. Not measured on the live desktop: the quality gained there, the
+      lookups' cost; a focus ring that isn't bright and bluish isn't found.
 - [ ] Warm a workspace's stream on hover.
 
 ## Phase 9: beyond niri, beyond GPUs

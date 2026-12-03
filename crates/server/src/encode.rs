@@ -102,6 +102,18 @@ pub struct Encoder {
     pipe: Option<Pipeline>,
     force_key: bool,
     view: Option<View>,
+    quality: Quality,
+}
+
+/// Per-frame quality, as regions of interest (frame side data hevc_vaapi passes to the
+/// driver; Mesa honours them under VBR, docs/benchmark.md): `offset` QP added to the whole
+/// picture (the bitrate during motion without a new encoder, trim.rs), and `focus` (input
+/// pixels) `boost` QP better than the rest (the focused window).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Quality {
+    pub offset: i32,
+    pub focus: Option<[u32; 4]>,
+    pub boost: i32,
 }
 
 /// Everything built for one input shape.
@@ -202,6 +214,7 @@ impl Encoder {
             pipe: None,
             force_key: true,
             view: None,
+            quality: Quality::default(),
         })
     }
 
@@ -214,6 +227,11 @@ impl Encoder {
 
     pub fn set_view(&mut self, view: Option<View>) {
         self.view = view;
+    }
+
+    /// The quality of the frames from the next one on.
+    pub fn set_quality(&mut self, q: Quality) {
+        self.quality = q;
     }
 
     /// The next frame is a keyframe.
@@ -446,6 +464,7 @@ impl Encoder {
                 }
                 check("filter out", e)?;
                 let f = &mut *p.filtered;
+                self.regions(f, frame.width, frame.height);
                 if self.force_key {
                     f.pict_type = ff::AVPictureType::AV_PICTURE_TYPE_I;
                     self.force_key = false;
@@ -470,6 +489,57 @@ impl Encoder {
                 }
             }
             Ok(out)
+        }
+    }
+
+    /// The quality's regions of interest on frame `f` (encoded at the view's size), for an
+    /// input of `w` × `h`: the focus first (the first region takes priority where they
+    /// overlap), then the whole picture.
+    unsafe fn regions(&self, f: &mut ff::AVFrame, w: u32, h: u32) {
+        let q = self.quality;
+        let v = self.view_for(w, h);
+        let (ow, oh) = (f.width, f.height);
+        let mut rois: Vec<ff::AVRegionOfInterest> = vec![];
+        let roi = |[x0, y0, x1, y1]: [i32; 4], qp: i32| ff::AVRegionOfInterest {
+            self_size: size_of::<ff::AVRegionOfInterest>() as u32,
+            left: x0,
+            top: y0,
+            right: x1,
+            bottom: y1,
+            // hevc_vaapi multiplies by its QP range (51): a QP delta.
+            qoffset: ff::AVRational { num: qp, den: 51 },
+        };
+        if let Some([fx, fy, fw, fh]) = q.focus
+            && q.boost != 0
+        {
+            // Input pixels to the encoded picture's.
+            let sx = f64::from(v.out.0) / f64::from(v.crop[2].max(1));
+            let sy = f64::from(v.out.1) / f64::from(v.crop[3].max(1));
+            let x0 = ((f64::from(fx) - f64::from(v.crop[0])) * sx).round() as i32;
+            let y0 = ((f64::from(fy) - f64::from(v.crop[1])) * sy).round() as i32;
+            let x1 = ((f64::from(fx + fw) - f64::from(v.crop[0])) * sx).round() as i32;
+            let y1 = ((f64::from(fy + fh) - f64::from(v.crop[1])) * sy).round() as i32;
+            let r = [x0.max(0), y0.max(0), x1.min(ow), y1.min(oh)];
+            if r[2] - r[0] >= 16 && r[3] - r[1] >= 16 {
+                rois.push(roi(r, q.offset - q.boost));
+            }
+        }
+        if q.offset != 0 {
+            rois.push(roi([0, 0, ow, oh], q.offset));
+        }
+        if rois.is_empty() {
+            return;
+        }
+        let size = rois.len() * size_of::<ff::AVRegionOfInterest>();
+        let sd = unsafe {
+            ff::av_frame_new_side_data(
+                f,
+                ff::AVFrameSideDataType::AV_FRAME_DATA_REGIONS_OF_INTEREST,
+                size as _,
+            )
+        };
+        if !sd.is_null() {
+            unsafe { ptr::copy_nonoverlapping(rois.as_ptr().cast::<u8>(), (*sd).data, size) };
         }
     }
 

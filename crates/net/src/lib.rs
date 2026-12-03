@@ -178,18 +178,34 @@ pub fn transport() -> quinn::TransportConfig {
         .keep_alive_interval(Some(Duration::from_secs(2)))
         .datagram_receive_buffer_size(Some(16 << 20))
         .datagram_send_buffer_size(16 << 20)
-        // Somewhat more than slow start's 14 kB to begin with, so a keyframe isn't held back
-        // for many round trips; not so much that it floods a slow uplink (the server paces
-        // datagrams itself; reliable keyframes go at the congestion controller's pace).
-        .congestion_controller_factory(Arc::new({
-            let mut c = quinn::congestion::CubicConfig::default();
-            c.initial_window(256 << 10);
-            c
-        }))
+        .congestion_controller_factory(congestion())
         .stream_receive_window((4u32 << 20).into())
         .receive_window((32u32 << 20).into())
         .send_window(32 << 20);
     t
+}
+
+/// The congestion controller: BBR (GLIDECAST_CC=cubic for Cubic). Video datagrams are
+/// congestion controlled too, and Cubic's window shrinks with every loss, random or not: at
+/// 100 ms and 5% random loss it carried ~0.5 Mbit/s and a scrolling terminal got 7 frames a
+/// second of its 30; BBR paces at the bandwidth it measures and takes loss as no sign of
+/// congestion (docs/benchmark.md). The server's pacer still slows down for a queue or a loss
+/// while it pushes. Somewhat more than slow start's 14 kB to begin with, so a keyframe isn't
+/// held back for many round trips.
+fn congestion() -> Arc<dyn quinn::congestion::ControllerFactory + Send + Sync> {
+    const INITIAL: u64 = 256 << 10;
+    match std::env::var("GLIDECAST_CC").as_deref() {
+        Ok("cubic") => Arc::new({
+            let mut c = quinn::congestion::CubicConfig::default();
+            c.initial_window(INITIAL);
+            c
+        }),
+        _ => Arc::new({
+            let mut c = quinn::congestion::BbrConfig::default();
+            c.initial_window(INITIAL);
+            c
+        }),
+    }
 }
 
 /// A UDP socket with large kernel buffers (the defaults drop keyframe bursts).

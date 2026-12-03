@@ -1034,8 +1034,23 @@ fn video(
     let mut last = Instant::now() - interval;
     let mut encoded_at = Instant::now();
     let mut id: u32 = 0;
-    // What the encoder runs at now (follows the link, see below).
+    // What the encoder runs at now (follows the link, see below), and between its restarts,
+    // the bits of each frame (trim.rs).
     let mut encoding = config.settings.bitrate_kbps;
+    let mut trim = crate::trim::Trim::new();
+    let mut trim_target = 0u64;
+    // The focused window gets GLIDECAST_FOCUS_QP (6) better than the rest, where niri's
+    // focus ring shows it (focus.rs); looked for again every 250 ms and when the focus moves.
+    let focus_qp: i32 = std::env::var("GLIDECAST_FOCUS_QP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(6);
+    let focus = (focus_qp > 0)
+        .then(crate::wm::socket)
+        .flatten()
+        .map(|p| crate::focus::watch(p, cap.output_name.clone()));
+    let mut focus_at: Option<[u32; 4]> = None;
+    let mut focus_looked: Option<(crate::focus::Tile, Instant)> = None;
     let mut refine = 0;
     let mut max = 1200;
     let mut key_sent: Option<Instant> = None;
@@ -1109,6 +1124,7 @@ fn video(
         {
             thread::sleep(Duration::from_millis(1));
         }
+        trim.held(held.elapsed());
         ladder.held(held.elapsed());
         if let Some(step) = ladder.tick(Instant::now(), ov.as_ref().is_some_and(|o| o.active)) {
             eprintln!(
@@ -1266,6 +1282,26 @@ fn video(
                 || (has_ov && shared.overview_key.load(Ordering::Relaxed))
                 || shared.workspace.load(Ordering::Relaxed) != ws_seen
         };
+        // Where the focused window is, on the last picture.
+        if let Some(f) = &focus {
+            let tile = *f.lock().unwrap();
+            let again = match (tile, focus_looked) {
+                (Some(t), Some((was, at))) => t != was || at.elapsed() > Duration::from_millis(250),
+                (Some(_), None) => true,
+                (None, _) => false,
+            };
+            if tile.is_none() {
+                focus_at = None;
+                focus_looked = None;
+            } else if again && let Some(t) = tile {
+                let found = crate::focus::find(&cap, (w, h), &t);
+                if verbose && found != focus_at {
+                    eprintln!("glidecast-server: focus: window {} at {found:?}", t.id);
+                }
+                focus_at = found;
+                focus_looked = Some((t, Instant::now()));
+            }
+        }
         let (frame, refining) = match cap.next(&stop, until, &wake) {
             Ok(Next::Frame(f)) => {
                 refine = config.refine;
@@ -1318,8 +1354,17 @@ fn video(
             };
             let want = ((pacer.target() / 1000) as u32)
                 .clamp(config.settings.bitrate_kbps.min(most), most);
+            // During motion, frame by frame: what the link carries, under the client's cap,
+            // not floored at --bitrate.
+            trim_target = pacer.target().min(u64::from(most) * 1000);
             let over = encoding > most;
-            if over || (refining && want.abs_diff(encoding) > encoding / 4) {
+            // Worth a new encoder (and its keyframe): down by a quarter, up only to twice
+            // or to the most (a path's estimate climbs in steps, each one a keyframe; motion
+            // over the encoder's rate is trimmed per frame meanwhile, trim.rs).
+            let worth = want < encoding - encoding / 4
+                || want >= encoding.saturating_mul(2)
+                || (want == most && want > encoding + encoding / 4);
+            if over || (refining && worth) {
                 eprintln!(
                     "glidecast-server: encoding at {:.1} Mbit/s (was {:.1}; pacing at {:.1}{})",
                     f64::from(want) / 1000.0,
@@ -1333,7 +1378,7 @@ fn video(
                 );
                 encoding = want;
                 enc.set_bitrate(want);
-            } else if !refining && refine == 0 && want.abs_diff(encoding) > encoding / 4 {
+            } else if !refining && refine == 0 && worth {
                 refine = 1;
             }
         }
@@ -1381,6 +1426,11 @@ fn video(
             };
             (damage.clone(), rects, id)
         });
+        enc.set_quality(crate::encode::Quality {
+            offset: trim.offset(Instant::now(), trim_target),
+            focus: focus_at,
+            boost: focus_qp,
+        });
         let t0 = now_us();
         let packets = match enc.encode(&frame) {
             Ok(p) => p,
@@ -1392,6 +1442,11 @@ fn video(
             }
         };
         let encoded = now_us();
+        trim.frame(
+            Instant::now(),
+            packets.iter().map(|p| p.data.len()).sum(),
+            packets.iter().any(|p| p.keyframe),
+        );
         match conn.max_datagram_size() {
             Some(m) => max = m,
             None if conn.close_reason().is_some() => break,

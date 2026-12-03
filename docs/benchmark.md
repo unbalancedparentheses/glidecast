@@ -939,3 +939,111 @@ otherwise still terminal, no input; 60 Hz sway, 10 ms): at the full rate 31.0 fr
 second, 0.13 Mbit/s (the clock's ~31 updates a second fall on a 30 fps grid every other slot).
 `WORK=typespin`, typing with that clock in a corner: 31.0 and 29.8 frames a second, as the keys
 keep it at the full rate (key-to-frame times mean nothing there: the clock's frames answer too).
+
+## BBR under QUIC, the bitrate during motion, and the focused window (2026-12-03)
+
+### Congestion control: BBR instead of Cubic
+
+Video datagrams are congestion controlled by QUIC too, and Cubic's window shrinks with every
+loss, random or not. quinn's BBR (`congestion::BbrConfig`, BBRv1 after Chromium's) paces at the
+bandwidth it measures and doesn't take random loss for congestion. It is now the default on both
+sides; `GLIDECAST_CC=cubic` brings Cubic back. `scripts/bench-loss.sh` as above (netem both
+ways, `auto` repair, 150 keys, 20 s of scrolling), run one after the other on the same tree:
+`cubic`, `bbr` (BBR alone), and `bbr+` (BBR, and the encoder restarted for a higher bitrate
+only at twice the current one, see below).
+
+Typing, key to frame p99 (ms); the p50 is the round trip and ~4 ms in every column:
+
+| round trip, loss | cubic | bbr | bbr+ |
+|---|---|---|---|
+| 10 ms, 1% | 16.7 | 22.4 | 28.4 |
+| 10 ms, 5% | 36.4 | 44.6 | 28.2 |
+| 30 ms, 1% | 39.8 | 64.2 | 35.0 |
+| 30 ms, 5% | 75.5 | 154.5 | 40.6 |
+| 100 ms, 1% | 108.0 | 107.8 | 106.3 |
+| 100 ms, 5% | 225.7 | 126.9 | 110.6 |
+
+Scrolling (a terminal at 30 frames a second): frames a second, keyframes, wait between pictures
+p99 (max) ms:
+
+| round trip, loss | cubic | bbr | bbr+ |
+|---|---|---|---|
+| 10 ms, 1% | 30.8, 1, 63 (75) | 30.6, 1, 70 (73) | 30.8, 1, 37 (74) |
+| 10 ms, 5% | 30.4, 1, 78 (126) | 30.8, 1, 74 (132) | 30.7, 1, 73 (126) |
+| 30 ms, 1% | 30.7, 1, 63 (87) | 30.7, 1, 35 (64) | 30.7, 1, 35 (94) |
+| 30 ms, 5% | 11.8, 25, 729 (1178) | 31.2, 1, 64 (119) | 31.8, 1, 94 (130) |
+| 100 ms, 1% | 30.5, 1, 36 (134) | 30.9, 1, 34 (163) | 30.8, 1, 34 (162) |
+| 100 ms, 5% | 7.3, 3, 401 (6931) | 30.9, 1, 133 (134) | 30.9, 1, 133 (294) |
+
+The stall at 100 ms and 5% is gone: 7.3 → 30.9 frames a second, the longest wait 6.9 s → 0.3 s.
+(Cubic at 30 ms and 5% was 30.7 frames a second in the run of 2026-12-02; here 11.8 with 25
+keyframes, the input tests running on the desktop at the same time: noisy, but the same way
+Cubic fails.) BBR alone made typing's p99 worse at 30 ms: on this unthrottled path BBR's window
+grows, the pacer follows it (window / round trip) up to 93 Mbit/s, and the encoder's bitrate
+followed in 25% steps, each a new encoder and a keyframe in the middle of typing (five in a run).
+Now a higher bitrate takes a new encoder only at twice the current one (or the most allowed),
+a lower one still at a quarter less (`bbr+`): 2–3 keyframes a run, and every typing p99 at or
+under Cubic's from 10 ms 5% up. A clean path (5 ms, no loss): typing p50 8.18 (cubic), 8.15
+(bbr), 8.33 ms (bbr+), p99 9.5, 12.0, 10.2; within one run's spread of each other. Scrolling
+30.8 frames a second in all three.
+
+The weak link (5 Mbit/s, 30 ms, the flood of text, as in the previous section) doesn't change:
+12.6 (cubic) and 12.5–12.7 (bbr+) frames a second, capture to received p50 98–108 ms, p95
+264–359 ms, the ladder going to 15 fps and 50%.
+
+### The bitrate during motion: what the encoder honours, and a trim that didn't help
+
+A VAAPI encoder takes a new bitrate only by restarting with a keyframe. What it does honour per
+frame is regions of interest (frame side data; hevc_vaapi passes them to Mesa as QP deltas).
+Offline, on a recorded flood of random text (1920×1080, 8 s, `roi-test`-style, Mesa 26.3,
+ffmpeg 9.0.2), with the server's VBR settings (qmin 24, maxrate 1.5×, a ~100 ms buffer):
+
+| | bytes |
+|---|---|
+| VBR 10 Mbit/s | 43.1 MB |
+| VBR 3 Mbit/s | 42.6 MB |
+| VBR 10 Mbit/s, the whole picture +12 QP | 19.2 MB |
+| VBR 3 Mbit/s, +12 QP | 18.8 MB |
+| CQP 24 / 30 / 36 / 42 | 43.3 / 30.6 / 19.4 / 10.6 MB |
+
+So on content that changes everywhere Mesa's VBR hardly limits anything: 3 Mbit/s asked gives
+~43 Mbit/s, the same as its QP floor (CQP 24); the bitrate the server sets matters little for
+motion, and a QP offset per frame is the knob that works (about half the bits per 6 QP, no
+keyframe). `crates/server/src/trim.rs` moves such an offset (up to +15) by what the encoder makes
+against the link's target and by how long capture waits for the link. On the 5 Mbit/s link it
+did not help, two runs each:
+
+| 5 Mbit/s, 30 ms, flood | frames/s | capture → received p50 / p95 ms |
+|---|---|---|
+| no trim | 12.7, 12.7 | 99 / 276, 103 / 359 |
+| trim | 12.2, 12.1 | 123 / 1128, 133 / 1094 |
+| trim, the ladder only once the trim is spent | 12.8 | 205 / 3669 |
+
+The offset reached +12–15 (ffmpeg's debug log shows the regions reaching the encoder) and the
+frame rate didn't rise; the bits the trim measured stayed at 6.8–6.9 Mbit/s whatever the offset,
+while the probe received ~2.7. Not understood yet; the trim is off unless GLIDECAST_TRIM=1. The
+pacer is the other limit here: it carries ~2.7 of the link's 5 Mbit/s (it cuts on a growing round
+trip, and netem's 200-packet queue is 400 ms deep).
+
+### More quality in the focused window
+
+Mesa honours a region under VBR (the offline clip at 2 Mbit/s, a 960×540 region at −10 QP:
+42.9 dB inside against 37.2 without, the rest 38.2 against 37.6; at 4 Mbit/s 43.0 against
+42.2, the rest 41.7 against 42.6). The server gives the focused window GLIDECAST_FOCUS_QP (6) QP
+better than the rest. Where it is: niri 26.04's IPC gives the focused tile's size, and a place
+only for floating windows; the server finds niri's focus ring on the captured picture
+(`crates/server/src/focus.rs`): in a row, a run of bright bluish pixels starting at the left
+ring's outer edge and one ending at the right ring's, the tile's width and two equal ring
+widths apart; then, in a column through each ring, a run as tall as the tile, both giving the
+same top. Every 250 ms and when the focus changes; no ring found, no region.
+`scripts/test-focus.sh` (a nested niri in a headless sway, 2560×1080, four tiled foots and a
+floating one, each with a background of its own, a 3 px gradient ring as the live config has,
+focus moved with `niri msg`; the truth is the box of the focused foot's background in a
+screenshot) found two faults on the way: a window whose background is bluish merged with its
+ring's run (hence outer edges, not run lengths), and a floating teal window made a false pair
+(hence the second column). After them, three runs: tiled windows 24 of 24 exact to the pixel.
+The floating window: 0 of 3; niri's IPC said y 480 where the screenshot showed 200 (x right),
+and once the ring was found at 480 too; not understood, so IPC's floating place is only a hint
+of where to look. Not measured: the quality gained in the focused window on the live desktop,
+and the cost of the lookups there (a row and two columns of the picture read back every
+250 ms while frames come).
