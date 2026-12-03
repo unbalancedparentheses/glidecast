@@ -831,7 +831,7 @@ refresh and temporal layers. Not built: this is the estimate asked for before bu
 
 Before, a lost video datagram lost its frame: the client dropped everything up to a keyframe
 and asked for one, a whole picture (~230 KB of text at 1920×1080) on a reliable stream over the
-same lossy link. Now (feature bit 1024, docs/protocol.md "Loss repair") the client asks for what
+same lossy link. Now (feature bit 2048, docs/protocol.md "Loss repair") the client asks for what
 is missing and the server sends it again from the last second it keeps; parity (one XOR
 datagram per k fragments) rebuilds a lost fragment without the round trip; `auto`, the default,
 adds parity to every frame when the round trip is 20 ms or more and QUIC sees loss, and to

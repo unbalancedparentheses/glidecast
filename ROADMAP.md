@@ -143,7 +143,7 @@ adding up.
       since a VAAPI encoder restarts with a keyframe to change it); capture held back while
       the link drains.
 - [ ] ECN / L4S: the network marks congestion before queues build (quinn and Apple support it).
-- [x] Loss repair by RTT, as WebRTC does (feature bit 1024; docs/protocol.md, "Loss
+- [x] Loss repair by RTT, as WebRTC does (feature bit 2048; docs/protocol.md, "Loss
       repair"): the client asks for missing fragments and frames (NACK datagrams), the server
       sends them again from the last second it keeps, ahead of everything waiting, and repeats a
       burst's last datagram 30 ms after it so that a frame lost whole is noticed; while QUIC
