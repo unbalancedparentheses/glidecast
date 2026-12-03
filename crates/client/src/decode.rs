@@ -28,6 +28,17 @@ pub enum Picture {
     Surface(crate::vt::Surface),
 }
 
+impl Picture {
+    /// Its size in pixels.
+    pub fn size(&self) -> (u32, u32) {
+        match self {
+            Picture::Memory(p) => (p.width, p.height),
+            #[cfg(target_os = "macos")]
+            Picture::Surface(s) => (s.width(), s.height()),
+        }
+    }
+}
+
 /// The platform's decoder.
 pub enum Decoder {
     Ffmpeg(Ffmpeg),

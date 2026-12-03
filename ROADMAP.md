@@ -257,29 +257,72 @@ arrives; away from home, this is what makes it feel local.
 ## Single windows as Mac windows
 
 A niri window in a Mac window of its own (several at once, the whole-desktop viewer
-optional), focus following the Mac window, a resize resizing it.
+optional), focus following the Mac window, a resize resizing it. docs/protocol.md, "Single
+windows" (feature bit 512).
 
-- [ ] Capture. Cropping the output's capture to the window works only while it is on
-      screen, and niri's IPC gives no on-screen position for tiled windows
-      (`tile_pos_in_workspace_view` is null for them), only for floating ones. niri's own
-      window screencast does better: it renders the window with its popups
-      (`bbox_with_popups`) into a PipeWire stream at the window's size, for any window of the
-      output, on another workspace or scrolled off the strip too
-      (`render_windows_for_screen_cast` goes through `windows_for_output`). And no dialog:
-      niri implements `org.gnome.Mutter.ScreenCast` on the session bus (the portal's
-      dialog is xdg-desktop-portal-gnome's, in front of it); the server, as the user, calls
-      `CreateSession`, `RecordWindow {window-id}`, `Start` itself and gets
-      `PipeWireStreamAdded(node)`. `scripts/probe-window-cast.sh` checked all of that up to
-      `Start` on a nested niri, which then fails ("no GBM device": niri casts only on its
-      tty backend), so frames, and how often an off-screen window gets frame callbacks to
-      repaint, can be checked only against the real session. Needs: a PipeWire consumer
-      in the server (dmabuf buffers into the VAAPI encoder, as wlr-screencopy's are), a
-      video stream per window (as the overview is a second one: its own encoder, stream
-      ids from 2), and one Mac window per stream on the client.
-- [ ] Focus: a Mac window focused asks niri `FocusWindow`; keys go to the desktop as now.
-- [ ] Size: a Mac window resized sets the window's width (`SetWindowWidth`), and its height
-      (`SetWindowHeight`) only for a floating one; a tiled window's height is its
-      column's share. Open question: float a window when it gets a Mac window of its own.
+- [x] Capture: niri's window screencast. Cropping the output's capture works only while the
+      window is on screen, and niri's IPC gives no on-screen position for tiled windows
+      (26.04 fills `tile_pos_in_workspace_view` for floating windows only). niri implements
+      `org.gnome.Mutter.ScreenCast` on the session bus: the server calls `CreateSession`,
+      `RecordWindow {window-id}`, `Start` itself (no portal, no dialog) and takes the
+      PipeWire node it names with a PipeWire stream of its own (crates/server/src/cast.rs):
+      niri's dmabufs, linear XRGB8888 (offered as the only modifier; niri fixates it), into
+      the VAAPI encoder as the output's captures go. Measured on the live session
+      (`glidecast-server window-probe ID`, scripts/test-window-live.sh; RX 9060 XT, niri
+      26.04, PipeWire 1.6): the first frame 4–5 ms after the cast starts, for windows on the
+      active workspace and on five others; the window's size plus what niri draws around it
+      (foot 1257 × 1368 comes as 1267 × 1378, Brave 2534 × 1369 as 2566 × 1410–1416, the
+      height moving with its popups); afterwards frames only when the window changes. A nested
+      niri can't cast at all (26.04 casts only into dmabufs, and its winit backend has no GBM
+      device), so window streams are tested against the live session only, read-only: a
+      view-only server on 7421, the probe and the client (`GLIDECAST_TEST_SECS`, windows drawn
+      in the background) on the Mac, every cast checked stopped (`niri msg casts`).
+- [x] Off-screen windows: niri renders the casts of every window on the output, whatever its
+      workspace or place on the strip, but 26.04 sends frame callbacks to windows it doesn't
+      show only every 995 ms. Measured: a terminal animating (an agent's spinner) cast at
+      1.0 frame/s, gaps 1000 ms, on the active workspace and off it alike, because all of
+      them were hidden then (the session was locked). So a hidden window that repaints
+      continuously shows once a second; it is full rate once niri shows it (focusing its Mac
+      window focuses it, which shows it). Not measured: the rate of a window on screen,
+      unlocked (by niri's code, every refresh it changes, up to 144 Hz here). niri's main
+      branch keeps frame callbacks going for cast windows (`is_window_cast_target`) and adds
+      ext-image-copy-capture with ext-foreign-toplevel sources: single windows over Wayland,
+      with damage, no PipeWire. A capturer for that was written and set aside (26.04 lacks
+      both); worth taking up once niri releases them.
+- [x] Streams: one per window, from 2, an encoder and a thread each (crates/server/src/
+      windows.rs), at most 8; `WindowOpen`, `WindowClose`, `WindowStream` (opened, or ended
+      and why), a `StreamStart` per size; the cast always stopped when the stream ends. Tried
+      live: two windows at once, closed by the client mid-session, the server restarted under
+      the client (it opens its windows again on the new session). Not tried (it would change
+      the live desktop, and a nested niri can't cast): a window closing, moving workspace or
+      output. By the code, a closed window ends the cast (niri closes the session and the
+      PipeWire node goes) and its Mac window closes; one moving stays cast (niri casts every
+      window of the output it is on).
+- [x] The main picture optional: a 0 × 0 viewport pauses it (`glidecast --window` alone).
+- [x] Client: a right click on a window in the bar, or `glidecast --window "title, app id or
+      niri id"` (repeatable; `--desktop` for the whole desktop too), opens a Mac window per
+      stream at one desktop pixel per point (smaller if it doesn't fit the screen)
+      (crates/client/src/views.rs). Its own decoder per stream; lossless tiles and typing
+      prediction only in the desktop's window for now (window frames carry no damage: niri's
+      cast says nothing of what changed).
+- [x] Focus: a Mac window focused asks niri `FocusWindow`, so keys go to it (they go to
+      niri's focused window as from the desktop's window). Not tried live (it would move the
+      live desktop's focus).
+- [ ] Pointer: mapped onto the window only where niri says where it is, floating windows
+      (unit-tested, not tried live); a click in a tiled window's view only focuses it. A
+      centred column's place can't be worked out reliably (a bar's exclusive zone shifts it:
+      here 48 px at the top, so tiles start at 60, not the 36 an even split gives). The way
+      to make it exact: cast with `cursor-mode` metadata, move the pointer once to a known
+      place on the output and read back where niri puts it relative to the window's
+      picture (only while it is over the window).
+- [x] Size, width only: the Mac window resized sets the niri window's width
+      (`SetWindowWidth`, its own width: the Mac window's less the shadow margins) once the
+      drag has stopped for 150 ms; a tiled window stays in its column; the Mac window then
+      takes the height niri gives it. A floating window's height follows too
+      (`SetWindowHeight`). Not tried live (it would resize a live window).
+- [ ] The bitrate of window streams follows the link (they encode at `--bitrate`, the
+      floor), lossless tiles per window (needs damage: niri's main branch's
+      ext-image-copy-capture has it), the window's icon in the Mac window.
 
 ## Text input
 

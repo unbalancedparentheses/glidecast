@@ -29,6 +29,11 @@
 //! caps the video's bitrate (Config, as the client's data saver) once the picture is up.
 //! GLIDECAST_PROBE_NOTIFY=1 takes the desktop's notifications and prints each
 //! (`probe notification: …`; scripts/test-notify.sh).
+//! GLIDECAST_PROBE_WINDOWS=ID,ID… streams those niri windows on their own (feature::WINDOWS)
+//! and counts each stream's frames; GLIDECAST_PROBE_NOMAIN=1 asks for no main picture (a 0 × 0
+//! viewport), GLIDECAST_PROBE_WINDOW_CLOSE=SECS closes them after SECS, and
+//! GLIDECAST_PROBE_WINDOW_OUT=PREFIX writes each window stream's bitstream to PREFIX-STREAM
+//! (for test windows only: scripts/test-window.sh).
 //! Its identity is the client's (`client.cert.der`), so a server that
 //! admits the GUI client admits it too.
 
@@ -148,6 +153,11 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                 wire::feature::STRIP
             } else {
                 0
+            }
+            | if std::env::var_os("GLIDECAST_PROBE_WINDOWS").is_some() {
+                wire::feature::WINDOWS
+            } else {
+                0
             },
         refresh_hz: 0,
     };
@@ -198,6 +208,19 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
     let mut ov_last: Option<(u64, Instant)> = None;
     let mut ov_reasm = Reassembler::default();
     let mut niri_sent: Option<Instant> = None;
+    // Single windows (GLIDECAST_PROBE_WINDOWS): to open once welcomed, and their streams.
+    let mut win_open: Vec<u64> = std::env::var("GLIDECAST_PROBE_WINDOWS")
+        .ok()
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    let win_close = std::env::var("GLIDECAST_PROBE_WINDOW_CLOSE")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+        .map(Duration::from_secs_f64);
+    let win_out = std::env::var("GLIDECAST_PROBE_WINDOW_OUT").ok();
+    let mut win_opened: Option<Instant> = None;
+    let mut wins: std::collections::BTreeMap<u16, WinStream> = Default::default();
+    let mut win_ended: Vec<(u16, u64, String)> = vec![];
     let mut niri_ms: Vec<f64> = vec![];
     let inputs = Arc::new(std::sync::Mutex::new(wire::InputSender::default()));
     let mut size = (0u32, 0u32);
@@ -246,6 +269,33 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
     let mut still_ms: Vec<f64> = vec![];
     let mut tick = tokio::time::interval(Duration::from_millis(20));
     loop {
+        // Window streams' frames: counted (and written, if asked).
+        for (&st, w) in wins.iter_mut() {
+            loop {
+                match w.reasm.poll(now_us(start), 200_000) {
+                    Assembled::Frame(f) => {
+                        w.frames += 1;
+                        w.bytes += f.data.len() as u64;
+                        w.keys += f.head.keyframe() as u64;
+                        w.first.get_or_insert_with(Instant::now);
+                        if let Some(o) = &mut w.out {
+                            let _ = o.write_all(&f.data);
+                        }
+                    }
+                    Assembled::Lost => {
+                        w.lost += 1;
+                        let m = Msg::KeyframeRequest {
+                            loss: true,
+                            stream: st,
+                        };
+                        net::write_msg(&mut send, &m)
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Assembled::Pending => break,
+                }
+            }
+        }
         // The overview's frames: counted, and the last one's age kept.
         loop {
             match ov_reasm.poll(now_us(start), 200_000) {
@@ -449,6 +499,16 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         tokio::select! {
             _ = &mut end => break,
             _ = tick.tick() => {
+                if let (Some(after), Some(t)) = (win_close, win_opened)
+                    && t.elapsed() > after
+                {
+                    win_opened = None;
+                    for &stream in wins.keys() {
+                        println!("probe window stream {stream}: closing");
+                        let m = Msg::WindowClose { stream };
+                        net::write_msg(&mut send, &m).await.map_err(|e| e.to_string())?;
+                    }
+                }
                 if let Some(b) = &mut bench
                     && first.is_some_and(|f| f.elapsed() > Duration::from_secs(2))
                     && let Some(sym) = b.next()
@@ -561,6 +621,37 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
                     size = (width, height);
                     datagrams = features & wire::feature::INPUT_DATAGRAMS != 0;
                     eprintln!("probe: input as {}", if datagrams { "datagrams" } else { "a stream" });
+                    if !win_open.is_empty() {
+                        println!(
+                            "probe windows: {}",
+                            if features & wire::feature::WINDOWS != 0 { "offered" } else { "not offered" }
+                        );
+                    }
+                    if std::env::var_os("GLIDECAST_PROBE_NOMAIN").is_some() {
+                        let m = Msg::Viewport { source: [0, 0, 0, 0], width: 0, height: 0 };
+                        net::write_msg(&mut send, &m).await.map_err(|e| e.to_string())?;
+                    }
+                    for window in win_open.drain(..) {
+                        let m = Msg::WindowOpen { window };
+                        net::write_msg(&mut send, &m).await.map_err(|e| e.to_string())?;
+                    }
+                    win_opened = Some(Instant::now());
+                }
+                Some(Msg::WindowStream { stream, window, open, reason }) => {
+                    if open {
+                        println!("probe window {window}: open as stream {stream}");
+                        let out = win_out.as_ref().and_then(|p| std::fs::File::create(format!("{p}-{stream}")).ok());
+                        wins.entry(stream).or_insert_with(|| WinStream { window, out, ..Default::default() });
+                    } else {
+                        println!("probe window {window} stream {stream}: ended: {reason}");
+                        win_ended.push((stream, window, reason));
+                    }
+                }
+                Some(Msg::StreamStart { stream, width, height, from_frame, .. }) if stream >= wire::STREAM_WINDOWS => {
+                    println!("probe window stream {stream}: {width}x{height} from frame {from_frame}");
+                    if let Some(w) = wins.get_mut(&stream) {
+                        w.sizes.push((width, height));
+                    }
                 }
                 Some(Msg::Error { message }) => return Err(message),
                 Some(m) => eprintln!("probe: {m:?}"),
@@ -568,14 +659,23 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
             },
             d = conn.read_datagram() => {
                 let d = d.map_err(|e| e.to_string())?;
-                if d.get(2..4) == Some(&wire::STREAM_OVERVIEW.to_le_bytes()[..]) {
+                let st = d.get(2..4).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+                if st >= wire::STREAM_WINDOWS {
+                    if let Some(w) = wins.get_mut(&st) {
+                        w.reasm.push(&d, now_us(start)).map_err(|e| e.to_string())?;
+                    }
+                } else if d.get(2..4) == Some(&wire::STREAM_OVERVIEW.to_le_bytes()[..]) {
                     ov_reasm.push(&d, now_us(start)).map_err(|e| e.to_string())?;
                 } else {
                     reasm.push(&d, now_us(start)).map_err(|e| e.to_string())?;
                 }
             }
             Some(f) = whole_rx.recv() => {
-                if f.head.stream == wire::STREAM_OVERVIEW {
+                if f.head.stream >= wire::STREAM_WINDOWS {
+                    if let Some(w) = wins.get_mut(&f.head.stream) {
+                        w.reasm.push_frame(f, now_us(start));
+                    }
+                } else if f.head.stream == wire::STREAM_OVERVIEW {
                     ov_reasm.push_frame(f, now_us(start));
                 } else {
                     reasm.push_frame(f, now_us(start));
@@ -764,6 +864,22 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
         pct(0.95),
         lat.last(),
     );
+    for (stream, w) in &wins {
+        let d = w
+            .first
+            .map_or(0.0, |f| f.elapsed().as_secs_f64())
+            .max(0.001);
+        println!(
+            "window {} stream {stream}: frames {} ({:.1}/s), keyframes {}, lost {}, {:.2} Mbit/s, sizes {:?}",
+            w.window,
+            w.frames,
+            w.frames as f64 / d,
+            w.keys,
+            w.lost,
+            w.bytes as f64 * 8.0 / d / 1e6,
+            w.sizes,
+        );
+    }
     if ov_frames > 0 {
         println!(
             "overview: frames {ov_frames} ({:.1}/s), keyframes {ov_keys}, {:.2} Mbit/s",
@@ -846,6 +962,20 @@ async fn run(addr: &str, secs: u64, out: Option<String>) -> Result<(), String> {
 
 /// Input as the client sends it: one datagram with the newest events, repeated after 5, 20
 /// and 60 ms.
+/// A window stream (feature::WINDOWS), as the probe counts it.
+#[derive(Default)]
+struct WinStream {
+    window: u64,
+    reasm: Reassembler,
+    frames: u64,
+    bytes: u64,
+    keys: u64,
+    lost: u64,
+    sizes: Vec<(u32, u32)>,
+    first: Option<Instant>,
+    out: Option<std::fs::File>,
+}
+
 fn send_datagrams(
     conn: &quinn::Connection,
     inputs: &Arc<std::sync::Mutex<wire::InputSender>>,

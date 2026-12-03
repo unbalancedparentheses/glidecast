@@ -73,7 +73,8 @@ desktop's clipboard. Bits 32 and 64: scrolling tiles and the picture cache (belo
 the desktop's notifications (below); the server sets it only if it can watch its session
 bus. The byte is full: bits 256 and up are a second byte, appended to Hello (after
 refresh_hz) and to Welcome (after the Ethernet address); absent, 0. Bit 256: strip drags
-(below; with bit 2).
+(below; with bit 2). Bit 512: single windows (below; with bit 2); the server sets it only if
+niri's screencast service is on its session bus.
 
 ### Session
 
@@ -129,7 +130,9 @@ addition can append fields); an unknown type is an error. Messages are at most 1
 | 5 | ClientStats | u32 frames, u32 lost, u32 latency_us (median), u32 decode_us | c → s |
 | 6 | Viewport | u32 source x, y, w, h (desktop pixels), u32 width, height (the pixels it is shown with) | c → s |
 | 7 | NiriRequest | JSON, to the end of the message (a request for niri's IPC socket) | c → s |
-| 6–31 | reserved (6: Viewport, phase 4) | | c → s |
+| 9 | WindowOpen | u64 window (niri's id) | c → s |
+| 10 | WindowClose | u16 stream | c → s |
+| 11–31 | reserved | | c → s |
 | 32 | Welcome | u16 version, u32 width, u32 height, str name, u8 features (those of Hello's it uses; absent is 0), 6 bytes: the Ethernet address of its default route (for Wake-on-LAN; zeros or absent: none), u8 features >> 8 (absent is 0) | s → c |
 | 33 | Pong | u64 client_us (echoed), u64 server_us | s → c |
 | 34 | StreamStart | u16 stream, u8 codec, u32 width, u32 height, u32 source x, y, w, h, u32 from_frame (the first frame id it applies to; absent is 0) | s → c |
@@ -140,6 +143,7 @@ addition can append fields); an unknown type is an error. Messages are at most 1
 | 39 | TileCopy | u32 frame, u32 x, y, w, h (the rows to move), u32 dst_y (where they land), u32 count, count × u32 tile index (the tiles to show) | tiles (kind 5) |
 | 40 | TileStash | u32 frame, u64 save, u64 load (niri workspace ids; 0: none), u8 hold | tiles (kind 5) |
 | 41 | TileSettle | u32 frame, u32 count, count × u32 tile index (the tiles to show) | tiles (kind 5) |
+| 42 | WindowStream | u16 stream (0: none was given), u64 window, u8 open, str reason | s → c |
 | 64 | PointerMotion | f32 x, f32 y (desktop pixels) | input |
 | 65 | Button | u32 evdev code (0x110 left, 0x111 right, 0x112 middle), u8 down | input |
 | 66 | Scroll | u8 axis (0 vertical, 1 horizontal), f32 value (≈ pixels, + is down/right), i32 discrete (wheel clicks, 0 for a trackpad) | input |
@@ -185,6 +189,50 @@ ext-image-copy-capture cursor session). niri 26.04 can't, so today's server send
 shape nor position, captures the picture without the cursor, and the client shows its own
 pointer.
 
+**No main picture.** A `Viewport` of 0 × 0 pixels (with bit 512) says the client shows no
+main picture, only single windows: the server captures and encodes nothing for stream 0 (or
+the overview) until the next `Viewport`, which it takes as usual, with a frame at once.
+
+## Single windows
+
+With feature bit 512 (and bit 2) a client can have niri windows streamed on their own, each
+as a video stream of its own, captured by the compositor wherever the window is: on screen,
+scrolled off niri's strip, or on another workspace of the output.
+
+`WindowOpen { window }` asks for niri window `window` (its id in niri's IPC). The server
+answers `WindowStream { stream, window, open: true }` once niri has started casting it, then
+a `StreamStart` for `stream` (its size; `source` is 0, 0 and that size, the window's own
+pixels) before the stream's first frame and again whenever its size changes (the window
+resized, a popup opened beyond it), naming the first frame id of the new size. Stream ids
+start at 2 and aren't used again within a session (frames of a closed stream may still be on
+the way). Each window stream has its own frame ids, losses and `KeyframeRequest`s, as the
+overview does; its frames carry no damage and are never refinements. A window already open
+is answered with its stream again, and a keyframe.
+
+`WindowStream { open: false, reason }` says a stream ended: closed by the client
+(`WindowClose { stream }`), niri stopped casting it (the window closed), the server couldn't
+open it (`stream` 0: no such window, at most 8 at once), or the session ended (not sent:
+the connection is gone). A new session starts with no window streams; a client reconnecting
+opens again the ones it shows.
+
+How the server does it: niri implements `org.gnome.Mutter.ScreenCast` on the session bus
+(what xdg-desktop-portal-gnome calls behind its dialog); the server is the desktop's user, so
+it calls it itself, with no portal and no dialog: `CreateSession`, `RecordWindow
+{window-id, cursor-mode: hidden}`, `Start`, and the stream's `PipeWireStreamAdded` names a
+PipeWire node. Its own PipeWire stream takes the node's buffers: niri's dmabufs, linear (the
+modifier niri fixates from what both sides list), XRGB8888 or ARGB8888, at the window's size
+with what niri draws around it (its shadow: foot's 1257 × 1368 window comes as 1267 × 1378),
+which VAAPI imports as it does the output's captures; an encoder of its own per window
+(the server's `--bitrate` and `--qp`, as the main stream starts), paced with the rest. niri
+queues a buffer only when the window changed, at most as often as the output refreshes (and
+the client's display, the stream's maximum frame rate). A window niri doesn't draw (another
+workspace, scrolled off, the session locked) gets frame callbacks only about once a second
+(niri 26.04 throttles invisible surfaces to 995 ms), so an application that repaints
+continuously repaints, and is cast, once a second until it is shown again. The cast is
+stopped (`Session.Stop`) whenever its stream ends; a server killed mid-cast leaves niri an
+inactive cast until niri restarts (niri drops casts with their D-Bus objects, not with the
+caller's connection).
+
 ## Video datagrams
 
 An encoded frame (an Annex-B access unit: for HEVC, VPS/SPS/PPS before every keyframe) is cut
@@ -194,7 +242,7 @@ into fragments that each fit one datagram. Every fragment carries the 24-byte he
 |---|---|
 | 0 | kind = 0 (video) |
 | 1 | flags: bit 0 keyframe, bit 1 refinement (the previous picture encoded again to sharpen it; not a new capture), bit 2 damage (the frame's data starts with its damage: lossless tiles, below), bit 3 strip (then, after the damage if any: u8 gesture, f32 total; strip drags, below) |
-| 2–3 | u16 stream (0: the main picture; others reserved for an overview and single windows) |
+| 2–3 | u16 stream (0: the main picture; 1: the overview; 2 and up: single windows) |
 | 4–7 | u32 frame id, +1 per frame per stream, wrapping |
 | 8–9 | u16 fragment index |
 | 10–11 | u16 fragment count |

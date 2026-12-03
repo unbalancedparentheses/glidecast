@@ -40,6 +40,7 @@ use crate::niri::{self, Niri};
 use crate::render::{Draw, Glass, Renderer};
 use crate::stats::{Stats, now_us};
 use crate::video;
+use crate::views::WinView;
 
 pub enum UserEvent {
     /// A video picture is waiting: drawn at once, not on the next redraw.
@@ -51,6 +52,8 @@ pub enum UserEvent {
     Link(video::Link),
     /// A desktop notification was clicked: to the front, and to its niri window (0: none).
     Notified(u64),
+    /// A single window's stream opened or ended.
+    Window(video::WinNews),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -97,6 +100,8 @@ pub enum Remote {
         overview: video::Slot,
         lossless: crate::tiles::Shared,
         predict: crate::predict::Shared,
+        /// Single windows' pictures, by stream.
+        wins: video::WinSlots,
     },
 }
 
@@ -309,6 +314,15 @@ pub struct App {
     /// macOS: the display at 120 Hz while there is activity.
     #[cfg(target_os = "macos")]
     refresh: Option<crate::macos::Refresh>,
+    /// Single windows in Mac windows of their own (views.rs), and those named on the command
+    /// line not yet found among niri's windows.
+    views: HashMap<WindowId, WinView>,
+    pending: Vec<String>,
+    /// The whole desktop's window is shown (not with `--window` alone).
+    main_shown: bool,
+    /// GLIDECAST_TEST_SECS: single windows drawn in the background (never shown, never
+    /// focused) until then, and what they drew said.
+    test_until: Option<Instant>,
 }
 
 impl App {
@@ -365,7 +379,258 @@ impl App {
             sent_view_at: None,
             #[cfg(target_os = "macos")]
             refresh: None,
+            views: HashMap::new(),
+            pending: vec![],
+            main_shown: true,
+            test_until: std::env::var("GLIDECAST_TEST_SECS")
+                .ok()
+                .and_then(|v| v.parse::<f64>().ok())
+                .map(|s| Instant::now() + Duration::from_secs_f64(s)),
         }
+    }
+
+    /// `--window SPEC`: these windows on their own, found among niri's once it says what
+    /// there is; the whole desktop's window too only with `desktop`.
+    pub fn single_windows(&mut self, specs: Vec<String>, desktop: bool) {
+        self.main_shown = desktop || specs.is_empty();
+        self.pending = specs;
+        if !self.main_shown {
+            let Remote::Video { sender, .. } = &self.remote;
+            sender.main_off();
+        }
+    }
+
+    fn sender(&self) -> &Arc<video::Sender> {
+        let Remote::Video { sender, .. } = &self.remote;
+        sender
+    }
+
+    /// Open a Mac window for niri window `id` (or bring its one to the front).
+    fn open_view(&mut self, event_loop: &ActiveEventLoop, id: u64) {
+        if let Some(v) = self.views.values().find(|v| v.niri == id) {
+            v.window.focus_window();
+            return;
+        }
+        if !self.sender().windows() {
+            eprintln!(
+                "glidecast: this server can't stream single windows (it needs niri's screencast service)"
+            );
+            return;
+        }
+        let Some(w) = self.state.windows.get(&id) else {
+            return;
+        };
+        let background = self.bench.is_some() || self.test_until.is_some();
+        let view = WinView::new(event_loop, w, screen_area(event_loop), background);
+        self.sender().window_open(id);
+        self.views.insert(view.window.id(), view);
+    }
+
+    /// Windows named on the command line, once niri has said which there are.
+    fn open_pending(&mut self, event_loop: &ActiveEventLoop) {
+        if self.pending.is_empty() || self.state.windows.is_empty() {
+            return;
+        }
+        for spec in std::mem::take(&mut self.pending) {
+            match self.state.find(&spec) {
+                Some(id) => self.open_view(event_loop, id),
+                None => eprintln!("glidecast: no window called {spec:?}"),
+            }
+        }
+        if !self.main_shown && self.views.is_empty() {
+            event_loop.exit();
+        }
+    }
+
+    fn close_view(&mut self, event_loop: &ActiveEventLoop, id: WindowId) {
+        if let Some(v) = self.views.remove(&id)
+            && let Some(stream) = v.stream
+        {
+            self.sender().window_close(stream);
+        }
+        if !self.main_shown && self.views.is_empty() {
+            event_loop.exit();
+        }
+    }
+
+    fn window_news(&mut self, event_loop: &ActiveEventLoop, news: video::WinNews) {
+        match news {
+            video::WinNews::Opened { stream, window } => {
+                if let Some(v) = self.views.values_mut().find(|v| v.niri == window) {
+                    v.stream = Some(stream);
+                } else {
+                    // Closed here meanwhile.
+                    self.sender().window_close(stream);
+                }
+            }
+            video::WinNews::Ended {
+                stream,
+                window,
+                reason,
+            } => {
+                let gone = self
+                    .views
+                    .iter()
+                    .find(|(_, v)| {
+                        v.stream == Some(stream) || (v.stream.is_none() && v.niri == window)
+                    })
+                    .map(|(k, _)| *k);
+                if let Some(k) = gone {
+                    eprintln!("glidecast: window {window}: {reason}");
+                    self.views.remove(&k);
+                    if !self.main_shown && self.views.is_empty() {
+                        event_loop.exit();
+                    }
+                }
+            }
+        }
+    }
+
+    /// New pictures for the single windows, drawn.
+    fn draw_views(&mut self) {
+        let Remote::Video { wins, .. } = &self.remote;
+        let wins = wins.lock().unwrap().clone();
+        for v in self.views.values_mut() {
+            let shown = v
+                .stream
+                .and_then(|s| wins.get(&s))
+                .and_then(|slot| slot.lock().unwrap().take());
+            if let Some(sh) = shown {
+                v.draw(Some(&sh.picture));
+            }
+        }
+    }
+
+    fn view_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        match event {
+            WindowEvent::CloseRequested => self.close_view(event_loop, id),
+            WindowEvent::Resized(size) => {
+                if let Some(v) = self.views.get_mut(&id) {
+                    v.resize(size);
+                }
+            }
+            WindowEvent::RedrawRequested => {
+                if let Some(v) = self.views.get_mut(&id) {
+                    v.draw(None);
+                }
+            }
+            WindowEvent::Focused(true) => {
+                crate::notify::FOCUSED.store(true, std::sync::atomic::Ordering::Relaxed);
+                // Keys go to the focused window: have niri focus this one.
+                if let Some(v) = self.views.get(&id) {
+                    let n = v.niri.to_string();
+                    self.niri.actions(&[&["focus-window", "--id", &n]]);
+                }
+            }
+            WindowEvent::Focused(false) => {
+                crate::notify::FOCUSED.store(false, std::sync::atomic::Ordering::Relaxed);
+                self.release_all();
+                if let Some(v) = self.views.get_mut(&id)
+                    && v.buttons != 0
+                {
+                    v.buttons = 0;
+                    self.view_pointer(id);
+                }
+            }
+            WindowEvent::ModifiersChanged(m) => {
+                self.mods = m.state();
+                self.ralt = m.ralt_state() == winit::keyboard::ModifiersKeyState::Pressed;
+            }
+            WindowEvent::KeyboardInput {
+                event,
+                is_synthetic: false,
+                ..
+            } => self.key(event, event_loop),
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(v) = self.views.get_mut(&id) {
+                    let p = position.to_logical::<f64>(v.window.scale_factor());
+                    v.cursor = Point::new(p.x, p.y);
+                    self.view_pointer(id);
+                }
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let mask = match button {
+                    MouseButton::Left => 1,
+                    MouseButton::Middle => 2,
+                    MouseButton::Right => 4,
+                    _ => return,
+                };
+                if let Some(v) = self.views.get_mut(&id) {
+                    if state == ElementState::Pressed {
+                        v.buttons |= mask;
+                    } else {
+                        v.buttons &= !mask;
+                    }
+                    self.view_pointer(id);
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let dy = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => -f64::from(y) * 15.0,
+                    MouseScrollDelta::PixelDelta(p) => -p.y,
+                };
+                let Some(v) = self.views.get_mut(&id) else {
+                    return;
+                };
+                v.wheel += dy;
+                let clicks = (v.wheel / 15.0).trunc();
+                v.wheel -= clicks * 15.0;
+                let Some((x, y)) = self.view_at(id) else {
+                    return;
+                };
+                let buttons = self.views[&id].buttons;
+                let bit = if clicks < 0.0 { 8 } else { 16 };
+                for _ in 0..clicks.abs() as u32 {
+                    self.send_pointer(x, y, buttons | bit);
+                    self.send_pointer(x, y, buttons);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Where a view's pointer is on the desktop, if that can be known (views.rs).
+    fn view_at(&self, id: WindowId) -> Option<(f64, f64)> {
+        let v = self.views.get(&id)?;
+        let w = self.state.windows.get(&v.niri)?;
+        let shown = w
+            .workspace
+            .and_then(|ws| self.state.workspaces.get(&ws))
+            .is_some_and(|ws| ws.active);
+        v.to_desk(w, shown)
+    }
+
+    /// A view's pointer and buttons to the desktop, where it maps onto the window.
+    fn view_pointer(&self, id: WindowId) {
+        if let Some((x, y)) = self.view_at(id) {
+            self.send_pointer(x, y, self.views[&id].buttons);
+        }
+    }
+
+    /// Resizes of views settled: their widths (and floating heights) to niri.
+    fn resize_views(&mut self) -> Option<Instant> {
+        let mut due = None;
+        let mut actions: Vec<(String, String, Option<String>)> = vec![];
+        for v in self.views.values_mut() {
+            if let Some(w) = self.state.windows.get(&v.niri)
+                && let Some((width, height)) = v.settled(w)
+            {
+                actions.push((
+                    v.niri.to_string(),
+                    width.to_string(),
+                    height.map(|h| h.to_string()),
+                ));
+            }
+            due = due.into_iter().chain(v.due()).min();
+        }
+        for (id, width, height) in &actions {
+            self.niri
+                .actions(&[&["set-window-width", "--id", id, width]]);
+            if let Some(h) = height {
+                self.niri.actions(&[&["set-window-height", "--id", id, h]]);
+            }
+        }
+        due
     }
 
     /// niri's requests through the video server (and its events from it), not over ssh.
@@ -539,6 +804,11 @@ impl App {
     fn niri_event(&mut self, ev: niri::Event) {
         let moved = self.state.apply(ev);
         self.bar.update(&self.state);
+        for v in self.views.values() {
+            if let Some(w) = self.state.windows.get(&v.niri) {
+                v.set_title(w);
+            }
+        }
         // A column resized or moved: keep the zoomed one in view.
         if let Mode::Window(id) = self.mode
             && let Some(w) = self.state.windows.get(&id)
@@ -1136,6 +1406,10 @@ impl App {
     /// pixels), so it sends that and no more. At most every 100 ms; the last change always
     /// goes (`about_to_wait` comes back for it). Returns when to try again, if waiting.
     fn send_viewport(&mut self) -> Option<Instant> {
+        // No main window (only single windows): its picture stays off.
+        if !self.main_shown || self.window.is_none() {
+            return None;
+        }
         let Remote::Video { sender, .. } = &self.remote;
         let r = self.vp.visible();
         let s = self.scale_factor() * self.vp.at.scale;
@@ -1335,6 +1609,11 @@ fn screen_area(event_loop: &ActiveEventLoop) -> Rect {
 
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if !self.main_shown {
+            #[cfg(target_os = "macos")]
+            crate::macos::install_menu();
+            return;
+        }
         if self.window.is_none() {
             #[cfg(target_os = "macos")]
             {
@@ -1353,12 +1632,19 @@ impl ApplicationHandler<UserEvent> for App {
 
     fn user_event(&mut self, event_loop: &ActiveEventLoop, event: UserEvent) {
         match event {
-            UserEvent::Picture => self.draw(),
+            UserEvent::Picture => {
+                self.draw();
+                self.draw_views();
+            }
+            UserEvent::Window(news) => self.window_news(event_loop, news),
             UserEvent::Closed(why) => {
                 eprintln!("glidecast: {why}");
                 event_loop.exit();
             }
-            UserEvent::Niri(ev) => self.niri_event(ev),
+            UserEvent::Niri(ev) => {
+                self.niri_event(ev);
+                self.open_pending(event_loop);
+            }
             UserEvent::Link(video::Link::Down(why)) => {
                 if self.link_down.is_none() {
                     // What was held is released on the server when its session ends; here it
@@ -1384,6 +1670,18 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Link(video::Link::Up) => {
+                // A new session: the single windows open again (new streams), and the main
+                // picture stays off if it was.
+                for v in self.views.values_mut() {
+                    v.stream = None;
+                }
+                let ids: Vec<u64> = self.views.values().map(|v| v.niri).collect();
+                if !self.main_shown {
+                    self.sender().main_off();
+                }
+                for id in ids {
+                    self.sender().window_open(id);
+                }
                 self.link_down = None;
                 self.sent_view = None; // a new session: tell it again
                 self.stats_painted = None;
@@ -1393,7 +1691,10 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+    fn window_event(&mut self, event_loop: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
+        if self.views.contains_key(&id) {
+            return self.view_event(event_loop, id, event);
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Resized(size) => {
@@ -1446,6 +1747,12 @@ impl ApplicationHandler<UserEvent> for App {
                     if button == MouseButton::Left {
                         self.bar_click();
                     }
+                    // A window's button, right-clicked: that window in a Mac window of its own.
+                    if button == MouseButton::Right
+                        && let Some(Target::Window(id)) = self.bar.target(self.cursor.x)
+                    {
+                        self.open_view(event_loop, id);
+                    }
                     return;
                 }
                 if down {
@@ -1467,6 +1774,29 @@ impl ApplicationHandler<UserEvent> for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(t) = self.test_until {
+            if Instant::now() >= t {
+                for v in self.views.values() {
+                    let secs = v
+                        .first
+                        .map_or(0.0, |f| f.elapsed().as_secs_f64())
+                        .max(0.001);
+                    println!(
+                        "view of window {} (stream {:?}): {} pictures drawn ({:.1}/s), {:?}, Mac window {:?} points",
+                        v.niri,
+                        v.stream,
+                        v.frames,
+                        v.frames as f64 / secs,
+                        v.size,
+                        v.window
+                            .inner_size()
+                            .to_logical::<f64>(v.window.scale_factor()),
+                    );
+                }
+                return event_loop.exit();
+            }
+        }
+        let resize_due = self.resize_views();
         let view_due = self.send_viewport();
         // A strip drag let go when the fingers and their momentum are done.
         let shifted = self.drag.offset();
@@ -1537,7 +1867,13 @@ impl ApplicationHandler<UserEvent> for App {
             }
         }
         // A viewport change still to send, guesses to expire, a drag to let go: come back.
-        if let Some(due) = view_due.into_iter().chain(guess_due).chain(drag_due).min()
+        if let Some(due) = view_due
+            .into_iter()
+            .chain(guess_due)
+            .chain(drag_due)
+            .chain(resize_due)
+            .chain(self.test_until)
+            .min()
             && !matches!(event_loop.control_flow(), ControlFlow::WaitUntil(t) if t < due)
         {
             event_loop.set_control_flow(ControlFlow::WaitUntil(due));

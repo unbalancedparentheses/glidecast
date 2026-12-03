@@ -28,6 +28,12 @@ pub struct Window {
     /// The tile's size, in the output's logical pixels.
     pub width: f64,
     pub height: f64,
+    /// The window's own size, and where it sits in its tile.
+    pub window_size: (f64, f64),
+    pub offset_in_tile: (f64, f64),
+    /// Where its tile is on the output (niri says so only for floating windows).
+    pub tile_pos: Option<(f64, f64)>,
+    pub floating: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -58,6 +64,12 @@ impl Workspace {
 pub struct Layout {
     pos_in_scrolling_layout: Option<(usize, usize)>,
     tile_size: Option<(f64, f64)>,
+    #[serde(default)]
+    window_size: Option<(f64, f64)>,
+    #[serde(default)]
+    tile_pos_in_workspace_view: Option<(f64, f64)>,
+    #[serde(default)]
+    window_offset_in_tile: Option<(f64, f64)>,
 }
 
 #[derive(Deserialize)]
@@ -71,6 +83,8 @@ pub struct WindowJson {
     workspace_id: Option<u64>,
     #[serde(default)]
     is_focused: bool,
+    #[serde(default)]
+    is_floating: bool,
     #[serde(default)]
     layout: Layout,
 }
@@ -120,6 +134,10 @@ impl From<WindowJson> for Window {
             row,
             width,
             height,
+            window_size: d.layout.window_size.unwrap_or((width, height)),
+            offset_in_tile: d.layout.window_offset_in_tile.unwrap_or_default(),
+            tile_pos: d.layout.tile_pos_in_workspace_view,
+            floating: d.is_floating,
         }
     }
 }
@@ -167,6 +185,13 @@ impl State {
                     if let Some((width, height)) = l.tile_size {
                         (w.width, w.height) = (width, height);
                     }
+                    if let Some(size) = l.window_size {
+                        w.window_size = size;
+                    }
+                    if let Some(o) = l.window_offset_in_tile {
+                        w.offset_in_tile = o;
+                    }
+                    w.tile_pos = l.tile_pos_in_workspace_view;
                 }
             }
             Event::WorkspacesChanged { workspaces } => {
@@ -199,6 +224,39 @@ impl State {
             }
         }
         self.focused.filter(|f| Some(*f) != old)
+    }
+
+    /// The window `spec` names: its niri id, else an app id equal to it, else a title that
+    /// contains it (case aside); among several, the focused one, else the lowest id.
+    pub fn find(&self, spec: &str) -> Option<u64> {
+        if let Ok(id) = spec.parse::<u64>()
+            && self.windows.contains_key(&id)
+        {
+            return Some(id);
+        }
+        let lower = spec.to_lowercase();
+        let pick = |m: Vec<u64>| {
+            m.iter()
+                .copied()
+                .find(|id| Some(*id) == self.focused)
+                .or_else(|| m.iter().copied().min())
+        };
+        let by_app: Vec<u64> = self
+            .windows
+            .values()
+            .filter(|w| w.app_id.eq_ignore_ascii_case(spec))
+            .map(|w| w.id)
+            .collect();
+        if !by_app.is_empty() {
+            return pick(by_app);
+        }
+        pick(
+            self.windows
+                .values()
+                .filter(|w| w.title.to_lowercase().contains(&lower))
+                .map(|w| w.id)
+                .collect(),
+        )
     }
 
     /// By output, then position on it.
@@ -245,6 +303,10 @@ fn request(args: &[&str]) -> Option<String> {
     let action = match args {
         ["focus-window", "--id", id] => json!({ "FocusWindow": { "id": id.parse::<u64>().ok()? } }),
         ["center-column"] => json!({ "CenterColumn": {} }),
+        ["set-window-width", "--id", id, px] => json!({ "SetWindowWidth": {
+            "id": id.parse::<u64>().ok()?, "change": { "SetFixed": px.parse::<i32>().ok()? } } }),
+        ["set-window-height", "--id", id, px] => json!({ "SetWindowHeight": {
+            "id": id.parse::<u64>().ok()?, "change": { "SetFixed": px.parse::<i32>().ok()? } } }),
         ["focus-workspace", r] => {
             let reference = match r.parse::<u8>() {
                 Ok(i) => json!({ "Index": i }),
@@ -458,6 +520,21 @@ mod tests {
     }
 
     #[test]
+    fn windows_named_on_the_command_line() {
+        let s = desktop();
+        assert_eq!(s.find("12"), Some(12));
+        assert_eq!(s.find("FOOT"), Some(12)); // an app id
+        assert_eq!(s.find("Mai"), Some(11)); // part of a title
+        assert_eq!(s.find("o"), Some(13)); // "float", "other": the lowest id
+        assert_eq!(s.find("nothing"), None);
+        let f = &s.windows[&13];
+        assert!(f.floating);
+        assert_eq!(f.tile_pos, Some((10.0, 10.0)));
+        assert_eq!(s.windows[&11].window_size, (1270.0, 1390.0));
+        assert_eq!(s.windows[&11].offset_in_tile, (5.0, 5.0));
+    }
+
+    #[test]
     fn other_events_are_skipped() {
         assert!(Event::parse(r#"{"KeyboardLayoutsChanged":{"keyboard_layouts":{}}}"#).is_none());
         assert!(Event::parse("not json").is_none());
@@ -472,6 +549,10 @@ mod tests {
         assert_eq!(
             request(&["center-column"]).unwrap(),
             r#"{"Action":{"CenterColumn":{}}}"#
+        );
+        assert_eq!(
+            request(&["set-window-width", "--id", "7", "800"]).unwrap(),
+            r#"{"Action":{"SetWindowWidth":{"change":{"SetFixed":800},"id":7}}}"#
         );
         assert_eq!(
             request(&["focus-workspace", "2"]).unwrap(),

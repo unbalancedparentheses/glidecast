@@ -7,6 +7,9 @@
 //!                                       the client, with it, lets that client in
 //!   glidecast-server allow FINGERPRINT  let a client in (its `glidecast --fingerprint-self`)
 //!   glidecast-server fingerprint        this server's fingerprint, for clients to pin
+//!   glidecast-server window-probe ID [SECONDS]  capture niri window ID for a while, say how
+//!                                       often frames came (no pixels kept; the cast is
+//!                                       stopped after)
 //!
 //! Options:
 //!   --listen ADDR:PORT   where to listen (default [::]:7420; better the Tailscale address)
@@ -39,6 +42,8 @@
 #[cfg(target_os = "linux")]
 mod capture;
 #[cfg(target_os = "linux")]
+mod cast;
+#[cfg(target_os = "linux")]
 mod clipboard;
 #[cfg(target_os = "linux")]
 mod clock;
@@ -60,6 +65,8 @@ mod session;
 mod tiles;
 #[cfg(target_os = "linux")]
 mod uinput;
+#[cfg(target_os = "linux")]
+mod windows;
 #[cfg(target_os = "linux")]
 mod wl;
 #[cfg(target_os = "linux")]

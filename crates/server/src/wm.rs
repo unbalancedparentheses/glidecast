@@ -49,9 +49,12 @@ const QUERIES: &[&str] = &[
     "FocusedWindow",
 ];
 
-/// Actions a client may ask for: moving the focus and the view, nothing that runs anything
-/// or changes the configuration.
+/// Actions a client may ask for: moving the focus and the view, and a window's size (a single
+/// window's Mac window resized: its width, and a floating one's height), nothing that runs
+/// anything or changes the configuration.
 const ACTIONS: &[&str] = &[
+    "SetWindowWidth",
+    "SetWindowHeight",
     "FocusWindow",
     "FocusWorkspace",
     "FocusWorkspaceUp",
@@ -312,6 +315,10 @@ mod tests {
         assert!(allowed(r#""Version""#, true));
         assert!(allowed(r#"{"Action":{"FocusWindow":{"id":3}}}"#, false));
         assert!(allowed(r#"{"Action":{"CenterColumn":{}}}"#, false));
+        assert!(allowed(
+            r#"{"Action":{"SetWindowWidth":{"id":3,"change":{"SetFixed":800}}}}"#,
+            false
+        ));
         assert!(!allowed(r#"{"Action":{"CenterColumn":{}}}"#, true)); // view-only
         assert!(!allowed(
             r#"{"Action":{"Spawn":{"command":["sh"]}}}"#,
