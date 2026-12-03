@@ -24,7 +24,7 @@ use crate::tiles::Tiles;
 const USAGE: &str = "usage: glidecast-server [--listen ADDR:PORT] [--output NAME] [--device PATH] \
 [--codec hevc|h264|av1] [--rc vbr|cqp|qvbr] [--bitrate KBPS] [--qp N] [--fps N] [--gop N] [--rate MBPS] [--max-rate MBPS] \
 [--refine N] [--reliable none|keyframes|all] [--shm] [--keymap LAYOUT[:VARIANT]] \
-[--view-only] [--wake-display]\n       glidecast-server pair\n       glidecast-server allow FINGERPRINT [COMMENT]\n       glidecast-server fingerprint\n       glidecast-server window-probe ID [SECONDS]";
+[--view-only] [--wake-display]\n       glidecast-server pair\n       glidecast-server allow FINGERPRINT [COMMENT]\n       glidecast-server fingerprint";
 
 #[derive(Clone)]
 struct Config {
@@ -176,16 +176,6 @@ pub fn main() {
             println!("pairing over (the server's log says whether a client paired)");
             return;
         }
-        Some("window-probe") => {
-            args.next();
-            let id = args
-                .next()
-                .and_then(|a| a.parse().ok())
-                .unwrap_or_else(|| usage());
-            let secs = args.next().and_then(|a| a.parse().ok()).unwrap_or(10.0);
-            crate::cast::probe(id, secs, 240).unwrap_or_else(|e| die(e));
-            return;
-        }
         Some("fingerprint") => {
             let id = Identity::load_or_create(&dir, "server").unwrap_or_else(|e| die(e));
             println!("{}", id.fingerprint());
@@ -315,8 +305,8 @@ type Current = Arc<Mutex<Option<(quinn::Connection, Arc<Shared>)>>>;
 
 /// What the session's tasks and its video thread share.
 #[derive(Default)]
-pub(crate) struct Shared {
-    pub(crate) stop: AtomicBool,
+struct Shared {
+    stop: AtomicBool,
     /// The client reported a loss (pacing slows down).
     loss: AtomicBool,
     keyframe: AtomicBool,
@@ -326,7 +316,7 @@ pub(crate) struct Shared {
     overview_key: AtomicBool,
     /// The most the client lets the video use, kbit/s (Config: a data saver); 0, no cap.
     cap_kbps: AtomicU32,
-    pub(crate) stats: Mutex<Accum>,
+    stats: Mutex<Accum>,
     /// Bytes of lossless tiles sent (the tiles thread counts them).
     tile_bytes: Arc<AtomicU64>,
     /// The client's latest viewport (source x, y, w, h; pixels w, h), not yet applied.
@@ -340,13 +330,6 @@ pub(crate) struct Shared {
     /// input thread writes, the video thread tags frames with what they show).
     strip_on: AtomicBool,
     strip: Arc<Mutex<glidecast_proto::strip::Log>>,
-    /// Where frames go (pacing, reliable keyframes), and the GPU the output is captured on:
-    /// for window streams (windows.rs), once the video thread has them.
-    pub(crate) out: std::sync::OnceLock<Out>,
-    pub(crate) render_node: std::sync::OnceLock<String>,
-    /// Where the single windows are on screen, from their casts' cursor metadata (place.rs):
-    /// window threads write, the input thread reads.
-    pub(crate) places: Arc<crate::place::Places>,
     /// Loss repair (feature::REPAIR), if agreed, and the pacer that does it (the datagram
     /// task hands it the client's nacks).
     repair: std::sync::OnceLock<crate::pace::Repair>,
@@ -368,9 +351,9 @@ impl Shared {
 type ViewRequest = ([u32; 4], (u32, u32));
 
 #[derive(Default)]
-pub(crate) struct Accum {
+struct Accum {
     frames: u32,
-    pub(crate) bytes: u32,
+    bytes: u32,
     keyframes: u32,
     capture_us: u64,
     encode_us: u64,
@@ -502,7 +485,6 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
     // The video thread's announcements (a new viewport's StreamStart) for the control stream.
     let (starts_tx, mut starts_rx) = tokio::sync::mpsc::unbounded_channel::<Msg>();
-    let starts_win = starts_tx.clone();
     let video = {
         let (conn, shared, config) = (conn.clone(), shared.clone(), config.clone());
         let rt = tokio::runtime::Handle::current();
@@ -555,16 +537,6 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         && features & wire::feature::STRIP != 0
         && std::env::var_os("GLIDECAST_STRIP").is_none_or(|v| v != "0");
     shared.strip_on.store(strip, Ordering::Relaxed);
-    // Single windows as streams of their own, if niri can cast them (GLIDECAST_WINDOWS=0
-    // here: never).
-    let windows_ok = niri.is_some()
-        && features & wire::feature::WINDOWS != 0
-        && std::env::var_os("GLIDECAST_WINDOWS").is_none_or(|v| v != "0")
-        && (crate::windows::synthetic() || crate::cast::available().await);
-    // The pointer onto single windows wherever niri shows them (their casts' cursor
-    // metadata), if the client sends it so and may move the pointer at all.
-    let window_pointer =
-        windows_ok && !config.view_only && features & wire::feature::WINDOW_POINTER != 0;
     let features = features & (wire::feature::INPUT_DATAGRAMS | wire::feature::OVERVIEW)
         | if notes.is_some() {
             wire::feature::NOTIFY
@@ -572,16 +544,6 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
             0
         }
         | if strip { wire::feature::STRIP } else { 0 }
-        | if windows_ok {
-            wire::feature::WINDOWS
-        } else {
-            0
-        }
-        | if window_pointer {
-            wire::feature::WINDOW_POINTER
-        } else {
-            0
-        }
         | if repair.is_some() {
             wire::feature::REPAIR
         } else {
@@ -638,7 +600,6 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
             let keymap = config.keymap.clone();
             let heard = shared.heard_us.clone();
             let strip_log = strip.then(|| shared.strip.clone());
-            let places = window_pointer.then(|| (shared.places.clone(), niri.clone()));
             // xkb's state isn't Send: everything input is made on its own thread.
             thread::spawn(move || {
                 let inj = Keymap::new(&keymap.0, &keymap.1).and_then(|km| {
@@ -648,10 +609,6 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                 match inj {
                     Ok(mut inj) => {
                         inj.strip = strip_log;
-                        if let Some((places, Some(niri))) = places {
-                            inj.windows =
-                                Some(crate::input::WindowInput::new(places, niri, &output));
-                        }
                         inj.run(rx, heard)
                     }
                     Err(e) => eprintln!("glidecast-server: input: {e}"),
@@ -804,8 +761,6 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
     // niri's events to the client, and its requests to niri.
     let niri_events = niri.clone().map(|path| {
         let conn = conn.clone();
-        // niri saying windows may have moved: their places aren't sure any more.
-        let places = window_pointer.then(|| shared.places.clone());
         let track = stash.then(|| {
             let shared = shared.clone();
             let on: crate::wm::OnWorkspace = Box::new(move |id| {
@@ -815,15 +770,12 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
             (output_name.clone(), on)
         });
         tokio::spawn(async move {
-            if let Err(e) = crate::wm::events(path, conn, track, places).await {
+            if let Err(e) = crate::wm::events(path, conn, track).await {
                 eprintln!("glidecast-server: niri events: {e}");
             }
         })
     });
     let mut niri_requests = niri.map(crate::wm::Requests::new);
-
-    // Window streams, by stream id (feature::WINDOWS).
-    let mut windows = crate::windows::Windows::new(shared.clone(), config.settings, starts_win);
 
     // Control: pings, keyframe requests, config, stats both ways (read by a task of its own:
     // reading in the select below would lose a message half read when another branch won).
@@ -842,9 +794,7 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                     }
                 }
                 Ok(Some(Msg::KeyframeRequest { loss, stream })) => {
-                    if stream >= wire::STREAM_WINDOWS {
-                        windows.keyframe(stream);
-                    } else if stream == wire::STREAM_OVERVIEW {
+                    if stream == wire::STREAM_OVERVIEW {
                         shared.overview_key.store(true, Ordering::Relaxed);
                     } else {
                         shared.keyframe.store(true, Ordering::Relaxed);
@@ -871,22 +821,6 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                     *shared.view.lock().unwrap() = Some((source, (width, height)));
                     shared.ring();
                 }
-                Ok(Some(Msg::WindowOpen { window })) => {
-                    if windows_ok {
-                        windows.open(window);
-                    } else {
-                        let m = Msg::WindowStream {
-                            stream: 0,
-                            window,
-                            open: false,
-                            reason: "this server can't stream single windows".into(),
-                        };
-                        if let Err(e) = net::write_msg(&mut send, &m).await {
-                            break Err(e.to_string());
-                        }
-                    }
-                }
-                Ok(Some(Msg::WindowClose { stream })) => windows.close(stream),
                 Ok(Some(Msg::ClientStats(s))) => {
                     if s.lost > 0 {
                         shared.loss.store(true, Ordering::Relaxed);
@@ -901,9 +835,6 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
                 Err(e) => break Err(e.to_string()),
             }},
             Some(m) = starts_rx.recv() => {
-                if let Msg::WindowStream { stream, open: false, .. } = &m {
-                    windows.ended(*stream);
-                }
                 if let Err(e) = net::write_msg(&mut send, &m).await {
                     break Err(e.to_string());
                 }
@@ -933,8 +864,6 @@ async fn session(conn: quinn::Connection, config: Config, current: Current) -> R
         }
     };
     shared.stop.store(true, Ordering::Relaxed);
-    // Every window cast stopped (niri keeps casting otherwise) before the session is over.
-    windows.stop_all().await;
     input.abort();
     if let Some(t) = niri_events {
         t.abort();
@@ -1136,33 +1065,9 @@ fn video(
         unacked: unacked.clone(),
         reliable: config.reliable,
     };
-    let _ = shared.out.set(out.clone());
-    let _ = shared.render_node.set(cap.render_node.clone());
-    // The client shows no main picture (a Viewport of 0 × 0: only single windows): nothing
-    // is captured or encoded until it asks for one again.
-    let mut paused = false;
     while !stop() {
         if shared.loss.swap(false, Ordering::Relaxed) {
             pacer.loss();
-        }
-        if paused {
-            let resume = {
-                let mut v = shared.view.lock().unwrap();
-                match *v {
-                    Some((_, (pw, ph))) if pw > 0 && ph > 0 => true,
-                    Some(_) => {
-                        *v = None;
-                        false
-                    }
-                    None => false,
-                }
-            };
-            if !resume {
-                thread::sleep(Duration::from_millis(20));
-                continue;
-            }
-            paused = false;
-            eprintln!("glidecast-server: the main picture again");
         }
         // niri moved the output to another workspace: both sides put the tiles away and
         // take out the new one's; once its animation is over, say which are exact.
@@ -1214,7 +1119,7 @@ fn video(
             if let Some(o) = &mut ov {
                 o.fps = step.overview_fps;
             }
-            if step.scale != view_scale && !paused {
+            if step.scale != view_scale {
                 let mut v = shared.view.lock().unwrap();
                 if v.is_none() {
                     *v = Some(asked_view.unwrap_or(([0, 0, w, h], (w, h))));
@@ -1239,16 +1144,7 @@ fn video(
         // A new viewport: crop to it (free), at the client's pixel size or less (a new size
         // restarts the encoder: not for changes under a tenth), announced with the first
         // frame id it applies to, and a frame of it at once.
-        let view = shared.view.lock().unwrap().take();
-        if let Some((_, (0, _) | (_, 0))) = view {
-            paused = true;
-            if let Some(o) = &mut ov {
-                o.active = false;
-            }
-            eprintln!("glidecast-server: no main picture (the client shows single windows only)");
-            continue;
-        }
-        if let Some((source, want)) = view {
+        if let Some((source, want)) = shared.view.lock().unwrap().take() {
             asked_view = Some((source, want));
             view_scale = ladder.step().scale;
             let (sw, sh) = (source[2].clamp(2, w), source[3].clamp(2, h));
@@ -1629,10 +1525,9 @@ const SETTLE_MAX: Duration = Duration::from_millis(1500);
 const QUIET_FPS: u32 = 30;
 
 /// Where encoded frames go: datagrams through the pacer, or a reliable stream each.
-#[derive(Clone)]
-pub(crate) struct Out {
-    pub(crate) conn: quinn::Connection,
-    pub(crate) pacer: Arc<Pacer>,
+struct Out {
+    conn: quinn::Connection,
+    pacer: Arc<Pacer>,
     rt: tokio::runtime::Handle,
     /// Bytes of reliable frames sent and not yet acknowledged.
     unacked: Arc<AtomicU64>,
@@ -1640,7 +1535,7 @@ pub(crate) struct Out {
 }
 
 impl Out {
-    pub(crate) fn send(&self, head: &mut Fragment, p: &crate::encode::Packet, max: usize) {
+    fn send(&self, head: &mut Fragment, p: &crate::encode::Packet, max: usize) {
         let reliable = match self.reliable {
             Reliable::None => false,
             Reliable::Keyframes => p.keyframe,

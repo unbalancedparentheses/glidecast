@@ -11,11 +11,6 @@
 //!                             answer); GLIDECAST_WAKE_CMD='ssh pi wakeonlan {mac}' from afar
 //!   glidecast --fingerprint-self
 //!   glidecast --version      the version and the commit it was built from (also in the title)
-//!   glidecast [--video HOST] --window "TITLE, APP ID OR NIRI ID" [--window …] [--desktop]
-//!                             single windows, each in a Mac window of its own (niri casts
-//!                             them wherever they are); the whole desktop too with --desktop.
-//!                             In the desktop's window, a right click on a window in the bar
-//!                             does the same
 //!     --video        a glidecast server (UDP port 7420 unless given)
 //!     --fingerprint  the server's certificate fingerprint; without it, the one remembered in
 //!                    known_servers, or else the first one seen (trust on first use)
@@ -25,8 +20,6 @@
 //!     --decode-bench FILE  decode frames saved by a run with GLIDECAST_RECORD=FILE, with each
 //!                    of this platform's decoders, at typing pace (GLIDECAST_GAP_MS, 700)
 //!   GLIDECAST_DRY=1: watch only; no input reaches the desktop and no niri actions run.
-//!   GLIDECAST_TEST_SECS=N (with --window): the windows drawn in the background, never shown
-//!   or focused, for N seconds; then what each drew is printed (scripts/test-window-live.sh).
 
 mod app;
 mod bar;
@@ -43,7 +36,6 @@ mod stats;
 mod strip;
 mod tiles;
 mod video;
-mod views;
 #[cfg(target_os = "macos")]
 mod vt;
 
@@ -55,7 +47,7 @@ use winit::event_loop::EventLoop;
 use crate::app::{Bench, Remote, UserEvent};
 
 const USAGE: &str = "usage: glidecast [--video HOST[:PORT] [--fingerprint HEX]] \
-[--host SSH-NAME] [--bench N] [--window SPEC]… [--desktop]\n       glidecast --pair HOST\n       glidecast --wake HOST\n       glidecast --fingerprint-self\n       glidecast --notify-test\n       glidecast --version\n       \
+[--host SSH-NAME] [--bench N]\n       glidecast --pair HOST\n       glidecast --wake HOST\n       glidecast --fingerprint-self\n       glidecast --notify-test\n       glidecast --version\n       \
 glidecast --decode-bench FILE";
 
 fn main() {
@@ -63,18 +55,12 @@ fn main() {
     let mut server: Option<String> = None;
     let mut fingerprint = None;
     let mut bench = None;
-    let mut windows: Vec<String> = vec![];
-    let mut desktop = false;
     // An app started by the Finder on older macOS gets a -psn_ argument: not ours.
     let mut args = std::env::args().skip(1).filter(|a| !a.starts_with("-psn_"));
     while let Some(a) = args.next() {
         if a == "--version" || a == "-V" {
             println!("glidecast {}", env!("GLIDECAST_VERSION"));
             return;
-        }
-        if a == "--desktop" {
-            desktop = true;
-            continue;
         }
         if a == "--notify-test" {
             notify::test();
@@ -100,7 +86,6 @@ fn main() {
             ("--host", Some(v)) => host = v,
             ("--video", Some(v)) => server = Some(v),
             ("--fingerprint", Some(v)) => fingerprint = Some(v),
-            ("--window", Some(v)) => windows.push(v),
             ("--bench", Some(v)) => bench = Some(v.parse().unwrap_or_else(|_| usage())),
             ("--decode-bench", Some(v)) => {
                 // GLIDECAST_GAP_MS between frames, 700 (typing pace) unless given.
@@ -141,7 +126,7 @@ fn main() {
         builder.with_default_menu(false);
         // A benchmark runs beside whatever the user is doing: no Dock icon, no menu bar, and
         // never made the active app (its window would take the keyboard).
-        if bench.is_some() || std::env::var_os("GLIDECAST_TEST_SECS").is_some() {
+        if bench.is_some() {
             use winit::platform::macos::ActivationPolicy;
             builder
                 .with_activation_policy(ActivationPolicy::Accessory)
@@ -181,10 +166,6 @@ fn main() {
                         let link = std::sync::Mutex::new(proxy.clone());
                         move |l| drop(link.lock().unwrap().send_event(UserEvent::Link(l)))
                     },
-                    {
-                        let win = std::sync::Mutex::new(proxy.clone());
-                        move |n| drop(win.lock().unwrap().send_event(UserEvent::Window(n)))
-                    },
                     move |why| {
                         if live.load(std::sync::atomic::Ordering::Relaxed) {
                             drop(closed.send_event(UserEvent::Closed(why)));
@@ -214,10 +195,7 @@ fn main() {
                 Err(e) => fail(another(e)),
             };
             live.store(true, std::sync::atomic::Ordering::Relaxed);
-            // (Not a test run's server: GLIDECAST_TEST_SECS.)
-            if std::env::var_os("GLIDECAST_TEST_SECS").is_none() {
-                hosts::remember_last(&addr);
-            }
+            hosts::remember_last(&addr);
             if c.wm {
                 niri_via = Some(c.sender.clone());
             }
@@ -229,7 +207,6 @@ fn main() {
                 overview: c.overview,
                 lossless: c.lossless,
                 predict: c.predict,
-                wins: c.wins,
             };
             (remote, c.stats, (c.width, c.height))
         }
@@ -237,9 +214,6 @@ fn main() {
     };
 
     let mut app = app::App::new(proxy, remote, stats, desk, host, dry, bench.map(Bench::new));
-    if !windows.is_empty() {
-        app.single_windows(windows, desktop);
-    }
     if let Some(sender) = niri_via {
         app.niri_through(move |json| sender.niri(json));
     }

@@ -147,18 +147,8 @@ pub mod feature {
     /// drag), and each main frame of the drag says how much of it its picture shows
     /// ([`super::STRIP`]), so the client draws the rest of the way at once.
     pub const STRIP: u16 = 256;
-    /// With WINDOW_MANAGER: single windows as video streams of their own
-    /// ([`super::Msg::WindowOpen`], [`super::Msg::WindowStream`], streams from
-    /// [`super::STREAM_WINDOWS`]), captured by the compositor wherever the window is (niri's
-    /// window screencast), and a main stream that may be paused (a [`super::Msg::Viewport`]
-    /// of 0 × 0 pixels). The server offers it only if it can reach niri's screencast service.
-    pub const WINDOWS: u16 = 512;
-    /// With WINDOWS: the pointer over a single window's picture goes to the desktop as a
-    /// point of that picture ([`super::Msg::WindowPointer`]); the server finds where niri
-    /// shows the window (its cast's cursor metadata) and puts the pointer there, bringing
-    /// the window on screen first for a click if it must. Without it, only floating windows
-    /// take the pointer (the client maps them; niri says where they are).
-    pub const WINDOW_POINTER: u16 = 1024;
+    // 512 and 1024 were single windows and the pointer in them (removed, 2026-12-03):
+    // retired, never to be reused (docs/protocol.md).
     /// Lost video datagrams repaired ([`crate::repair`]): the client asks for what is
     /// missing ([`super::datagram::NACK`]) and the server sends it again; on a long round
     /// trip the server adds parity ([`super::datagram::FEC`]).
@@ -170,8 +160,7 @@ pub const STREAM_MAIN: u16 = 0;
 /// The overview: the whole desktop, small, a few frames a second, sent only while the main
 /// stream shows part of it (`feature::OVERVIEW`).
 pub const STREAM_OVERVIEW: u16 = 1;
-/// Single windows (`feature::WINDOWS`): the server numbers their streams from here.
-pub const STREAM_WINDOWS: u16 = 2;
+// Streams from 2 were single windows' (removed): an old server may still number them so.
 
 /// Fragment flags.
 pub const KEYFRAME: u8 = 1;
@@ -775,15 +764,6 @@ pub enum Msg {
         width: u32,
         height: u32,
     },
-    /// Stream niri window `window` on its own (`feature::WINDOWS`): answered by
-    /// [`Msg::WindowStream`] (and, if it opens, a `StreamStart` and frames of its stream).
-    WindowOpen {
-        window: u64,
-    },
-    /// Stop window stream `stream`.
-    WindowClose {
-        stream: u16,
-    },
 
     // Control, server to client.
     /// The answer to Hello. `width` × `height` is the desktop (the captured output).
@@ -814,16 +794,6 @@ pub enum Msg {
         from_frame: u32,
     },
     ServerStats(ServerStats),
-    /// A window stream (`feature::WINDOWS`) opened (`open`: its frames follow, on `stream`,
-    /// after a `StreamStart` saying its size) or ended (`open` false: the window closed, the
-    /// compositor stopped casting it, it was asked to close, or it could not open; `reason`
-    /// says which). `stream` is 0 when it never got one.
-    WindowStream {
-        stream: u16,
-        window: u64,
-        open: bool,
-        reason: String,
-    },
     /// Something went wrong; the connection closes after it.
     Error {
         message: String,
@@ -928,16 +898,6 @@ pub enum Msg {
         end: bool,
         total: f32,
     },
-    /// The pointer over window stream `stream`'s picture at (x, y), its pixels
-    /// (`feature::WINDOW_POINTER`). The server puts the desktop's pointer on that point of the
-    /// window wherever niri shows it; buttons and scrolls that follow happen there (before a
-    /// press or a scroll the server makes sure the pointer is on that point, bringing the
-    /// window on screen if it must). A `PointerMotion` goes back to desktop coordinates.
-    WindowPointer {
-        stream: u16,
-        x: f32,
-        y: f32,
-    },
 
     // Cursor, server to client.
     /// The cursor's look: `width` × `height` RGBA (premultiplied), the hotspot inside it.
@@ -974,8 +934,7 @@ impl Msg {
             Msg::Viewport { .. } => 6,
             Msg::NiriRequest(_) => 7,
             Msg::Pair { .. } => 8,
-            Msg::WindowOpen { .. } => 9,
-            Msg::WindowClose { .. } => 10,
+            // 9, 10, 42 and 69 were single windows' messages (removed): retired.
             Msg::Welcome { .. } => 32,
             Msg::Pong { .. } => 33,
             Msg::StreamStart { .. } => 34,
@@ -986,13 +945,11 @@ impl Msg {
             Msg::TileCopy { .. } => 39,
             Msg::TileStash { .. } => 40,
             Msg::TileSettle { .. } => 41,
-            Msg::WindowStream { .. } => 42,
             Msg::PointerMotion { .. } => 64,
             Msg::Button { .. } => 65,
             Msg::Scroll { .. } => 66,
             Msg::Key { .. } => 67,
             Msg::StripDrag { .. } => 68,
-            Msg::WindowPointer { .. } => 69,
             Msg::CursorShape { .. } => 96,
             Msg::CursorPosition { .. } => 97,
             Msg::NiriEvent(_) => 98,
@@ -1102,19 +1059,6 @@ impl Msg {
                 }
             }
             Msg::Error { message } => put_str(&mut w, message),
-            Msg::WindowOpen { window } => put64(&mut w, *window),
-            Msg::WindowClose { stream } => put16(&mut w, *stream),
-            Msg::WindowStream {
-                stream,
-                window,
-                open,
-                reason,
-            } => {
-                put16(&mut w, *stream);
-                put64(&mut w, *window);
-                w.push(u8::from(*open));
-                put_str(&mut w, reason);
-            }
             Msg::Clipboard { mime, data } => {
                 put_str(&mut w, mime);
                 w.extend_from_slice(data);
@@ -1216,11 +1160,6 @@ impl Msg {
                 w.push(*gesture);
                 w.push(*end as u8);
                 put32(&mut w, total.to_bits());
-            }
-            Msg::WindowPointer { stream, x, y } => {
-                put16(&mut w, *stream);
-                put32(&mut w, x.to_bits());
-                put32(&mut w, y.to_bits());
             }
             Msg::CursorShape {
                 serial,
@@ -1334,14 +1273,6 @@ impl Msg {
                 display_off: r.u32().unwrap_or(0),
             }),
             36 => Msg::Error { message: r.str()? },
-            9 => Msg::WindowOpen { window: r.u64()? },
-            10 => Msg::WindowClose { stream: r.u16()? },
-            42 => Msg::WindowStream {
-                stream: r.u16()?,
-                window: r.u64()?,
-                open: r.u8()? != 0,
-                reason: r.str()?,
-            },
             7 => Msg::NiriRequest(r.rest()),
             37 => Msg::NiriReply(r.rest()),
             38 => Msg::Tiles {
@@ -1416,11 +1347,6 @@ impl Msg {
                 gesture: r.u8()?,
                 end: r.u8()? != 0,
                 total: f32::from_bits(r.u32()?),
-            },
-            69 => Msg::WindowPointer {
-                stream: r.u16()?,
-                x: f32::from_bits(r.u32()?),
-                y: f32::from_bits(r.u32()?),
             },
             96 => {
                 let serial = r.u32()?;
@@ -1712,19 +1638,6 @@ mod tests {
             refresh_hz: 120,
         });
         roundtrip(Msg::Ping { client_us: 1 << 40 });
-        roundtrip(Msg::WindowOpen { window: 1 << 33 });
-        roundtrip(Msg::WindowClose { stream: 3 });
-        roundtrip(Msg::WindowPointer {
-            stream: 4,
-            x: 12.5,
-            y: 1300.0,
-        });
-        roundtrip(Msg::WindowStream {
-            stream: 2,
-            window: 41,
-            open: false,
-            reason: "the window closed".into(),
-        });
         roundtrip(Msg::KeyframeRequest {
             loss: true,
             stream: 1,

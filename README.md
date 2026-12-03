@@ -35,9 +35,7 @@ sideways forever, seen from a MacBook.
 
 - **Desktop (server):** Linux with a Wayland compositor that has `wlr-screencopy` and the
   virtual pointer/keyboard protocols (niri, sway, Hyprland, river, …), and a GPU with VAAPI
-  encoding (AMD or Intel; tested on a Radeon RX 9060 XT). The bar needs niri for now, and
-  single windows niri's screencast service (built in by default) and PipeWire (1.4.8 or
-  later for the pointer in them).
+  encoding (AMD or Intel; tested on a Radeon RX 9060 XT). The bar needs niri for now.
 - **Viewer (client):** macOS is the main target (trackpad pinch, double tap, ProMotion,
   hardware decode with VideoToolbox). Linux and Windows build and run, without pinch.
 - **Network:** anything; a Tailscale or other WireGuard tunnel between the two is the
@@ -112,19 +110,7 @@ Open UDP 7420 on the tunnel's interface only.
 | ⌃⌥ F · B · S · Q | follow niri's focus · the bar · stats · quit |
 | ⌃⌥ ↩ | full screen (the Mac's own, a Space of its own; also the green button) |
 | ⌃⌥ K | system shortcuts (⌘Tab, ⌘Space, ⌘\`, ⌃→, …) to the desktop or to the Mac; on by default once allowed (below) |
-| the bar | a workspace: go there; a window: focus it, centre its column, zoom onto it; right click on a window: that window in a Mac window of its own |
-
-**Single windows.** A right click on a window in the bar, or `glidecast --window "TITLE, APP
-ID OR NIRI ID"` (several `--window`s for several; alone, without the desktop's window unless
-`--desktop`), shows a niri window in a Mac window of its own, from a stream of its own: niri
-casts the window wherever it is, on screen, scrolled off the strip or on another workspace.
-Focusing the Mac window has niri focus the window, so keys go to it; resizing it sets the
-window's width (it stays where it is in its column) and the Mac window takes the height niri
-gives it. A window niri isn't showing repaints about once a second (niri throttles hidden
-windows) until it is shown. The pointer works in it, tiled or floating, while it is the
-focused Mac window: the server finds where niri shows the window from its cast (where niri
-says the pointer is in the window's picture), and a click on a window that isn't on screen
-has niri bring it on first. The Mac window closes with the window.
+| the bar | a workspace: go there; a window: focus it, centre its column, zoom onto it |
 
 Every other key goes to the desktop, ⌘ as Super (niri's Mod), as the character the Mac's
 layout types: dead keys and the layout's own letters arrive composed (´ then a is á; a
@@ -168,20 +154,19 @@ otherwise the viewer says the display is off, and a key or a pointer move wakes 
 ## Status
 
 Early, and in daily use on one niri desktop from one MacBook. What works: capture, hardware
-encode and decode, the viewport and overview streams, single windows, lossless text, the
-niri bar and actions, input, clipboard, the desktop's notifications, a Mac app, reconnecting after sleep or a network change, and stats (⌃⌥S).
+encode and decode, the viewport and overview streams, lossless text, the niri bar and
+actions, input, clipboard, the desktop's notifications, a Mac app, reconnecting after sleep or a network change, and stats (⌃⌥S).
 
 On a metered network (a phone's hotspot, Low Data Mode) the Mac caps the video at 4 Mbit/s
 (`GLIDECAST_MAX_KBPS` sets a cap, `GLIDECAST_DATA_SAVER=0` turns it off).
 
 A workspace come back to shows at once from a picture cache (each side keeps the last exact
 picture of the workspaces left), and a sideways swipe drags niri's strip, drawn under the
-fingers at once. Single windows come in Mac windows of their own, the pointer in them. Lost
-datagrams are asked for again, or rebuilt from parity when the round trip is long, instead of
-costing a keyframe; on a link too weak for the picture the overview goes first, then the frame
-rate, then the resolution; motion nobody is driving (a spinner, a clock) runs at 30 fps. Next,
-in order: more quality around the pointer and the focused window, and adapters for sway and
-Hyprland. See [ROADMAP.md](ROADMAP.md).
+fingers at once. Lost datagrams are asked for again, or rebuilt from parity when the round
+trip is long, instead of costing a keyframe; on a link too weak for the picture the overview
+goes first, then the frame rate, then the resolution; motion nobody is driving (a spinner, a
+clock) runs at 30 fps. Next, in order: more quality in the focused window, and adapters for
+sway and Hyprland. See [ROADMAP.md](ROADMAP.md).
 
 ## Numbers
 

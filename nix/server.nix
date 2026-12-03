@@ -9,7 +9,6 @@
   zstd,
   libva,
   libxkbcommon,
-  pipewire,
   wayland,
 }:
 
@@ -38,7 +37,7 @@ rustPlatform.buildRustPackage {
 
   nativeBuildInputs = [
     pkg-config
-    rustPlatform.bindgenHook # ffmpeg-sys-next, pipewire-sys
+    rustPlatform.bindgenHook # ffmpeg-sys-next
   ];
   buildInputs = [
     ffmpeg-headless
@@ -46,7 +45,6 @@ rustPlatform.buildRustPackage {
     zstd
     libva
     libxkbcommon
-    pipewire # single windows: niri's window casts (cast.rs)
     wayland
   ];
 

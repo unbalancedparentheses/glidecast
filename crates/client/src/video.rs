@@ -5,7 +5,7 @@
 //! frames into pictures and leaves only the newest in a slot for the window, which draws it
 //! as soon as it is told: no queue between decode and the screen.
 
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -42,21 +42,6 @@ pub struct Shown {
     pub strip: Option<wire::StripTag>,
 }
 
-/// Each single window's stream (feature::WINDOWS): its newest decoded picture, by stream id.
-pub type WinSlots = Arc<Mutex<std::collections::HashMap<u16, Slot>>>;
-
-/// What became of a single window's stream, for the window.
-pub enum WinNews {
-    /// niri window `window` is streamed as `stream` (its pictures in [`WinSlots`]).
-    Opened { stream: u16, window: u64 },
-    /// It ended (or never opened: `stream` 0), and why.
-    Ended {
-        stream: u16,
-        window: u64,
-        reason: String,
-    },
-}
-
 /// What each stream's frames show, as the server announced (StreamStart): from which frame
 /// id on, which desktop region. The newest last; a new session starts the list again.
 pub type Regions = Arc<Mutex<Vec<(u16, u32, [u32; 4])>>>;
@@ -76,49 +61,15 @@ pub fn region_of(regions: &Regions, stream: u16, frame: u32) -> Option<[u32; 4]>
 pub struct Sender {
     tx: UnboundedSender<Msg>,
     dry: bool,
-    /// The last pointer position (0: desktop pixels, else a window stream's picture pixels)
-    /// and buttons sent: only changes go out.
-    last: Mutex<(u16, f32, f32, u8)>,
+    /// The last pointer position and buttons sent: only changes go out.
+    last: Mutex<(f32, f32, u8)>,
     /// The desktop's size (width << 16 | height), updated on a reconnect.
     size: Arc<AtomicU32>,
     /// The server drags niri's strip (feature::STRIP), as of the last Welcome.
     strip: Arc<AtomicBool>,
-    /// The server streams single windows (feature::WINDOWS) and takes the pointer onto
-    /// them (feature::WINDOW_POINTER), as of the last Welcome: those feature bits.
-    windows: Arc<AtomicU16>,
 }
 
 impl Sender {
-    /// Whether single windows can be streamed ([`Sender::window_open`]).
-    pub fn windows(&self) -> bool {
-        self.windows.load(Ordering::Relaxed) & feature::WINDOWS != 0
-    }
-
-    /// Whether the pointer goes onto single windows as points of their pictures
-    /// ([`Sender::window_pointer`]), the server finding where they are.
-    pub fn window_pointer_ok(&self) -> bool {
-        self.windows.load(Ordering::Relaxed) & feature::WINDOW_POINTER != 0
-    }
-
-    /// Stream niri window `window` on its own (answered by [`WinNews`]).
-    pub fn window_open(&self, window: u64) {
-        let _ = self.tx.send(Msg::WindowOpen { window });
-    }
-
-    pub fn window_close(&self, stream: u16) {
-        let _ = self.tx.send(Msg::WindowClose { stream });
-    }
-
-    /// No main picture (only single windows are shown): a viewport of 0 × 0 pixels pauses it
-    /// until the next viewport.
-    pub fn main_off(&self) {
-        let _ = self.tx.send(Msg::Viewport {
-            source: [0; 4],
-            width: 0,
-            height: 0,
-        });
-    }
-
     fn send(&self, m: Msg) {
         if !self.dry {
             let _ = self.tx.send(m);
@@ -135,30 +86,11 @@ impl Sender {
             y.clamp(0.0, (h - 1.0).max(0.0)) as f32,
         );
         let mut last = self.last.lock().unwrap();
-        if (0, x, y) != (last.0, last.1, last.2) {
+        if (x, y) != (last.0, last.1) {
             self.send(Msg::PointerMotion { x, y });
         }
-        self.buttons(last.3, buttons);
-        *last = (0, x, y, buttons);
-    }
-
-    /// The pointer at pixel (x, y) of window stream `stream`'s picture, with `buttons` held
-    /// (as [`Sender::pointer`]); the server puts it on that point of the window wherever niri
-    /// shows it (feature::WINDOW_POINTER).
-    pub fn window_pointer(&self, stream: u16, x: f64, y: f64, buttons: u8) {
-        let (x, y) = (x.max(0.0) as f32, y.max(0.0) as f32);
-        let mut last = self.last.lock().unwrap();
-        if (stream, x, y) != (last.0, last.1, last.2) {
-            self.send(Msg::WindowPointer { stream, x, y });
-        }
-        self.buttons(last.3, buttons);
-        *last = (stream, x, y, buttons);
-    }
-
-    /// Buttons and wheel clicks from what was held (`was`) to `buttons`.
-    fn buttons(&self, was: u8, buttons: u8) {
-        let pressed = buttons & !was;
-        let released = was & !buttons;
+        let pressed = buttons & !last.2;
+        let released = last.2 & !buttons;
         for (bit, code) in [(1, button::LEFT), (2, button::MIDDLE), (4, button::RIGHT)] {
             if pressed & bit != 0 {
                 self.send(Msg::Button { code, down: true });
@@ -176,6 +108,7 @@ impl Sender {
                 });
             }
         }
+        *last = (x, y, buttons);
     }
 
     /// Show me `source` (desktop pixels: x, y, w, h) at `width` × `height` pixels.
@@ -242,17 +175,13 @@ pub struct Connection {
     pub lossless: crate::tiles::Shared,
     /// Typing prediction, fed each main frame's damage (predict.rs).
     pub predict: crate::predict::Shared,
-    /// Single windows' pictures, by stream.
-    pub wins: WinSlots,
 }
 
 /// Connect to the server at `addr` (host:port), trusting `fingerprint` or what
 /// `known_servers` says (else the first one seen, remembered). Returns once the server has
 /// said hello; frames then arrive in the slot, with `wake` after each. When the connection
 /// drops it is made again, for as long as it takes, with `on_link` told; `closed` (once)
-/// only when it can't ever work (refused, a server that isn't the pinned one). Single
-/// windows' streams opening and ending go to `on_window`.
-#[allow(clippy::too_many_arguments)]
+/// only when it can't ever work (refused, a server that isn't the pinned one).
 pub fn connect(
     addr: &str,
     fingerprint: Option<String>,
@@ -260,7 +189,6 @@ pub fn connect(
     wake: impl Fn() + Send + Sync + 'static,
     on_niri: impl Fn(String) + Send + Sync + 'static,
     on_link: impl Fn(Link) + Send + Sync + 'static,
-    on_window: impl Fn(WinNews) + Send + Sync + 'static,
     closed: impl FnOnce(String) + Send + 'static,
 ) -> Result<Connection, String> {
     let dir = net::config_dir();
@@ -282,8 +210,6 @@ pub fn connect(
     let clock = Arc::new(Mutex::new(ClockSync::default()));
     let size = Arc::new(AtomicU32::new(0));
     let strip = Arc::new(AtomicBool::new(false));
-    let windows = Arc::new(AtomicU16::new(0));
-    let wins: WinSlots = Arc::default();
     let regions: Regions = Arc::default();
     let lossless: crate::tiles::Shared = Arc::default();
     // Typing prediction unless GLIDECAST_PREDICT=0.
@@ -302,9 +228,6 @@ pub fn connect(
         clock: clock.clone(),
         size: size.clone(),
         strip: strip.clone(),
-        windows: windows.clone(),
-        wins: wins.clone(),
-        on_window: Arc::new(on_window),
         regions: regions.clone(),
         welcomed: Default::default(),
         reconnecting: Default::default(),
@@ -348,10 +271,9 @@ pub fn connect(
     let sender = Arc::new(Sender {
         tx: in_tx,
         dry,
-        last: Mutex::new((0, -1.0, -1.0, 0)),
+        last: Mutex::new((-1.0, -1.0, 0)),
         size,
         strip,
-        windows,
     });
     Ok(Connection {
         sender,
@@ -365,7 +287,6 @@ pub fn connect(
         overview,
         lossless,
         predict,
-        wins,
     })
 }
 
@@ -385,9 +306,6 @@ struct Net {
     clock: Arc<Mutex<ClockSync>>,
     size: Arc<AtomicU32>,
     strip: Arc<AtomicBool>,
-    windows: Arc<AtomicU16>,
-    wins: WinSlots,
-    on_window: Arc<dyn Fn(WinNews) + Send + Sync>,
     regions: Regions,
     lossless: crate::tiles::Shared,
     predict: crate::predict::Shared,
@@ -634,10 +552,6 @@ impl Net {
         if std::env::var_os("GLIDECAST_STRIP").is_some_and(|v| v == "0") {
             features &= !feature::STRIP;
         }
-        // Single windows as streams of their own unless GLIDECAST_WINDOWS=0.
-        if std::env::var_os("GLIDECAST_WINDOWS").is_none_or(|v| v != "0") {
-            features |= feature::WINDOWS | feature::WINDOW_POINTER;
-        }
         let hello = Msg::Hello {
             version: wire::VERSION,
             codecs: decode::codecs(),
@@ -665,9 +579,7 @@ impl Net {
                     ..
                 }) => {
                     // Its Ethernet address, to wake it some other time.
-                    if std::env::var_os("GLIDECAST_TEST_SECS").is_none() {
-                        crate::hosts::remember_mac(&self.addr, mac);
-                    }
+                    crate::hosts::remember_mac(&self.addr, mac);
                     (width, height) = (w, h);
                     datagrams = f & features & feature::INPUT_DATAGRAMS != 0;
                     clipboard = f & features & feature::CLIPBOARD != 0;
@@ -677,10 +589,6 @@ impl Net {
                     wm = f & features & feature::WINDOW_MANAGER != 0;
                     self.strip
                         .store(f & features & feature::STRIP != 0, Ordering::Relaxed);
-                    self.windows.store(
-                        f & features & (feature::WINDOWS | feature::WINDOW_POINTER),
-                        Ordering::Relaxed,
-                    );
                 }
                 Some(Msg::StreamStart {
                     codec: c,
@@ -730,9 +638,7 @@ impl Net {
             decoder(wire::STREAM_MAIN, &self.slot),
             decoder(wire::STREAM_OVERVIEW, &self.overview),
         ];
-        // Single windows' streams: each with its decoder and slot, made when it opens.
-        let mut wins: std::collections::HashMap<u16, WinRx> = Default::default();
-        self.wins.lock().unwrap().clear();
+        drop(key_tx);
 
         // Per stream: frames put back together, and when a keyframe was last asked for.
         let mut reasm = [Reassembler::default(), Reassembler::default()];
@@ -805,31 +711,11 @@ impl Net {
                     }
                 }
             }
-            for (&stream, w) in wins.iter_mut() {
-                loop {
-                    match w.reasm.poll(now_us(), wait) {
-                        Assembled::Frame(f) => {
-                            if w.frames.send((f, now_us())).is_err() {
-                                break;
-                            }
-                        }
-                        Assembled::Lost => {
-                            w.asked = Some(Instant::now());
-                            let m = Msg::KeyframeRequest { loss: true, stream };
-                            net::write_msg(&mut send, &m).await.map_err(s)?;
-                        }
-                        Assembled::Pending => break,
-                    }
-                }
-            }
-            // What is still missing, asked for again (feature::REPAIR), single windows too.
+            // What is still missing, asked for again (feature::REPAIR).
             if repair {
                 let rtt = self.clock.lock().unwrap().rtt_us().unwrap_or(50_000);
                 let now = now_us();
-                let mut nacks: Vec<_> = reasm.iter_mut().flat_map(|r| r.nacks(now, rtt)).collect();
-                for w in wins.values_mut() {
-                    nacks.extend(w.reasm.nacks(now, rtt));
-                }
+                let nacks: Vec<_> = reasm.iter_mut().flat_map(|r| r.nacks(now, rtt)).collect();
                 let max = conn.max_datagram_size().unwrap_or(1200);
                 for d in glidecast_proto::repair::nack_datagrams(&nacks, max) {
                     let _ = conn.send_datagram(d.into());
@@ -837,8 +723,7 @@ impl Net {
             }
             tokio::select! {
                 _ = nack_tick.tick(), if repair
-                    && (reasm.iter().any(|r| r.in_flight() > 0)
-                        || wins.values().any(|w| w.reasm.in_flight() > 0)) => {}
+                    && reasm.iter().any(|r| r.in_flight() > 0) => {}
                 _ = check.tick() => {
                     #[cfg(target_os = "macos")]
                     if clipboard
@@ -885,36 +770,21 @@ impl Net {
                     self.stats.lock().unwrap().received(d.len());
                     // Bytes 2-3 of a video datagram: its stream.
                     let stream = d.get(2..4).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
-                    let reasm = match reasm.get_mut(usize::from(stream)) {
-                        Some(r) => r,
-                        None => match wins.get_mut(&stream) {
-                            Some(w) => &mut w.reasm,
-                            None => continue,
-                        },
+                    let Some(reasm) = reasm.get_mut(usize::from(stream)) else {
+                        continue;
                     };
                     if let Err(e) = reasm.push(&d, now_us()) {
                         eprintln!("glidecast: bad datagram: {e}");
                     }
                 }
-                Some(r) = whole_rx.recv() => {
-                    let st = match &r {
-                        Reliable::Coming(st, _) | Reliable::Failed(st, _) => *st,
-                        Reliable::Frame(f) => f.head.stream,
-                    };
-                    let target = match reasm.get_mut(usize::from(st)) {
-                        Some(r) => Some(r),
-                        None => wins.get_mut(&st).map(|w| &mut w.reasm),
-                    };
-                    match (r, target) {
-                        (Reliable::Coming(_, id), Some(r)) => r.coming(id),
-                        (Reliable::Failed(_, id), Some(r)) => r.not_coming(id),
-                        (Reliable::Frame(f), r) => {
-                            self.stats.lock().unwrap().received(f.data.len());
-                            if let Some(r) = r {
-                                r.push_frame(f, now_us());
-                            }
+                Some(r) = whole_rx.recv() => match r {
+                    Reliable::Coming(st, id) => if let Some(r) = reasm.get_mut(usize::from(st)) { r.coming(id) },
+                    Reliable::Failed(st, id) => if let Some(r) = reasm.get_mut(usize::from(st)) { r.not_coming(id) },
+                    Reliable::Frame(f) => {
+                        self.stats.lock().unwrap().received(f.data.len());
+                        if let Some(r) = reasm.get_mut(usize::from(f.head.stream)) {
+                            r.push_frame(f, now_us());
                         }
-                        _ => {}
                     }
                 },
                 uni = conn.accept_uni() => {
@@ -930,26 +800,6 @@ impl Net {
                         self.stats.lock().unwrap().rtt_us = c.rtt_us();
                     }
                     Some(Msg::ServerStats(st)) => self.stats.lock().unwrap().server = Some(st),
-                    Some(Msg::StreamStart { stream, .. }) if stream >= wire::STREAM_WINDOWS => {
-                        // A window's size: its pictures say it themselves.
-                    }
-                    Some(Msg::WindowStream { stream, window, open: true, .. }) => {
-                        if let std::collections::hash_map::Entry::Vacant(e) = wins.entry(stream) {
-                            let slot: Slot = Arc::default();
-                            self.wins.lock().unwrap().insert(stream, slot.clone());
-                            e.insert(WinRx {
-                                reasm: Reassembler::default(),
-                                frames: decoder(stream, &slot),
-                                asked: Some(Instant::now()),
-                            });
-                        }
-                        (self.on_window)(WinNews::Opened { stream, window });
-                    }
-                    Some(Msg::WindowStream { stream, window, open: false, reason }) => {
-                        wins.remove(&stream);
-                        self.wins.lock().unwrap().remove(&stream);
-                        (self.on_window)(WinNews::Ended { stream, window, reason });
-                    }
                     Some(Msg::StreamStart { stream, source, from_frame, .. }) => {
                         let mut r = self.regions.lock().unwrap();
                         r.push((stream, from_frame, source));
@@ -976,14 +826,7 @@ impl Net {
                     }
                     let max = conn.max_datagram_size().filter(|_| datagrams);
                     for m in batch {
-                        if matches!(
-                            m,
-                            Msg::NiriRequest(_)
-                                | Msg::Viewport { .. }
-                                | Msg::Config { .. }
-                                | Msg::WindowOpen { .. }
-                                | Msg::WindowClose { .. }
-                        ) {
+                        if matches!(m, Msg::NiriRequest(_) | Msg::Viewport { .. } | Msg::Config { .. }) {
                             net::write_msg(&mut send, &m).await.map_err(s)?;
                             continue;
                         }
@@ -1023,13 +866,7 @@ impl Net {
                     }
                 }
                 Some(stream) = key_rx.recv() => {
-                    match asked.get_mut(usize::from(stream)) {
-                        Some(a) => *a = Some(Instant::now()),
-                        None => match wins.get_mut(&stream) {
-                            Some(w) => w.asked = Some(Instant::now()),
-                            None => continue,
-                        },
-                    }
+                    asked[usize::from(stream)] = Some(Instant::now());
                     if stream == 0 {
                         forget(last_main);
                     }
@@ -1050,16 +887,6 @@ impl Net {
                                 forget(last_main);
                             }
                             let m = Msg::KeyframeRequest { loss: false, stream: stream as u16 };
-                            net::write_msg(&mut send, &m).await.map_err(s)?;
-                        }
-                    }
-                    for (&stream, w) in wins.iter_mut() {
-                        if w.reasm.broken()
-                            && w.reasm.in_flight() == 0
-                            && w.asked.is_none_or(|t| t.elapsed() > Duration::from_secs(2))
-                        {
-                            w.asked = Some(Instant::now());
-                            let m = Msg::KeyframeRequest { loss: false, stream };
                             net::write_msg(&mut send, &m).await.map_err(s)?;
                         }
                     }
@@ -1108,14 +935,6 @@ const INPUT_REPEATS: [Duration; 6] = [
     Duration::from_millis(400),
     Duration::from_millis(1000),
 ];
-
-/// A single window's stream as received: put back together, then to its decoder.
-struct WinRx {
-    reasm: Reassembler,
-    frames: mpsc::Sender<(wire::Frame, u64)>,
-    /// When a keyframe was last asked for.
-    asked: Option<Instant>,
-}
 
 /// A reliable frame stream's news, for the reassembler.
 enum Reliable {
@@ -1316,7 +1135,7 @@ fn decode_loop(
         match dec.decode(data) {
             Ok(Some(p)) => {
                 need_key = false;
-                if stream == wire::STREAM_OVERVIEW && !shown_any {
+                if !main && !shown_any {
                     shown_any = true;
                     eprintln!("glidecast: the overview is on");
                 }

@@ -49,12 +49,9 @@ const QUERIES: &[&str] = &[
     "FocusedWindow",
 ];
 
-/// Actions a client may ask for: moving the focus and the view, and a window's size (a single
-/// window's Mac window resized: its width, and a floating one's height), nothing that runs
-/// anything or changes the configuration.
+/// Actions a client may ask for: moving the focus and the view, nothing that runs anything
+/// or changes the configuration.
 const ACTIONS: &[&str] = &[
-    "SetWindowWidth",
-    "SetWindowHeight",
     "FocusWindow",
     "FocusWorkspace",
     "FocusWorkspaceUp",
@@ -117,21 +114,6 @@ impl Requests {
     }
 }
 
-/// niri's answer to `json` on a connection of its own, blocking (the input thread, which has
-/// no runtime), parsed; None if niri doesn't answer within a second.
-pub fn ask_blocking(path: &std::path::Path, json: &str) -> Option<serde_json::Value> {
-    use std::io::{BufRead, Write};
-    let s = std::os::unix::net::UnixStream::connect(path).ok()?;
-    s.set_read_timeout(Some(std::time::Duration::from_secs(1)))
-        .ok()?;
-    s.set_write_timeout(Some(std::time::Duration::from_secs(1)))
-        .ok()?;
-    (&s).write_all(format!("{json}\n").as_bytes()).ok()?;
-    let mut line = String::new();
-    std::io::BufReader::new(&s).read_line(&mut line).ok()?;
-    serde_json::from_str(&line).ok()
-}
-
 /// `{"Err": msg}`, as niri says it.
 pub fn error(msg: &str) -> String {
     serde_json::json!({ "Err": msg }).to_string()
@@ -148,7 +130,6 @@ pub async fn events(
     path: PathBuf,
     conn: quinn::Connection,
     track: Option<(String, OnWorkspace)>,
-    places: Option<std::sync::Arc<crate::place::Places>>,
 ) -> Result<(), String> {
     let mut workspaces = Workspaces::default();
     let s = UnixStream::connect(&path)
@@ -175,9 +156,6 @@ pub async fn events(
             && let Some(id) = workspaces.event(line.trim_end(), output)
         {
             on(id);
-        }
-        if let Some(p) = &places {
-            p.event(line.trim_end());
         }
         // A client that stopped reading them (the probe) doesn't stop the tracking.
         if let Some(o) = &mut out {
@@ -334,10 +312,6 @@ mod tests {
         assert!(allowed(r#""Version""#, true));
         assert!(allowed(r#"{"Action":{"FocusWindow":{"id":3}}}"#, false));
         assert!(allowed(r#"{"Action":{"CenterColumn":{}}}"#, false));
-        assert!(allowed(
-            r#"{"Action":{"SetWindowWidth":{"id":3,"change":{"SetFixed":800}}}}"#,
-            false
-        ));
         assert!(!allowed(r#"{"Action":{"CenterColumn":{}}}"#, true)); // view-only
         assert!(!allowed(
             r#"{"Action":{"Spawn":{"command":["sh"]}}}"#,

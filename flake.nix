@@ -51,7 +51,6 @@
             libgbm
             libva
             libxkbcommon
-            pipewire
             wayland
           ];
           LD_LIBRARY_PATH = pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux (
